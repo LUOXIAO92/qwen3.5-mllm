@@ -156,6 +156,12 @@ LM_LR.update({key: "5e-6" for key in FREE_RUNS})
 KL_RUNS["c-sys-kl32tail-lr5e-6-8bit"] = SYS_REPLAY
 KL_TAIL_RUNS.add("c-sys-kl32tail-lr5e-6-8bit")
 LM_LR["c-sys-kl32tail-lr5e-6-8bit"] = "5e-6"
+# 第七轮（用户 2026-11-30）：以 free_raw 为主，各加少量自写对话、系统提示词对话、系统提示词思考和 cont_raw（按 token 4 : 1 : 1 : 1 : 1），
+# 看能否在数据成本接近只用 free_raw 的情况下兼顾 c-frsys 的文本能力与 c-sys 的困惑度、思考和音频指令遵循。其余与第六轮相同（默认精度）。
+MIX_RUN = "c-frmix-kl32tail-lr5e-6"
+KL_RUNS[MIX_RUN] = "free_raw=4,free_chat=1,free_sys_chat=1,free_sys_chat_think=1,cont_raw=1"
+KL_TAIL_RUNS.add(MIX_RUN)
+LM_LR[MIX_RUN] = "5e-6"
 ALL_RUNS = {**RUNS, **KL_RUNS}
 SELECTED = [key for key in ENV.get("C71_RUNS", ",".join(RUNS)).split(",") if key]
 UNKNOWN = [key for key in SELECTED if key not in ALL_RUNS]

@@ -60,7 +60,7 @@ class SysRunsTest(unittest.TestCase):
         self.assertEqual(c_runs.ALL_RUNS["c-cont_raw-kl32tail-lr5e-6"], "cont_raw=1")
         self.assertEqual(c_runs.LORA_RANK["c-cont_raw-kl32tail-lora90"], 90)
         self.assertEqual(c_runs.LM_LR["c-cont_raw-kl32tail-lr5e-6"], "5e-6")
-        self.assertEqual(len(c_runs.ALL_RUNS), 18)  # 加上第六轮的两个 free_raw 运行和改名的 -8bit 运行
+        self.assertEqual(len(c_runs.ALL_RUNS), 19)  # 加上第六轮的两个 free_raw 运行、改名的 -8bit 运行和第七轮的混合运行
 
     def test_run_names(self):
         self.assertEqual(c_runs.run_name(key = "c-sys-kl32tail-lora90"), "v2b-2b-cpt77-c-sys-kl32tail-lora90" + c_runs.TAG)
@@ -114,4 +114,13 @@ class FreeRunsTest(unittest.TestCase):
             self.assertIn(key, c_runs.KL_TAIL_RUNS)
             self.assertEqual(c_runs.LM_LR[key], "5e-6")
             self.assertNotIn(key, c_runs.LORA_RANK)
+
+    def test_mix_run(self):
+        """第七轮的混合运行：五组按 token 4 : 1 : 1 : 1 : 1，kl32 加尾部项，全量微调 5e-6。"""
+        key = "c-frmix-kl32tail-lr5e-6"
+        spec = "free_raw=4,free_chat=1,free_sys_chat=1,free_sys_chat_think=1,cont_raw=1"
+        self.assertEqual(c_runs.ALL_RUNS[key], spec)
+        self.assertIn(key, c_runs.KL_TAIL_RUNS)
+        self.assertEqual(c_runs.LM_LR[key], "5e-6")
+        self.assertNotIn(key, c_runs.LORA_RANK)
 
