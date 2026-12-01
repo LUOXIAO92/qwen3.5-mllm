@@ -497,7 +497,7 @@ while True:
     time.sleep(60)
 ```
 
-## 7. 回放数据的补充生成与一整轮训练（#71 第八轮）
+## 7. 回放数据的补充生成与一整轮训练（#79）
 
 用户 2026-12-01 决定把 c-sys（cont_raw : 系统 : 系统思考 = 2 : 1 : 1）与 c-frmix（free_raw : free_chat : 系统 : 系统思考 : cont_raw = 4 : 1 : 1 : 1 : 1）两个配方各训练一整轮 v2b（317,483 步），其余设置与 3 万步的运行相同（全量微调、语言模型峰值学习率 5e-6、kl32 加尾部项、r = 0.5、拼接批次、预热 1,000 步，余弦日程覆盖整轮），并且一次训练中任何回放样本都不重复。原有的回放数据只够 3 万步左右，所以先在 Colab 上按原来的做法补充生成，再训练。
 
@@ -536,7 +536,7 @@ python -m pipeline.replay.topup base --replay-dir $DATASET/text/qwen3.5-asr/repl
 
 生成与 top-32 每段一小时，段与段之间把新文件同步到 `$DRIVE_DIR/replay-topup1/stage/`，会话中断时最多损失一段；新的会话重新运行驱动程序时从那里取回，接着做。状态、日志和读取检查的报告在 `$DRIVE_DIR/replay-topup1/`（`status.json`、`driver.log`、`reader.json`），各步的详细日志在本地的 `$WORK_DIR/replay-topup1/logs/`。用时按 G4 估计：环境第一次约 15 分钟（以后约 5 分钟），生成约 3.5 小时（解码速度按每秒 1 万 token 估计，本机 RTX 5090 在 256 条并发时为 7,700–9,600），整理与语言识别约 15 分钟，top-32 约 35 分钟，检查与打包约 20 分钟，合计约 5 小时、50 个计算单元。本地盘另用约 30 GB（vLLM 环境、参考模型、GlotLID 与补充数据，完成后删掉前三项）；Drive 上安装包缓存约 6 GB、暂存目录与两个 tar 各约 12 GB，确认 tar 无误后暂存目录可以删除。
 
-### 7.3 一整轮的训练（`c_runs.py` 第八轮）
+### 7.3 一整轮的训练（`c_runs.py`，#79）
 
 `c_runs.py` 登记了 `c-sys-kl32tail-lr5e-6-full` 与 `c-frmix-kl32tail-lr5e-6-full`，回放配方与 3 万步的同名运行相同，训练长度由训练计划算出（`--epochs 1`）。开始前驱动程序用 `topup check` 按每步的 ASR token 数模拟一整轮，有组会重复取样时停下（`blocked`）。检查点仍每 2,500 步保存，`trainer_state.pt`（22.6 GB）只留最近一个；`language_model.safetensors` 只在每 25,000 步和最后一步保留（`train.py --keep-language-model-every 25000`），训练中每 10 分钟把新的复制到 Drive 的 `runs/<运行名>/checkpoint-<步数>/`，复制完才删本地的，每个运行在 Drive 上约 13 个、49 GB，评测时下载需要的检查点即可。续训状态默认每 25,000 步同步到 Drive 一次（`C71_FULL_STATE_SYNC_STEPS`，`C71_STATE_SYNC_STEPS` 明确给出时以它为准），会话意外断开时最多损失约 2 小时；每次同步把上一份放进 Drive 的回收站，一个运行约 270 GB，Drive 剩余约 18 TB，够用，以后在网页上清空回收站即可。G4 上 3 万步的回放运行实测 7,297 秒（含每 2,500 步的 dev 损失与保存），按步数放大，一个运行约 21.5 小时，两个运行约 44 小时、440 个计算单元，跨两到三个会话：驱动程序在会话时限（23 小时）前保存并停下，新的会话重新启动驱动程序即从 Drive 上的 `trainer_state.pt` 续训。本地盘的峰值约 195 GB（分片窗口 80 GB、回放数据 35 GB、保存时两份续训状态 45 GB 等）。
 

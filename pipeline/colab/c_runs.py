@@ -46,7 +46,7 @@ C71_DEADLINE_HOURS、C71_CU_PER_HOUR（默认 10，#65 实测的 G4 消耗）、
 C71_STATE_SYNC_STEPS、C71_ESTIMATE_ONLY=1（只打印估计后退出）、C71_TRAIN_ONLY=1（只训练：跳过各运行的评测、参考模型的评测和
 汇总，训练全部完成后状态为 trained；以后去掉它重新运行驱动程序，只补做评测）。
 
-一整轮的运行（第八轮，c-sys-kl32tail-lr5e-6-full、c-frmix-kl32tail-lr5e-6-full，要点名）：--epochs 1（总步数由训练计划算出，
+一整轮的运行（#79，用 #71 小规模测试的配方，c-sys-kl32tail-lr5e-6-full、c-frmix-kl32tail-lr5e-6-full，要点名）：--epochs 1（总步数由训练计划算出，
 v2b 为 317,483 步），开始前用 pipeline.replay.topup check 核对回放样本整轮不重复（需要 C71_ASR_TOKENS，默认
 $DRIVE_DIR/upload/replay-topup-inputs/asr_tokens-v2b-e0.npy；C71_ALLOW_REPLAY_REPEAT=1 时只记下）；语言模型权重只在每
 C71_FULL_KEEP_LM_EVERY（默认 25,000）步和最后一步保留，训练中复制到 Drive；续训状态默认每 C71_FULL_STATE_SYNC_STEPS
@@ -168,7 +168,7 @@ MIX_RUN = "c-frmix-kl32tail-lr5e-6"
 KL_RUNS[MIX_RUN] = "free_raw=4,free_chat=1,free_sys_chat=1,free_sys_chat_think=1,cont_raw=1"
 KL_TAIL_RUNS.add(MIX_RUN)
 LM_LR[MIX_RUN] = "5e-6"
-# 第八轮（用户 2026-12-01）：c-sys（cont_raw : 系统 : 系统思考 = 2 : 1 : 1）与 c-frmix 两个配方各训练一整轮（v2b 共 317,483 步，
+# #79（用户 2026-12-01，用 #71 小规模测试找到的配方做全数据训练）：c-sys（cont_raw : 系统 : 系统思考 = 2 : 1 : 1）与 c-frmix 两个配方各训练一整轮（v2b 共 317,483 步，
 # 由训练计划算出：--epochs 1，余弦日程覆盖整轮，预热 1,000 步与学习率同 3 万步的运行），回放数据含补充生成的 topup1
 # （pipeline/replay/topup.py、pipeline/colab/replay_topup.py），一次训练中没有回放样本重复，开始前用 topup check 核对。
 # 检查点仍每 2,500 步保存（续训用，trainer_state.pt 只留最近一个）；language_model.safetensors 只在每 FULL_KEEP_LM_EVERY 步
