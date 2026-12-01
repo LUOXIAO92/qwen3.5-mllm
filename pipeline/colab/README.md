@@ -13,6 +13,7 @@
 | `setup.sh`、`requirements-train.txt` | Colab：建立训练环境，放回训练清单、背景声、dev 清单和模型，修正模型目录的分词器文件（#77） |
 | `shard_window.py` | Colab：开始训练前复制常驻分片和起点附近的顺序分片，训练期间在后台维护窗口 |
 | `bench_storage.py` | Colab：比较 Drive、存储桶和本地磁盘的顺序复制与随机读取速度 |
+| `replay_topup.py`、`requirements-vllm.txt`、`requirements-langid.txt` | Colab：为一整轮的训练补充生成回放数据（#71），打包到 Drive，见第 7 节 |
 
 下文的 `<工作目录>` 是本机的工作目录（环境变量 `WORK_DIR`），`$DATASET` 是本机的数据集目录。命令都在仓库根目录运行，本机用 `<工作目录>/envs/mllm-train/bin/python`。
 
@@ -95,6 +96,8 @@ Drive 上的目录（`$DRIVE_DIR` 是 Drive 上本项目的目录）：
 | `$DRIVE_DIR/upload/v2b-2b-checkpoint-0005000/` | 全量微调的起点：本机 `<工作目录>/data/T61/v2b-2b/checkpoint-0005000/` 整个目录（`projector.safetensors` 与 `projector.json`，约 34 MB） |
 | `$DRIVE_DIR/upload/replay-noloop-text.tar`、`replay-noloop-teacher.tar` | #71 C 组的自生成回放数据（文本约 1.4 GB、top-32 约 17 GB），见单元格 7 的 #71 C 组 |
 | `$DRIVE_DIR/upload/replay-sys-text.tar`、`replay-sys-teacher.tar` | #71 带系统提示的两组回放 free_sys_chat、free_sys_chat_think（系统提示由参考模型按元指令写出；文本约 0.34 GB、top-32 约 4.5 GB），打包方法见单元格 7 的 #71 C 组 |
+| `$DRIVE_DIR/upload/replay-topup-inputs/` | 回放补充生成的输入：补充提示、`plan.json`、`base.json`、每步 ASR token 数、参考模型 `ref-lm/`、GlotLID 模型，见第 7 节 |
+| `$DRIVE_DIR/upload/replay-topup1-text.tar`、`replay-topup1-teacher.tar` | Colab 上补充生成的回放（约 1 GB 与 11 GB），由 `replay_topup.py` 写出，`setup.sh` 在原有回放之后解开 |
 | `$DRIVE_DIR/shards/v2b-e0/` | 索引和全部分片（`$SHARDS_DRIVE`） |
 | `$DRIVE_DIR/runs/v2b-4b/` | 训练输出目录：本机训练的输出目录复制过来，不含 `dataset/` |
 | `$DRIVE_DIR/wheels/` | 安装包缓存，第一次运行 `setup.sh` 时生成 |
@@ -493,3 +496,137 @@ while True:
     display(Image(filename = path))
     time.sleep(60)
 ```
+
+## 7. 回放数据的补充生成与一整轮训练（#71 第八轮）
+
+用户 2026-12-01 决定把 c-sys（cont_raw : 系统 : 系统思考 = 2 : 1 : 1）与 c-frmix（free_raw : free_chat : 系统 : 系统思考 : cont_raw = 4 : 1 : 1 : 1 : 1）两个配方各训练一整轮 v2b（317,483 步），其余设置与 3 万步的运行相同（全量微调、语言模型峰值学习率 5e-6、kl32 加尾部项、r = 0.5、拼接批次、预热 1,000 步，余弦日程覆盖整轮），并且一次训练中任何回放样本都不重复。原有的回放数据只够 3 万步左右，所以先在 Colab 上按原来的做法补充生成，再训练。
+
+### 7.1 要补多少
+
+`pipeline/replay/topup.py asr-tokens` 用训练程序自己的函数算出一整轮的训练计划，每一步 ASR 计损失的 token 数是这一步各条样本目标文本的 token 数加结尾的 `<|endoftext|>`（字数除以时长超过 40 的样本训练时跳过，不计入）。与 c-sys 3 万步运行的 `replay_log.jsonl` 逐步核对，30,000 步中只有 2 步多出 30 个 token（训练时读不出的音频被跳过）。一整轮合计 101,716,605 个 ASR 损失 token，平均每步 320.4 个，r = 0.5 时回放约 5,086 万个损失 token。`plan` 再用训练的抽样器（按 token 数在各组之间分配、每组按打乱的顺序取完一遍才重复）逐步模拟两个运行，各组取走的最大量加 8% 余量减去现有样本池，就是要补的量：
+
+| 组 | 一整轮最多取走 | 现有 | 补充 | 补充的生成 |
+| --- | ---: | ---: | ---: | --- |
+| cont_raw | 2,543 万（c-sys） | 1,011 万 | 1,736 万 | 原提示清单中没有生成过的 41,536 篇文档开头（按语言交错，预计用约 2.1 万篇） |
+| free_raw | 2,543 万（c-frmix） | 1,001 万 | 1,745 万 | 原提示清单中没有用过的 46,711 条（第一个 token 已按参考模型的分布抽好，预计用约 2.3 万条） |
+| free_sys_chat | 1,272 万 | 396 万 | 978 万 | 按元指令新抽 32,164 条提示，每种语言保留 1,511 条 |
+| free_sys_chat_think | 1,271 万 | 1,018 万 | 355 万 | 按元指令新抽 1,183 条提示，每种语言保留 39 条 |
+
+free_chat 的现有样本池（2,982 万）够 c-frmix 一整轮（635 万）。带系统提示的两组的提示条数按各语言现有的保留率补到期望保留数比配额多 2.5 个标准差，新的元指令换了种子，渲染与原清单逐字相同。预计解码约 1.25 亿个 token，参考模型的 top-32 约 5,500 万个位置、11 GB。本机的准备（只用 CPU，输出在 `<工作目录>/data/T71t/`）：
+
+```bash
+python -m pipeline.replay.topup asr-tokens --run-config <c-sys 运行>/train_config.json --model-dir qwen3.5-2b-mllm \
+    --out <工作目录>/data/T71t/asr_tokens-v2b-e0.npy --check-log <c-sys 运行>/replay_log.jsonl
+python -m pipeline.replay.topup plan --asr-tokens <工作目录>/data/T71t/asr_tokens-v2b-e0.npy \
+    --replay-dir $DATASET/text/qwen3.5-asr/replay-noloop \
+    --run c-sys-kl32tail-lr5e-6-full=cont_raw=2,free_sys_chat=1,free_sys_chat_think=1 \
+    --run c-frmix-kl32tail-lr5e-6-full=free_raw=4,free_chat=1,free_sys_chat=1,free_sys_chat_think=1,cont_raw=1 \
+    --out <工作目录>/data/T71t/plan.json
+python -m pipeline.replay.topup prompts --plan <工作目录>/data/T71t/plan.json --replay-dir $DATASET/text/qwen3.5-asr/replay-noloop \
+    --model <工作目录>/data/T70/ref-lm --out-dir <工作目录>/data/T71t/inputs/prompts
+python -m pipeline.replay.topup base --replay-dir $DATASET/text/qwen3.5-asr/replay-noloop \
+    --groups cont_raw free_raw free_sys_chat free_sys_chat_think --out <工作目录>/data/T71t/inputs/base.json
+```
+
+`plan.json`、`asr_tokens-v2b-e0.npy`、`base.json`、`prompts/<组>/train/prompts-topup1.jsonl`、参考模型目录 `ref-lm/`（`run.sh export` 的输出）和 GlotLID 的 `glotlid/model_v3.bin` 一起放在 `$DRIVE_DIR/upload/replay-topup-inputs/`（约 5.4 GB）。
+
+### 7.2 补充生成（`replay_topup.py`）
+
+驱动程序在 Colab 上依次核对原有数据（`base.json`）、放好输入、建立 vLLM 环境（vLLM 0.28.0、transformers 5.16.1，与本机生成原有数据的环境相同，安装包缓存在 `$DRIVE_DIR/wheels-vllm/`）和语言识别环境（Python 3.12 与 fasttext-wheel 0.9.2），然后生成、整理（`finalize --part topup1`，带系统提示的两组按配额截取）、判断语言、计算 top-32 并抽样对照，再用训练的读取程序检查补充的样本、按每步的 ASR token 数模拟一整轮，确认两个运行都不重复，最后把补充的文件打成两个 tar 写到 `$DRIVE_DIR/upload/`。采样设置、循环检查与整条丢弃、16k 上限、元指令和重新采样的规则都与原有数据相同。原有文件都不改动：补充的提示、索引和新编号的 shard 都是新文件（`pipeline/replay/store.py`「补充生成」），训练读取时 `samples-topup1.jsonl` 接在 `samples.jsonl` 后面。
+
+生成与 top-32 每段一小时，段与段之间把新文件同步到 `$DRIVE_DIR/replay-topup1/stage/`，会话中断时最多损失一段；新的会话重新运行驱动程序时从那里取回，接着做。状态、日志和读取检查的报告在 `$DRIVE_DIR/replay-topup1/`（`status.json`、`driver.log`、`reader.json`），各步的详细日志在本地的 `$WORK_DIR/replay-topup1/logs/`。用时按 G4 估计：环境第一次约 15 分钟（以后约 5 分钟），生成约 3.5 小时（解码速度按每秒 1 万 token 估计，本机 RTX 5090 在 256 条并发时为 7,700–9,600），整理与语言识别约 15 分钟，top-32 约 35 分钟，检查与打包约 20 分钟，合计约 5 小时、50 个计算单元。本地盘另用约 30 GB（vLLM 环境、参考模型、GlotLID 与补充数据，完成后删掉前三项）；Drive 上安装包缓存约 6 GB、暂存目录与两个 tar 各约 12 GB，确认 tar 无误后暂存目录可以删除。
+
+### 7.3 一整轮的训练（`c_runs.py` 第八轮）
+
+`c_runs.py` 登记了 `c-sys-kl32tail-lr5e-6-full` 与 `c-frmix-kl32tail-lr5e-6-full`，回放配方与 3 万步的同名运行相同，训练长度由训练计划算出（`--epochs 1`）。开始前驱动程序用 `topup check` 按每步的 ASR token 数模拟一整轮，有组会重复取样时停下（`blocked`）。检查点仍每 2,500 步保存，`trainer_state.pt`（22.6 GB）只留最近一个；`language_model.safetensors` 只在每 25,000 步和最后一步保留（`train.py --keep-language-model-every 25000`），训练中每 10 分钟把新的复制到 Drive 的 `runs/<运行名>/checkpoint-<步数>/`，复制完才删本地的，每个运行在 Drive 上约 13 个、49 GB，评测时下载需要的检查点即可。续训状态默认每 25,000 步同步到 Drive 一次（`C71_FULL_STATE_SYNC_STEPS`，`C71_STATE_SYNC_STEPS` 明确给出时以它为准），会话意外断开时最多损失约 2 小时；每次同步把上一份放进 Drive 的回收站，一个运行约 270 GB，Drive 剩余约 18 TB，够用，以后在网页上清空回收站即可。G4 上 3 万步的回放运行实测 7,297 秒（含每 2,500 步的 dev 损失与保存），按步数放大，一个运行约 21.5 小时，两个运行约 44 小时、440 个计算单元，跨两到三个会话：驱动程序在会话时限（23 小时）前保存并停下，新的会话重新启动驱动程序即从 Drive 上的 `trainer_state.pt` 续训。本地盘的峰值约 195 GB（分片窗口 80 GB、回放数据 35 GB、保存时两份续训状态 45 GB 等）。
+
+### 7.4 Colab 单元格
+
+依次运行。每个新会话都从单元格 1 开始；补充生成完成之前（`$DRIVE_DIR/replay-topup1/status.json` 的 phase 不是 done）运行单元格 5，完成之后运行单元格 6。
+
+**单元格 1：挂载 Drive。**
+
+```python
+from google.colab import drive
+drive.mount("/content/drive")
+```
+
+**单元格 2：路径。** `DATASET` 必须与本机的 `$DATASET` 相同。
+
+```python
+import os
+
+os.environ["DRIVE_DIR"] = "/content/drive/MyDrive/qwen3.5-asr"
+os.environ["DATASET"] = "<与本机相同的 $DATASET 路径>"
+os.environ["WORK_DIR"] = "/content/work"
+os.environ["REPO"] = "/content/qwen3.5-asr"
+os.environ["SHARDS_DRIVE"] = os.environ["DRIVE_DIR"] + "/shards/v2b-e0"
+os.environ["SHARDS_LOCAL"] = "/content/shards"
+os.environ["INDEX"] = os.environ["SHARDS_DRIVE"] + "/index.json"
+os.environ["PY"] = os.environ["WORK_DIR"] + "/envs/mllm-train/bin/python"
+os.environ["MODEL_NAME"] = "qwen3.5-2b-mllm"
+```
+
+**单元格 3、4：代码与环境。** `setup.sh` 解开原有回放和（存在时）补充生成的两个 tar。
+
+```bash
+%%bash
+git clone -b exp/v2 https://github.com/LUOXIAO92/qwen3.5-mllm "$REPO"
+bash "$REPO/pipeline/colab/setup.sh"
+```
+
+**单元格 5：补充生成，接着开始一整轮的训练。** 两个驱动程序先后在后台运行，补充生成成功（退出码 0）才开始训练。
+
+```python
+import os
+import subprocess
+
+train_env = (
+    "C71_RUNS=c-sys-kl32tail-lr5e-6-full,c-frmix-kl32tail-lr5e-6-full "
+    "C71_TRAIN_ONLY=1 C71_SKIP_SMOKE=1"
+)
+driver = subprocess.Popen(
+    args = [
+        "bash",
+        "-c",
+        f'"$PY" -m pipeline.colab.replay_topup >> "$WORK_DIR/topup-driver.out" 2>&1 && '
+        f'{train_env} "$PY" -m pipeline.colab.c_runs >> "$WORK_DIR/c71-driver.out" 2>&1',
+    ],
+    cwd = os.environ["REPO"],
+    start_new_session = True,
+)
+```
+
+**单元格 6：补充生成已经完成后（新的会话），只启动训练。**
+
+```python
+import os
+import subprocess
+
+env = dict(
+    os.environ,
+    C71_RUNS = "c-sys-kl32tail-lr5e-6-full,c-frmix-kl32tail-lr5e-6-full",
+    C71_TRAIN_ONLY = "1",
+    C71_SKIP_SMOKE = "1",
+)
+driver = subprocess.Popen(
+    args = [os.environ["PY"], "-m", "pipeline.colab.c_runs"],
+    cwd = os.environ["REPO"],
+    env = env,
+    start_new_session = True,
+    stdout = open(file = os.environ["WORK_DIR"] + "/c71-driver.out", mode = "a"),
+    stderr = subprocess.STDOUT,
+)
+```
+
+**单元格 7：查看进度。**
+
+```bash
+%%bash
+tail -n 5 "$DRIVE_DIR/replay-topup1/driver.log" 2>/dev/null
+tail -n 5 "$DRIVE_DIR/runs/c71-status/driver.log" 2>/dev/null
+tail -n 2 "$WORK_DIR"/v2b-2b-cpt77-c-*-full.log 2>/dev/null
+df -h / | tail -1
+```
+
+只想先看估计时，单元格 5 中的两个命令前分别加 `TOPUP_ESTIMATE_ONLY=1`、`C71_ESTIMATE_ONLY=1`。驱动程序停在 `blocked` 或 `error` 时，原因写在对应 `status.json` 的 error 中，修好后重新运行同一个单元格即可。
