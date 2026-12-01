@@ -20,6 +20,17 @@
 
 每次运行写一个新的 shard，样本完成时先写二进制、后写索引行。启动时 `repair` 按索引截掉多出的二进制尾部，
 并丢弃写到一半的最后一行，因此进程中途退出后可以直接续跑。
+
+补充生成（#71，`topup.py`）：已有的文件都不改动，补充的样本放在新的文件里，文件名带部分名称（例如 topup1）：
+
+    prompts-<部分>.jsonl           # 补充的提示，每行有 part 字段；编号与 prompts.jsonl 不重复（取其中没有生成过的行时编号不变）
+    raw/shard-<新编号>.*           # 补充生成的 shard，编号接在原有的之后
+    raw/runs-<部分>.jsonl、raw/inflight-<部分>.pkl
+    samples-<部分>.jsonl           # finalize --part 写出的这一部分的最终索引，字段与 samples.jsonl 相同
+    teacher/shard-<新编号>.*、teacher/progress-<部分>.jsonl、teacher/runs-<部分>.jsonl、teacher/verify-<部分>.jsonl
+
+读取时 `samples.jsonl` 之后依次接上各个 `samples-<部分>.jsonl`（按文件名排序）。有 `prompts-<部分>.jsonl` 的部分
+（`supplement_parts`）只进入它自己的索引，不进入 `samples.jsonl`。
 """
 
 import json
@@ -43,6 +54,46 @@ def shard_paths(raw_dir, number):
 
 def list_shards(raw_dir):
     return sorted(int(path.stem.split("-")[1]) for path in Path(raw_dir).glob("shard-*.jsonl"))
+
+
+def part_file(directory, stem, part = None, suffix = ".jsonl"):
+    """<stem>.jsonl，或补充部分 part 的 <stem>-<part>.jsonl。"""
+    return Path(directory) / (f"{stem}-{part}{suffix}" if part else f"{stem}{suffix}")
+
+
+def index_files(directory, stem):
+    """<stem>.jsonl（存在时）及其后按文件名排序的各个补充文件 <stem>-<部分>.jsonl。"""
+    directory = Path(directory)
+    base = directory / f"{stem}.jsonl"
+    return ([base] if base.exists() else []) + sorted(directory.glob(pattern = f"{stem}-*.jsonl"))
+
+
+def supplement_parts(split_dir):
+    """有单独提示清单 prompts-<部分>.jsonl 的补充部分名称（按名称排序）。"""
+    return [
+        path.name[len("prompts-"): -len(".jsonl")]
+        for path in index_files(directory = split_dir, stem = "prompts")
+        if path.name.startswith("prompts-")
+    ]
+
+
+def load_prompts(split_dir):
+    """一个划分的全部提示：prompts.jsonl 加各个 prompts-<部分>.jsonl，按 prompt_index 排序。补充清单中与原清单同编号的行
+    （取原清单中没有生成过的行作补充提示时）以补充清单的为准，它多一个 part 字段。"""
+    rows = {}
+    for path in index_files(directory = split_dir, stem = "prompts"):
+        with open(path, encoding = "utf-8") as handle:
+            for line in handle:
+                row = json.loads(line)
+                rows[row["prompt_index"]] = row
+    return [rows[index] for index in sorted(rows)]
+
+
+def in_part(record, part, parts):
+    """生成记录是否属于这一部分：part 为 None 时是不属于任何补充部分（parts）的记录，否则是 part 字段等于它的记录。"""
+    if part is None:
+        return record.get("part") not in parts
+    return record.get("part") == part
 
 
 def gen_tokens(record):

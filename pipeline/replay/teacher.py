@@ -23,6 +23,10 @@ out_dtype = torch.float32)`），log-sum-exp 与 top-32 都在 float32 上计算
     teacher/progress.jsonl             # 已完成的样本，断点续跑用
     teacher/meta.json                  # 格式说明与计算设置
 
+补充生成（`topup.py`，store.py「补充生成」）：`--plan cont_raw:train@topup1` 只计算 samples-topup1.jsonl 中保留的样本，
+新的 shard 写出新的 teacher shard，进度、运行记录和核对结果写到 progress-topup1.jsonl、runs-topup1.jsonl、verify-topup1.jsonl，
+原有文件不改动（meta.json 已存在时不重写）。
+
 每个生成 token 占 32 × 4 + 32 × 2 + 4 + 4 = 200 字节。由存下的数可以还原：top-32 的概率 p_i = exp(top_lp_i)；
 top-32 之外的尾部概率 1 - Σ_i p_i；原始 logit = top_lp_i + lse（temperature 不为 1 时可用 logit 重新归一化，但尾部只有
 总量没有细节）。对数概率存成 float16，概率最高的几个 token（对数概率接近 0）精度最高：|对数概率| < 1 时误差不超过 5e-4，
@@ -43,7 +47,16 @@ import numpy as np
 
 from pipeline.replay.generate import parse_plan
 from pipeline.replay.groups import THINK_GROUPS
-from pipeline.replay.store import ShardReader, list_shards, read_all_records, shard_paths
+from pipeline.replay.store import (
+    ShardReader,
+    in_part,
+    index_files,
+    list_shards,
+    part_file,
+    read_all_records,
+    shard_paths,
+    supplement_parts,
+)
 
 TOP = 32
 SUFFIXES = {
@@ -86,27 +99,46 @@ def build_sequence(record, reader):
 EXCLUDE_UNCLOSED_THINK = False
 
 
-def kept_records(split_dir):
-    """要计算 top-32 的样本：有生成片段，并且 finalize 写出的 samples.jsonl 中 keep 为真（丢弃循环的目录中有循环的样本不算）。"""
+def kept_records(split_dir, part = None):
+    """要计算 top-32 的样本：有生成片段，并且 finalize 写出的 samples.jsonl（及补充的 samples-<部分>.jsonl）中 keep 为真
+    （丢弃循环的目录中有循环的样本不算）。part 给出时只取这一补充部分的样本，否则不含有单独提示清单的补充部分。"""
     split_dir = Path(split_dir)
     raw_dir = split_dir / "raw"
     if not raw_dir.exists():
         return []
-    records = [record for record in read_all_records(raw_dir = raw_dir) if any("gen" in piece for piece in record["pieces"])]
-    samples_path = split_dir / "samples.jsonl"
+    parts = supplement_parts(split_dir = split_dir)
+    records = [
+        record for record in read_all_records(raw_dir = raw_dir)
+        if any("gen" in piece for piece in record["pieces"]) and in_part(record = record, part = part, parts = parts)
+    ]
+    samples_path = part_file(directory = split_dir, stem = "samples", part = part)
     if not samples_path.exists():
-        raise SystemExit(f"{split_dir} 还没有 samples.jsonl，先运行 finalize")
+        raise SystemExit(f"{split_dir} 还没有 {samples_path.name}，先运行 finalize")
     exclude_unclosed = EXCLUDE_UNCLOSED_THINK and split_dir.parent.name in THINK_GROUPS
-    with open(samples_path, encoding = "utf-8") as handle:
-        keep = {row["sample_id"]: row["keep"] and (not exclude_unclosed or row.get("think_closed") is True) for row in map(json.loads, handle)}
+    keep = {}
+    for path in index_files(directory = split_dir, stem = "samples"):
+        with open(path, encoding = "utf-8") as handle:
+            for row in map(json.loads, handle):
+                keep[row["sample_id"]] = row["keep"] and (not exclude_unclosed or row.get("think_closed") is True)
     missing = [record["sample_id"] for record in records if record["sample_id"] not in keep]
     if missing:
         raise SystemExit(f"{split_dir} 的 samples.jsonl 比生成结果旧（缺 {len(missing)} 条），先重新运行 finalize")
     return [record for record in records if keep[record["sample_id"]]]
 
 
-def split_tokens(replay_dir, group, split):
-    records = kept_records(split_dir = Path(replay_dir) / group / split)
+def done_samples(teacher_dir):
+    """已经算完的样本：progress.jsonl 与各个补充部分的 progress-<部分>.jsonl 中记下的 sample_id（写到一半的最后一行忽略）。"""
+    done = set()
+    for path in index_files(directory = teacher_dir, stem = "progress"):
+        with open(path, encoding = "utf-8") as handle:
+            for line in handle:
+                if line.endswith("\n"):
+                    done.update(json.loads(line)["sample_ids"])
+    return done
+
+
+def split_tokens(replay_dir, group, split, part = None):
+    records = kept_records(split_dir = Path(replay_dir) / group / split, part = part)
     return len(records), sum(piece["length"] for record in records for piece in record["pieces"] if "gen" in piece)
 
 
@@ -163,23 +195,20 @@ class Teacher:
                 del logits
         return [torch.cat([part[k] for part in outputs]).cpu().numpy() for k in range(4)]
 
-    def run_split(self, group, split, deadline):
+    def run_split(self, group, split, deadline, part = None):
+        """计算一个划分；part 给出时只算这一补充部分的样本，进度与运行记录写到 progress-<part>.jsonl、runs-<part>.jsonl。"""
         args = self.args
         split_dir = Path(args.replay_dir) / group / split
         raw_dir = split_dir / "raw"
         teacher_dir = split_dir / "teacher"
         teacher_dir.mkdir(parents = True, exist_ok = True)
-        records = kept_records(split_dir = split_dir)
-        progress_path = teacher_dir / "progress.jsonl"
-        done = set()
-        if progress_path.exists():
-            with open(progress_path, encoding = "utf-8") as handle:
-                for line in handle:
-                    if line.endswith("\n"):
-                        done.update(json.loads(line)["sample_ids"])
+        records = kept_records(split_dir = split_dir, part = part)
+        progress_path = part_file(directory = teacher_dir, stem = "progress", part = part)
+        label = f"{group}/{split}" + (f"@{part}" if part else "")
+        done = done_samples(teacher_dir = teacher_dir)
         pending = [record for record in records if record["sample_id"] not in done]
         if not pending:
-            print(f"[{group}/{split}] 全部 {len(records)} 条已完成", flush = True)
+            print(f"[{label}] 全部 {len(records)} 条已完成", flush = True)
             return True
         # 预先分配与 raw shard 等长的数组；新文件以稀疏方式创建，写入时才占用磁盘
         needed = 0
@@ -194,7 +223,7 @@ class Teacher:
                 needed += size
         pending_tokens = sum(piece["length"] for record in pending for piece in record["pieces"] if "gen" in piece)
         if free_bytes(path = teacher_dir) - pending_tokens * BYTES_PER_TOKEN < args.min_free_gb * 1e9:
-            raise SystemExit(f"[{group}/{split}] 写完后磁盘剩余将少于 {args.min_free_gb} GB，停止")
+            raise SystemExit(f"[{label}] 写完后磁盘剩余将少于 {args.min_free_gb} GB，停止")
         meta = {
             "top_k": TOP,
             "files": {name: {"suffix": suffix, "dtype": np.dtype(dtype).name, "width": width} for name, (suffix, dtype, width) in SUFFIXES.items()},
@@ -203,7 +232,10 @@ class Teacher:
             "model": Path(args.mllm).name,
             "dtype": "bfloat16 前向，输出层 bfloat16 输入、float32 输出",
         }
-        (teacher_dir / "meta.json").write_text(json.dumps(meta, ensure_ascii = False, indent = 2) + "\n", encoding = "utf-8")
+        meta_path = teacher_dir / "meta.json"
+        if part is None or not meta_path.exists():
+            # 补充生成时不改写原有的 meta.json（内容相同）
+            meta_path.write_text(json.dumps(meta, ensure_ascii = False, indent = 2) + "\n", encoding = "utf-8")
 
         reader = ShardReader(raw_dir = raw_dir)
         lengths = {record["sample_id"]: len(build_sequence(record = record, reader = reader)[0]) for record in pending}
@@ -236,7 +268,7 @@ class Teacher:
         t_log = t_start
         tokens = 0
         samples = 0
-        print(f"[{group}/{split}] 开始：已完成 {len(done)} 条，剩余 {len(pending)} 条 {pending_tokens} 个生成 token，{len(batches)} 批", flush = True)
+        print(f"[{label}] 开始：已完成 {len(records) - len(pending)} 条，剩余 {len(pending)} 条 {pending_tokens} 个生成 token，{len(batches)} 批", flush = True)
         for batch in batches:
             if time.time() >= deadline:
                 break
@@ -270,11 +302,12 @@ class Teacher:
             now = time.time()
             if now - t_log >= args.log_every:
                 t_log = now
-                print(f"[{group}/{split}] {now - t_start:.0f}s 完成 {samples} 条，{tokens} 个生成 token（{tokens / (now - t_start):.0f} tok/s）", flush = True)
+                print(f"[{label}] {now - t_start:.0f}s 完成 {samples} 条，{tokens} 个生成 token（{tokens / (now - t_start):.0f} tok/s）", flush = True)
         elapsed = time.time() - t_start
         run = {
             "group": group,
             "split": split,
+            "part": part,
             "samples": samples,
             "tokens": tokens,
             "seconds": round(elapsed, 1),
@@ -283,24 +316,22 @@ class Teacher:
             "max_batch_tokens": args.max_batch_tokens,
             "finished_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         }
-        with open(teacher_dir / "runs.jsonl", "a", encoding = "utf-8") as handle:
+        with open(part_file(directory = teacher_dir, stem = "runs", part = part), "a", encoding = "utf-8") as handle:
             handle.write(json.dumps(run, ensure_ascii = False) + "\n")
-        print(f"[{group}/{split}] 本次 {elapsed:.0f}s，完成 {samples} 条，{tokens} 个生成 token（{tokens / max(elapsed, 1e-9):.0f} tok/s）", flush = True)
+        print(f"[{label}] 本次 {elapsed:.0f}s，完成 {samples} 条，{tokens} 个生成 token（{tokens / max(elapsed, 1e-9):.0f} tok/s）", flush = True)
         return samples == len(pending)
 
-    def verify(self, group, split, count, seed = 0, per_sample = 1024):
+    def verify(self, group, split, count, seed = 0, per_sample = 1024, part = None):
         """抽 count 条已完成的样本单条前向（不填充），每条随机取至多 per_sample 个生成位置，在 float64 上算整个词表的
         log softmax，与保存的数对照；同时在同一份隐状态上重算保存算法（float32 输出层），单独检查输出层与 top-32 的计算。
-        与 vLLM 采样时记录的对数概率对照时，跳过在元指令上下文中写出的系统提示片段。"""
+        与 vLLM 采样时记录的对数概率对照时，跳过在元指令上下文中写出的系统提示片段。part 给出时只从这一补充部分中抽，
+        结果写到 verify-<part>.jsonl。"""
         torch = self.torch
         split_dir = Path(self.args.replay_dir) / group / split
         raw_dir = split_dir / "raw"
         teacher_dir = split_dir / "teacher"
-        done = set()
-        with open(teacher_dir / "progress.jsonl", encoding = "utf-8") as handle:
-            for line in handle:
-                done.update(json.loads(line)["sample_ids"])
-        records = [record for record in kept_records(split_dir = split_dir) if record["sample_id"] in done]
+        done = done_samples(teacher_dir = teacher_dir)
+        records = [record for record in kept_records(split_dir = split_dir, part = part) if record["sample_id"] in done]
         rng = np.random.default_rng(seed = seed)
         picks = [records[index] for index in rng.choice(len(records), size = min(count, len(records)), replace = False)]
         reader = ShardReader(raw_dir = raw_dir)
@@ -365,6 +396,7 @@ class Teacher:
         result = {
             "group": group,
             "split": split,
+            "part": part,
             "samples": len(picks),
             "positions": checked,
             "top_id_set_mismatch": id_mismatch,
@@ -379,7 +411,7 @@ class Teacher:
             },
         }
         print(json.dumps(result, ensure_ascii = False), flush = True)
-        with open(teacher_dir / "verify.jsonl", "a", encoding = "utf-8") as handle:
+        with open(part_file(directory = teacher_dir, stem = "verify", part = part), "a", encoding = "utf-8") as handle:
             handle.write(json.dumps(result, ensure_ascii = False) + "\n")
         return result
 
@@ -408,19 +440,31 @@ def main():
     parser.add_argument("--exclude-unclosed-think", action = "store_true", help = "free_chat_think 中没有写出 </think> 的样本不计算")
     parser.add_argument("--log-every", type = float, default = 60)
     args = parser.parse_args()
-    # 计划中的「部分」只用于生成，这里按（组, 划分）去重
-    plan = list(dict.fromkeys((group, split) for group, split, _ in parse_plan(plan = args.plan)))
+    # 计划中的「部分」：有单独提示清单的补充部分（store.py「补充生成」）单独计算；提示清单中 part 字段的分部（例如
+    # prompt_chat@instruct）只用于生成，这里按（组, 划分）去重
+    plan = list(dict.fromkeys(
+        (group, split, part if part in supplement_parts(split_dir = Path(args.replay_dir) / group / split) else None)
+        for group, split, part in parse_plan(plan = args.plan)
+    ))
     global EXCLUDE_UNCLOSED_THINK
     EXCLUDE_UNCLOSED_THINK = args.exclude_unclosed_think
 
     if args.estimate:
         total = 0
         rows = []
-        for group, split in plan:
-            samples, tokens = split_tokens(replay_dir = args.replay_dir, group = group, split = split)
+        for group, split, part in plan:
+            samples, tokens = split_tokens(replay_dir = args.replay_dir, group = group, split = split, part = part)
             total += tokens
-            rows.append({"group": group, "split": split, "samples": samples, "gen_tokens": tokens, "teacher_bytes": tokens * BYTES_PER_TOKEN})
-            print(f"{group}/{split}: {samples} 条，{tokens:,} 个生成 token，需要 {tokens * BYTES_PER_TOKEN / 1e9:.2f} GB", flush = True)
+            rows.append({
+                "group": group,
+                "split": split,
+                "part": part,
+                "samples": samples,
+                "gen_tokens": tokens,
+                "teacher_bytes": tokens * BYTES_PER_TOKEN,
+            })
+            label = f"{group}/{split}" + (f"@{part}" if part else "")
+            print(f"{label}: {samples} 条，{tokens:,} 个生成 token，需要 {tokens * BYTES_PER_TOKEN / 1e9:.2f} GB", flush = True)
         free = free_bytes(path = args.replay_dir)
         print(f"合计 {total:,} 个生成 token，需要 {total * BYTES_PER_TOKEN / 1e9:.2f} GB（每 token {BYTES_PER_TOKEN} 字节）；数据盘剩余 {free / 1e9:.1f} GB", flush = True)
         print(json.dumps({"splits": rows, "total_tokens": total, "total_bytes": total * BYTES_PER_TOKEN, "free_bytes": free}), flush = True)
@@ -428,16 +472,16 @@ def main():
 
     teacher = Teacher(args = args)
     if args.verify:
-        for group, split in plan:
-            teacher.verify(group = group, split = split, count = args.verify)
+        for group, split, part in plan:
+            teacher.verify(group = group, split = split, count = args.verify, part = part)
         return
     deadline = time.time() + args.time_budget
     all_done = True
-    for group, split in plan:
+    for group, split, part in plan:
         if time.time() >= deadline:
             all_done = False
             break
-        finished = teacher.run_split(group = group, split = split, deadline = deadline)
+        finished = teacher.run_split(group = group, split = split, deadline = deadline, part = part)
         all_done = all_done and finished
         if not finished:
             break

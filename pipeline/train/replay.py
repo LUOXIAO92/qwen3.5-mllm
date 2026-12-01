@@ -27,6 +27,11 @@
 固定顺序取样，取完一遍重新打乱再取。抽样器的状态（预算、各组已取 token 数、轮次、位置）随检查点保存在
 trainer_state.pt 的 replay 项中，只由这些状态和每步的 A 决定，不用其他随机数。
 
+每组的样本是 samples.jsonl 中的样本，后面依次接上补充生成的 samples-<部分>.jsonl（#71 一整轮的训练，见
+pipeline/replay/store.py「补充生成」与 pipeline/replay/topup.py）。打乱的顺序随样本数改变，所以状态中另记各组的样本数，
+续训时读到的样本数不同就停下（例如一段训练开始后才解开补充生成的数据）。一整轮中是否会重复取样，可以用
+python -m pipeline.replay.topup check 按每步的 A 预先模拟。
+
 长样本与拼接
 ============
 
@@ -77,7 +82,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from pipeline.replay.store import ShardReader
+from pipeline.replay.store import ShardReader, index_files
 from pipeline.replay.teacher import SUFFIXES as TEACHER_SUFFIXES
 from pipeline.replay.teacher import teacher_paths
 from pipeline.train.data import IGNORE_INDEX
@@ -153,9 +158,10 @@ def count_tokens(pieces):
 
 
 class ReplayGroup:
-    """一组一个划分的回放样本：samples.jsonl 中 keep 为真、有计损失 token 的行。
+    """一组一个划分的回放样本：samples.jsonl 及补充生成的 samples-<部分>.jsonl（按文件名排序接在后面，见
+    pipeline/replay/store.py「补充生成」）中 keep 为真、有计损失 token 的行。
 
-    只在内存中保留每行在文件中的位置、shard 编号、总长和损失 token 数，用到时再读出这一行（行中有生成文本，较大）。
+    只在内存中保留每行所在的文件和位置、shard 编号、总长和损失 token 数，用到时再读出这一行（行中有生成文本，较大）。
     token 从 raw/ 的 shard 读，参考模型的 top-32 从 teacher/ 读（kl32 和回放差距评测用），都是内存映射。
     """
 
@@ -168,43 +174,58 @@ class ReplayGroup:
         self.samples_path = self.directory / "samples.jsonl"
         if not self.samples_path.exists():
             raise FileNotFoundError(f"没有找到回放样本 {self.samples_path}")
-        offsets, shards, totals, losses = [], [], [], []
-        position = 0
-        with open(file = self.samples_path, mode = "rb") as handle:
-            for line in handle:
-                start = position
-                position += len(line)
-                if not line.strip():
-                    continue
-                record = json.loads(s = line)
-                if not record.get("keep"):
-                    continue
-                total, loss = count_tokens(pieces = record["pieces"])
-                if loss == 0:
-                    continue
-                offsets.append(start)
-                shards.append(int(record["shard"]))
-                totals.append(total)
-                losses.append(loss)
+        self.index_paths = index_files(directory = self.directory, stem = "samples")
+        files, offsets, shards, totals, losses = [], [], [], [], []
+        seen = set()
+        for number, path in enumerate(self.index_paths):
+            position = 0
+            with open(file = path, mode = "rb") as handle:
+                for line in handle:
+                    start = position
+                    position += len(line)
+                    if not line.strip():
+                        continue
+                    record = json.loads(s = line)
+                    if record["sample_id"] in seen:
+                        raise ValueError(f"{self.directory} 的索引中 {record['sample_id']} 出现了两次（{path.name}）")
+                    seen.add(record["sample_id"])
+                    if not record.get("keep"):
+                        continue
+                    total, loss = count_tokens(pieces = record["pieces"])
+                    if loss == 0:
+                        continue
+                    files.append(number)
+                    offsets.append(start)
+                    shards.append(int(record["shard"]))
+                    totals.append(total)
+                    losses.append(loss)
         if not offsets:
             raise ValueError(f"{self.samples_path} 中没有可用的回放样本")
+        self.files = np.asarray(a = files, dtype = np.int16)
         self.offsets = np.asarray(a = offsets, dtype = np.int64)
         self.shards = np.asarray(a = shards, dtype = np.int32)
         self.totals = np.asarray(a = totals, dtype = np.int64)
         self.losses = np.asarray(a = losses, dtype = np.int64)
         self.raw = ShardReader(raw_dir = self.directory / "raw")
         self._teacher = {}
-        self._handle = None
+        self._handles = {}
 
     def __len__(self):
         return len(self.offsets)
 
+    def file_counts(self):
+        """{索引文件名: 可用样本数}。"""
+        counts = np.bincount(self.files, minlength = len(self.index_paths))
+        return {path.name: int(count) for path, count in zip(self.index_paths, counts)}
+
     def record(self, index):
-        """samples.jsonl 中第 index 个可用样本的完整一行。"""
-        if self._handle is None:
-            self._handle = open(file = self.samples_path, mode = "rb")
-        self._handle.seek(int(self.offsets[index]))
-        return json.loads(s = self._handle.readline())
+        """索引中第 index 个可用样本的完整一行。"""
+        number = int(self.files[index])
+        if number not in self._handles:
+            self._handles[number] = open(file = self.index_paths[number], mode = "rb")
+        handle = self._handles[number]
+        handle.seek(int(self.offsets[index]))
+        return json.loads(s = handle.readline())
 
     def teacher_arrays(self, shard):
         """teacher/ 中 shard 的 top_ids、top_lp、lse、lp 四个数组（内存映射），与 raw shard 的生成 token 逐行对应。"""
@@ -314,6 +335,8 @@ class ReplaySampler:
             "tokens": {name: 0 for name in self.names},
             "epoch": {name: 0 for name in self.names},
             "position": {name: 0 for name in self.names},
+            # 各组的样本数：样本的顺序由它决定，续训时样本数变了（例如中途加入补充生成的样本）就不能接着取
+            "sizes": {name: len(self.losses[name]) for name in self.names},
         }
 
     def order(self, name, epoch):
@@ -359,7 +382,15 @@ class ReplaySampler:
     def load_state_dict(self, state):
         if set(state["tokens"]) != set(self.names):
             raise ValueError(f"续训状态中的回放组 {sorted(state['tokens'])} 与本次 {sorted(self.names)} 不一致")
+        sizes = {name: len(self.losses[name]) for name in self.names}
+        # 加入样本数之前的检查点没有 sizes，不核对
+        if "sizes" in state and state["sizes"] != sizes:
+            raise ValueError(
+                f"续训状态中各回放组的样本数 {state['sizes']} 与本次读到的 {sizes} 不一致：样本的顺序随样本数改变，"
+                "续训时回放数据（含补充生成的 samples-<部分>.jsonl）必须与开始训练时相同"
+            )
         self.state = json.loads(s = json.dumps(obj = state))
+        self.state["sizes"] = sizes
 
 
 def route(samples, inline_max_tokens, micro_batch_tokens):
@@ -570,6 +601,8 @@ class Replay:
                     "tokens": int(group.totals.sum()),
                     "longest": int(group.totals.max()),
                     "over_inline": int((group.totals > self.inline_max_tokens).sum()),
+                    # 各索引文件（samples.jsonl 与补充生成的 samples-<部分>.jsonl）中可用的样本数
+                    "files": group.file_counts(),
                 }
                 for name, group in self.groups.items()
             },

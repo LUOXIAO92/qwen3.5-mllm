@@ -39,6 +39,10 @@ free_sys_chat_think）中没有写出 `</think>` 的样本（含用户消息没�
 `--lang-quota eval=17,train=611,free_sys_chat_think:train=111` 时，带元指令的样本按提示清单的顺序，每种元指令语言（`meta_lang`）
 只用前这么多条保留的样本，多出的 `keep` 为假、`drop_reason` 为 `lang_quota`。提示清单按语言交错排列，样本是否保留与长度无关，
 所以这样截取不改变长度分布。
+
+`--part topup1`（补充生成，`topup.py`）时只整理 part 为 topup1 的样本，写出 `samples-topup1.jsonl`，`samples.jsonl` 不变，
+`--lang-quota` 只在这一部分的样本上计。不给 `--part` 时，有单独提示清单（`prompts-<部分>.jsonl`）的补充样本不进入
+`samples.jsonl`。
 """
 
 import argparse
@@ -53,7 +57,7 @@ import numpy as np
 from pipeline.replay.degeneration import gzip_ratio, loop_onset, max_window_repeat, near_loop_onset, ngram_repeat_rate
 from pipeline.replay.groups import ALL_GROUPS, SELF_SYSTEM_GROUPS, SPLITS, THINK_GROUPS, self_roles
 from pipeline.replay.meta_prompts import system_problem, user_problem
-from pipeline.replay.store import ShardReader, read_all_records
+from pipeline.replay.store import ShardReader, in_part, load_prompts, part_file, read_all_records, supplement_parts
 from pipeline.tokenizer_fix import check_tokenizer
 
 _CODE_SYMBOLS = set("{}[]();=<>_/\\|$#")
@@ -275,14 +279,32 @@ def parse_quota(text, group, split):
     return values.get(f"{group}:{split}", values.get(split))
 
 
-def finalize_split(replay_dir, group, split, model_dir, jobs, no_filter = False, drop_loops = False, lang_quota = None):
+def finalize_split(
+    replay_dir,
+    group,
+    split,
+    model_dir,
+    jobs,
+    no_filter = False,
+    drop_loops = False,
+    lang_quota = None,
+    part = None,
+):
+    """整理一个划分，写出 samples.jsonl；part 给出时只整理这一补充部分的样本，写出 samples-<part>.jsonl（store.py「补充生成」）。"""
     split_dir = Path(replay_dir) / group / split
     raw_dir = split_dir / "raw"
     if not raw_dir.exists():
         return None
-    with open(split_dir / "prompts.jsonl", encoding = "utf-8") as handle:
-        prompts = {row["prompt_index"]: row for row in map(json.loads, handle)}
-    records = sorted(read_all_records(raw_dir = raw_dir), key = lambda record: record["prompt_index"])
+    prompts = {row["prompt_index"]: row for row in load_prompts(split_dir = split_dir)}
+    # 不给 part 时不含有单独提示清单的补充部分，它们只进入各自的 samples-<部分>.jsonl
+    parts = supplement_parts(split_dir = split_dir)
+    records = sorted(
+        (record for record in read_all_records(raw_dir = raw_dir) if in_part(record = record, part = part, parts = parts)),
+        key = lambda record: record["prompt_index"],
+    )
+    if part is not None and not records:
+        print(f"{group}/{split}@{part}: 没有这一部分的样本", flush = True)
+        return None
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(model_dir)
@@ -309,11 +331,12 @@ def finalize_split(replay_dir, group, split, model_dir, jobs, no_filter = False,
     quota_used = None
     if lang_quota is not None and group in SELF_SYSTEM_GROUPS:
         quota_used = apply_lang_quota(rows = rows, quota = lang_quota)
-    tmp = split_dir / "samples.jsonl.tmp"
+    target = part_file(directory = split_dir, stem = "samples", part = part)
+    tmp = target.with_name(target.name + ".tmp")
     with open(tmp, "w", encoding = "utf-8") as handle:
         for row in rows:
             handle.write(json.dumps(row, ensure_ascii = False) + "\n")
-    tmp.replace(split_dir / "samples.jsonl")
+    tmp.replace(target)
     kept = [row for row in rows if row["keep"]]
     summary = {
         "samples": len(rows),
@@ -327,7 +350,7 @@ def finalize_split(replay_dir, group, split, model_dir, jobs, no_filter = False,
     }
     if quota_used is not None:
         summary["kept_by_meta_lang"] = quota_used
-    print(f"{group}/{split}: {summary}", flush = True)
+    print(f"{group}/{split}{'@' + part if part else ''}: {summary}", flush = True)
     return summary
 
 
@@ -345,6 +368,11 @@ def main():
         default = None,
         help = "带元指令的组每种语言最多保留的样本数，例如 eval=17,train=611,free_sys_chat_think:train=111（按提示清单的顺序取）",
     )
+    parser.add_argument(
+        "--part",
+        default = None,
+        help = "只整理这一补充部分（prompts-<部分>.jsonl 中的提示）的样本，写出 samples-<部分>.jsonl；--lang-quota 只在这些样本上计",
+    )
     args = parser.parse_args()
     for group in args.groups:
         for split in args.splits:
@@ -357,6 +385,7 @@ def main():
                 no_filter = args.no_filter,
                 drop_loops = args.drop_loops,
                 lang_quota = parse_quota(text = args.lang_quota, group = group, split = split),
+                part = args.part,
             )
 
 

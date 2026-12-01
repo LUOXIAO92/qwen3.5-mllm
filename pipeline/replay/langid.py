@@ -6,7 +6,7 @@
 `assistant_text`（思考模式写出 `</think>` 时为其后的正式回答 `answer_text`），模型自己写的 `user_text`、`system_text`
 另判一次。字段：`lang`（项目的语言代码；GlotLID 给出其他语言时为 `other`，文本为空时为 `none`）、`lang_label`、
 `lang_prob`、`script`（字母中占比最高的 Unicode 文字），free_chat 类另有 `user_lang`、`user_lang_label`，带系统提示的两组
-再有 `system_lang`、`system_lang_label`。结果直接写回 `samples.jsonl`。
+再有 `system_lang`、`system_lang_label`。结果直接写回 `samples.jsonl`（`--part topup1` 时为补充生成的 `samples-topup1.jsonl`）。
 """
 
 import argparse
@@ -16,6 +16,7 @@ from collections import Counter
 from pathlib import Path
 
 from pipeline.replay.groups import ALL_GROUPS, SELF_SYSTEM_GROUPS, SELF_USER_GROUPS, SPLITS
+from pipeline.replay.store import part_file
 from pipeline.text.langid import LangIdentifier
 from pipeline.text.langs import GLOTLID_LABELS
 
@@ -47,11 +48,12 @@ def main():
     parser.add_argument("--langid-model", required = True)
     parser.add_argument("--groups", nargs = "+", default = list(GROUPS))
     parser.add_argument("--splits", nargs = "+", default = list(SPLITS))
+    parser.add_argument("--part", default = None, help = "补充生成的部分：处理 samples-<部分>.jsonl（store.py「补充生成」）")
     args = parser.parse_args()
     identifier = LangIdentifier(model_path = args.langid_model)
     for group in args.groups:
         for split in args.splits:
-            path = Path(args.replay_dir) / group / split / "samples.jsonl"
+            path = part_file(directory = Path(args.replay_dir) / group / split, stem = "samples", part = args.part)
             if not path.exists():
                 continue
             with open(path, encoding = "utf-8") as handle:
@@ -72,7 +74,7 @@ def main():
                     handle.write(json.dumps(row, ensure_ascii = False) + "\n")
             tmp.replace(path)
             counts = Counter(row["lang"] for row in rows if row["keep"])
-            print(f"{group}/{split}: {dict(counts.most_common())}", flush = True)
+            print(f"{group}/{split}{'@' + args.part if args.part else ''}: {dict(counts.most_common())}", flush = True)
 
 
 if __name__ == "__main__":

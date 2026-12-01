@@ -23,6 +23,10 @@ token 和它的对数概率；`--topk 20`（默认）时另存参考模型的 to
   结束符或上限，原样保留；每段生成结束时再按 finalize 的规则完整检查一次。循环检测只看前文：在前缀上发现的循环，
   在完整序列上同样存在，所以提前中止丢弃得到的保留集合与「全部生成完再丢弃有循环的样本」完全相同。
 
+补充生成（#71，`topup.py`）：`--plan cont_raw:train@topup1` 只投放 part 为 topup1 的提示（补充的提示在 `prompts-topup1.jsonl`
+中，与 `prompts.jsonl` 一起读入），进度只计这一部分，运行记录写到 `raw/runs-topup1.jsonl`；目标可以写成
+`cont_raw:train@topup1=17000000`。新的样本照常写进新的 shard，原有文件不变。
+
 `--plan` 按顺序处理各个（组, 划分）。每个划分的进度以「保留的生成 token 数」计（筛选模式为循环起点之前的生成 token，
 不筛选模式为全部生成 token，丢弃循环模式为没有循环的样本的全部生成 token），达到目标后停止投放新提示，等在途的样本全部完成。提示按 prompts.jsonl 的顺序投放，
 已完成的跳过，所以最终的样本是提示清单的前若干条，长样本与短样本一样完整保留。
@@ -67,7 +71,7 @@ import numpy as np
 from pipeline.replay.degeneration import degeneration_onset, loop_onset, near_loop_onset
 from pipeline.replay.groups import CHAT_GROUPS, SELF_SYSTEM_GROUPS, THINK_GROUPS, self_roles
 from pipeline.replay.meta_prompts import system_problem, user_problem
-from pipeline.replay.store import TOP_K, ShardReader, ShardWriter, read_all_records, repair
+from pipeline.replay.store import TOP_K, ShardReader, ShardWriter, load_prompts, part_file, read_all_records, repair
 from pipeline.tokenizer_fix import check_tokenizer
 
 MAX_NEW_TOKENS = 16384
@@ -241,8 +245,8 @@ class Generator:
             print(f"[{label}] 已有 {kept_total} 个保留 token，达到目标 {target}，跳过", flush = True)
             inflight_path.unlink(missing_ok = True)
             return True
-        with open(split_dir / "prompts.jsonl", encoding = "utf-8") as handle:
-            prompts = [json.loads(line) for line in handle]
+        # prompts.jsonl 加补充的 prompts-<部分>.jsonl（store.py「补充生成」）
+        prompts = load_prompts(split_dir = split_dir)
         started = done | {stream.state["row"]["prompt_index"] for stream in suspended}
         pending = (row for row in prompts if row["prompt_index"] not in started and (part is None or row.get("part") == part))
         # 模型自己写的各段依次的角色，以及每段（以 <|im_end|> 结束）之后补上的模板 token
@@ -598,7 +602,7 @@ class Generator:
                 "model": os.path.basename(os.path.normpath(args.model)),
                 "finished_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             }
-            with open(raw_dir / "runs.jsonl", "a", encoding = "utf-8") as handle:
+            with open(part_file(directory = raw_dir, stem = "runs", part = part), "a", encoding = "utf-8") as handle:
                 handle.write(json.dumps(run, ensure_ascii = False) + "\n")
         print(
             f"[{label}] 本次 {elapsed:.0f}s，完成 {counters['samples']} 条，解码 {counters['decoded']} token"
