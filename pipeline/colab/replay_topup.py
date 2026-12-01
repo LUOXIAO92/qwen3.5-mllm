@@ -1,41 +1,58 @@
 """#71 自生成回放的补充生成（topup1，用户 2026-12-01）在 Colab 上的无人值守流程：为一整轮的全量微调补足 cont_raw、free_raw、
-free_sys_chat、free_sys_chat_think 四组的训练数据（目标与提示由本机的 `pipeline/replay/topup.py` 算好、写好），生成后打包到
-Google Drive，供以后的会话由 `setup.sh` 解开。生成的设置与原有数据完全相同：同一个参考模型（本机导出的 ref-lm）、vLLM 0.28.0、
-温度 1、不设 top-k / top-p、每条最多 16,384 个生成 token、有循环的样本整条丢弃、带系统提示的组按元指令写系统提示并按语言
-截取同样多的条数、GlotLID 判断语言、参考模型的 top-32 与 log-sum-exp。原有文件都不改动，补充的样本写在新的文件里
+free_sys_chat、free_sys_chat_think 四组的训练数据（目标与提示由本机的 `pipeline/replay/topup.py` 算好、写好），生成的文件压缩后
+分批上传到 Google Drive，供以后的会话由 `setup.sh` 解开。生成的设置与原有数据完全相同：同一个参考模型（本机导出的 ref-lm）、
+vLLM 0.28.0、温度 1、不设 top-k / top-p、每条最多 16,384 个生成 token、有循环的样本整条丢弃、带系统提示的组按元指令写系统提示
+并按语言截取同样多的条数、GlotLID 判断语言、参考模型的 top-32 与 log-sum-exp。原有文件都不改动，补充的样本写在新的文件里
 （`pipeline/replay/store.py`「补充生成」），训练的读取程序自动把它们接在原有样本后面。
 
-步骤（完成的步骤记在 Drive 上 <暂存目录>/status.json 的 done 中，重新运行时跳过；本地盘上的东西每个会话重建）：
+步骤（完成的步骤记在 status.json 的 done 中，重新运行时跳过；本地盘上的东西每个会话重建）：
 
 1. check：核对 setup.sh 解出的原有回放数据与本机相同（base.json：各组 raw、teacher 的 shard 编号，生成记录数，samples.jsonl
-   的行数），补充生成的 shard 才会接着编号。
+   的行数），补充生成的 shard 才会接着编号。<输入目录>/templates.json 存在时先放到回放目录（Colab 上由 replay-noloop-text.tar
+   解出的旧版本没有带系统提示的两组；已有的组必须逐项相同，否则停下），再核对它有各组生成要用的模板 token（between_ids，
+   带系统提示的组另有 system_between_ids），缺了在开始时就停下，不等生成到这一组才出错。
 2. inputs（每个会话）：把 <输入目录>/prompts/ 中的补充提示复制到各组的 train/ 下，参考模型目录 ref-lm 和 GlotLID 模型复制到
-   本地盘；新的会话里再从暂存目录取回已经生成的文件。
+   本地盘。新的会话（本地没有上传登记表）从 Drive 取回已经生成的文件：先按 parts/manifest.json 解出压缩包，再从旧版本的暂存
+   目录 stage/ 取回本地还没有的文件；然后修复 raw shard（store.repair）、删掉没有索引的 shard 数据，把本地有、压缩包中还没有的
+   文件登记上传。
 3. venv（每个会话）：vLLM 环境 envs/replay-vllm（requirements-vllm.txt，安装包缓存在 $DRIVE_DIR/wheels-vllm/）与语言识别环境
    envs/langid（uv 下载的 Python 3.12，requirements-langid.txt，缓存在 $DRIVE_DIR/wheels-vllm/langid/）。
 4. generate：`pipeline.replay.generate`，计划、目标与先验取自 plan.json，`--drop-loops --topk 0 --count-closed-think
-   --resample-system 4 --resample-user 4`（与 run.sh 的丢弃循环模式相同）。每段 TOPUP_TIME_BUDGET 秒，段与段之间把新文件同步到
-   暂存目录，会话中断时最多损失一段。
+   --resample-system 4 --resample-user 4`（与 run.sh 的丢弃循环模式相同）。每段 TOPUP_TIME_BUDGET 秒；一段结束后把这段写完的
+   文件登记上传，立即开始下一段，会话中断时最多损失一段。
 5. finalize：`finalize --drop-loops --part topup1`，带系统提示的两组加 plan.json 中的 `--lang-quota`（每种语言保留同样多的条数）；
    `langid --part topup1`。
-6. teacher：在训练环境 envs/mllm-train 中计算补充样本的 top-32（`--plan ...@topup1`），每段结束后同步；`--verify 4` 抽样对照。
+6. teacher：在训练环境 envs/mllm-train 中计算补充样本的 top-32（`--plan ...@topup1`），也是每段 TOPUP_TIME_BUDGET 秒；每段结束后
+   登记已经全部算完的组（算到一半的组的 teacher shard 还会在各处写入，算完再登记）；`--verify 4` 抽样对照。
 7. reader：用训练的读取程序读入两个一整轮运行的回放组，记下 describe()，对每组补充部分的第一条、最后一条和最长的一条做
    `sample(teacher = True, reference = True)` 检查；`topup check` 按每步的 ASR token 数模拟一整轮，确认两个运行都不重复取样。
-8. pack：把补充的文件（路径相对 $DATASET）打成 replay-topup1-text.tar（提示、索引、raw shard）和 replay-topup1-teacher.tar
-   （teacher shard 与记录），先写 .tmp 再改名到 $DRIVE_DIR/upload/，核对 tar 中每个成员的大小与本地文件相同；最后删掉本地的
-   vLLM 环境、语言识别环境、ref-lm 和 GlotLID 模型（TOPUP_KEEP_LOCAL=1 时保留），给同一会话里接着做的训练腾出磁盘。
+8. 收尾：登记最后一个上传任务，等样本集合（提示、索引、raw shard、samples-topup1.jsonl、templates.json）都已写到 Drive 后以退出码 0 结束，
+   接着做的训练（c_runs.py，只读本地文件）马上开始；其余的压缩包（主要是 top-32）由后台的上传进程继续写。删掉本地的 vLLM
+   环境、语言识别环境、ref-lm 和 GlotLID 模型（TOPUP_KEEP_LOCAL=1 时保留），给训练腾出磁盘。
+
+上传（`pipeline/colab/replay_parts.py`）：段与段之间只在本地登记，GPU 不等 Drive。登记时二进制文件已经不再改动，原地登记；
+.jsonl 与 .pkl（索引、进度、运行记录、在途样本）复制一份。后台的上传进程（`replay_topup upload`，nice 10、zstd -3 两个线程，
+同一时间只有一个）按顺序把每个任务写成 <暂存目录>/parts/part-<编号>.tar.zst（成员路径相对 $DATASET），先写 .tmp，解压核对每个
+成员的大小与 SHA-256 后改名，再更新 parts/manifest.json；全部写完后 manifest 的 complete 为 true，status.json 的 phase 为 done。
+manifest 的 done 是最后写完的任务登记时已完成的步骤，Drive 上 status.json 的 done 与它相同（本地的完成步骤另记在 done_local），
+所以 Drive 上记为完成的步骤，输出一定已在压缩包中，新的会话从这里接着做。收尾时只等样本集合：训练的抽样器记下各组的样本数，
+续训时核对，样本集合一旦用于训练就不能再变；top-32 可以由同样的样本重新算出，会话在它上传完之前中断时，下一个会话重新运行
+驱动程序会补算缺少的组。旧版本写的 stage/ 只在取回时读取。
 
 环境变量：REPO、WORK_DIR、DRIVE_DIR、DATASET、PY（训练环境的 python，setup.sh 建立）。可选：TOPUP_PART（默认 topup1）、
 TOPUP_INPUTS（默认 $DRIVE_DIR/upload/replay-topup-inputs）、TOPUP_STAGE（默认 $DRIVE_DIR/replay-topup1）、TOPUP_TIME_BUDGET
 （generate 与 teacher 每段的秒数，默认 3600）、TOPUP_MAX_NUM_SEQS（默认 512）、TOPUP_GPU_MEMORY_UTILIZATION（默认 0.88）、
-TOPUP_DECODE_TPS（估计用的解码速度，默认 10000 token/s）、TOPUP_CU_PER_HOUR（默认 10）、TOPUP_ESTIMATE_ONLY=1（只打印估计）、
-TOPUP_KEEP_LOCAL=1、TOPUP_RUNS（reader 与 check 用的运行，默认两个一整轮运行的回放组）。
+TOPUP_DECODE_TPS（估计用的解码速度，默认 10000 token/s）、TOPUP_CU_PER_HOUR（默认 10）、TOPUP_DEADLINE_HOURS（驱动程序开始后
+多少小时停下，默认 23）、TOPUP_ESTIMATE_ONLY=1（只打印估计）、TOPUP_KEEP_LOCAL=1、TOPUP_RUNS（reader 与 check 用的运行，
+默认两个一整轮运行的回放组）、TOPUP_ZSTD_THREADS（默认 2）、TOPUP_ZSTD_LEVEL（默认 3）、TOPUP_UPLOAD_NICE（默认 10）。
 
 用法（Colab 单元格中，环境变量已设置、setup.sh 已运行；见 pipeline/colab/README.md「回放数据的补充生成」）：
 
     subprocess.Popen([os.environ["PY"], "-m", "pipeline.colab.replay_topup"], cwd = REPO, start_new_session = True, ...)
+    python -m pipeline.colab.replay_topup upload   # 上传多次失败（status.json 有 upload_error）后手动重启上传进程
 
-退出码：0 全部完成，1 出错（status.json 的 error），75 时限前停下（下一个会话重新运行即可接着做）。
+退出码：0 生成与检查都已完成（剩余的上传在后台继续），1 出错（status.json 的 error），75 时限前停下（先等上传队列写完，最多
+15 分钟；下一个会话重新运行即可接着做）。
 """
 
 import hashlib
@@ -44,9 +61,12 @@ import os
 import shutil
 import subprocess
 import sys
-import tarfile
+import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
+
+from pipeline.colab import replay_parts
 
 ENV = os.environ
 REPO = Path(ENV.get("REPO", "."))
@@ -66,7 +86,12 @@ LANGID_MODEL = WORK / "glotlid" / "model_v3.bin"
 VLLM_VENV = WORK / "envs" / "replay-vllm"
 LANGID_VENV = WORK / "envs" / "langid"
 WHEELS = DRIVE / "wheels-vllm"
-UPLOAD = DRIVE / "upload"
+# 压缩包与 manifest 在 Drive 上的位置，本地的上传队列、登记表与 manifest 副本
+PARTS = STAGE / "parts"
+UPLOADS = LOCAL / "uploads"
+ZSTD_THREADS = int(ENV.get("TOPUP_ZSTD_THREADS", "2"))
+ZSTD_LEVEL = int(ENV.get("TOPUP_ZSTD_LEVEL", "3"))
+UPLOAD_NICE = int(ENV.get("TOPUP_UPLOAD_NICE", "10"))
 TIME_BUDGET = int(ENV.get("TOPUP_TIME_BUDGET", "3600"))
 MAX_NUM_SEQS = ENV.get("TOPUP_MAX_NUM_SEQS", "512")
 GPU_MEMORY_UTILIZATION = ENV.get("TOPUP_GPU_MEMORY_UTILIZATION", "0.88")
@@ -81,8 +106,6 @@ DEFAULT_RUNS = (
     "c-frmix-kl32tail-lr5e-6-full=free_raw=4,free_chat=1,free_sys_chat=1,free_sys_chat_think=1,cont_raw=1"
 )
 RUN_SPECS = ENV.get("TOPUP_RUNS", DEFAULT_RUNS)
-TEXT_TAR = f"replay-{PART}-text.tar"
-TEACHER_TAR = f"replay-{PART}-teacher.tar"
 # 生成的采样设置与 run.sh 的丢弃循环模式（FILTER=noloop）相同
 GEN_FLAGS = ["--drop-loops", "--topk", "0", "--count-closed-think", "--resample-system", "4", "--resample-user", "4"]
 
@@ -101,35 +124,121 @@ def log(message):
     LOCAL.mkdir(parents = True, exist_ok = True)
     with open(file = LOCAL / "driver.log", mode = "a", encoding = "utf-8") as handle:
         handle.write(line + "\n")
+    request_push()
+
+
+@contextmanager
+def status_lock():
+    """驱动程序与后台的上传进程都会改 status.json，读、改、写在这把锁里做。"""
+    with replay_parts.file_lock(path = LOCAL / "status.lock"):
+        yield
 
 
 def read_status():
-    path = LOCAL / "status.json"
-    return json.loads(s = path.read_text(encoding = "utf-8")) if path.exists() else {}
+    return replay_parts.read_json(path = LOCAL / "status.json", default = {})
+
+
+def write_status(status):
+    status["updated"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    replay_parts.write_json(path = LOCAL / "status.json", obj = status)
+
+
+def update_status(**fields):
+    with status_lock():
+        status = read_status()
+        status.update(fields)
+        write_status(status = status)
+    return status
 
 
 def push_status():
-    STAGE.mkdir(parents = True, exist_ok = True)
-    for name in ("status.json", "driver.log"):
-        if (LOCAL / name).exists():
-            shutil.copy2(src = LOCAL / name, dst = STAGE / name)
+    """把本地的 status.json 与 driver.log 复制到 Drive。Drive 上的 done 只记输出已经在压缩包中的步骤（本地的 durable_done），
+    本地已完成的步骤记在 done_local。"""
+    status = read_status()
+    if status:
+        status["done_local"] = status.get("done", [])
+        status["done"] = status.pop("durable_done", status["done_local"])
+        replay_parts.write_json(path = STAGE / "status.json", obj = status)
+    if (LOCAL / "driver.log").exists():
+        STAGE.mkdir(parents = True, exist_ok = True)
+        shutil.copy2(src = LOCAL / "driver.log", dst = STAGE / "driver.log")
+
+
+class StatusPusher:
+    """在后台线程中把状态推送到 Drive，驱动程序不等 Drive。"""
+
+    def __init__(self):
+        self.condition = threading.Condition()
+        self.requested = 0
+        self.completed = 0
+        threading.Thread(target = self.loop, daemon = True).start()
+
+    def request(self):
+        with self.condition:
+            self.requested += 1
+            self.condition.notify_all()
+            return self.requested
+
+    def loop(self):
+        while True:
+            with self.condition:
+                self.condition.wait_for(predicate = lambda: self.requested > self.completed)
+                target = self.requested
+            try:
+                push_status()
+            except Exception as error:
+                print(f"推送状态到 Drive 出错：{error!r}", flush = True)
+            with self.condition:
+                self.completed = target
+                self.condition.notify_all()
+
+    def flush(self, timeout):
+        """推送最新的状态，最多等 timeout 秒。"""
+        target = self.request()
+        with self.condition:
+            return self.condition.wait_for(predicate = lambda: self.completed >= target, timeout = timeout)
+
+
+# main 中启动的后台推送线程；没有时（上传进程、单元测试）当场推送
+PUSHER = None
+
+
+def request_push():
+    if PUSHER is not None:
+        PUSHER.request()
+        return
+    try:
+        push_status()
+    except OSError as error:
+        print(f"推送状态到 Drive 出错：{error!r}", flush = True)
 
 
 def set_status(**fields):
-    status = read_status()
-    status.update(fields)
-    status["updated"] = time.strftime("%Y-%m-%d %H:%M:%S")
-    LOCAL.mkdir(parents = True, exist_ok = True)
-    (LOCAL / "status.json").write_text(data = json.dumps(obj = status, ensure_ascii = False, indent = 1), encoding = "utf-8")
-    push_status()
+    update_status(**fields)
+    request_push()
 
 
 def restore_status():
-    """新会话本地没有状态时，从 Drive 取回。"""
+    """开始时整理状态：done 是本地已完成的步骤，durable_done 是输出已经在 Drive 上的步骤。
+    新的会话（本地没有 status.json）从 Drive 取回 status.json 与 driver.log，两者都取 parts/manifest.json 的 done；没有 manifest 时
+    取 Drive 上 status.json 的 done（旧版本同步暂存目录之后才记完成）。本地的 status.json 没有 durable_done 时，是同一个会话中
+    由旧版本换成了新版本，旧版本记的 done 都已同步到暂存目录，durable_done 取 done。"""
     LOCAL.mkdir(parents = True, exist_ok = True)
-    for name in ("status.json", "driver.log"):
-        if not (LOCAL / name).exists() and (STAGE / name).exists():
-            shutil.copy2(src = STAGE / name, dst = LOCAL / name)
+    with status_lock():
+        status = read_status()
+        if not status:
+            if (STAGE / "driver.log").exists() and not (LOCAL / "driver.log").exists():
+                shutil.copy2(src = STAGE / "driver.log", dst = LOCAL / "driver.log")
+            status = replay_parts.read_json(path = STAGE / "status.json", default = {})
+            for key in ("done_local", "upload_error"):
+                status.pop(key, None)
+            manifest = replay_parts.read_json(path = PARTS / replay_parts.MANIFEST)
+            done = manifest["done"] if manifest is not None else status.get("done", [])
+            status.update(done = list(done), durable_done = list(done))
+            write_status(status = status)
+        elif "durable_done" not in status:
+            status["durable_done"] = list(status.get("done", []))
+            write_status(status = status)
 
 
 def mark_done(key, **fields):
@@ -228,9 +337,9 @@ def new_files(dataset, base, groups, part, kind = "all", inflight = False):
 
 
 def rsync_files(source, target, files, ignore_existing = False):
-    """按清单（相对路径）把 source 下的文件同步到 target，分两次：先同步数据文件，再同步 .jsonl（shard 索引、top-32 的
-    进度、样本索引等）。中途断开时，索引或进度不会指向没有同步过去的数据（多出的数据由 generate 的 repair 截掉，或在
-    取回时删掉，top-32 没有记进度的样本重新计算）。rsync 先写临时文件再改名，单个文件不会只有一半。"""
+    """按清单（相对路径）把 source 下的文件复制到 target（从旧版本的暂存目录取回时用），分两次：先复制数据文件，再复制 .jsonl
+    （shard 索引、top-32 的进度、样本索引等）。中途断开时，索引或进度不会指向没有复制过去的数据（多出的数据由 repair 截掉或
+    删掉，top-32 没有记进度的样本重新计算）。rsync 先写临时文件再改名，单个文件不会只有一半。"""
     if not files:
         return 0
     LOCAL.mkdir(parents = True, exist_ok = True)
@@ -250,20 +359,6 @@ def rsync_files(source, target, files, ignore_existing = False):
     return 0
 
 
-def sync_stage(base, plan):
-    """把本地补充生成的文件同步到 Drive 的暂存目录；本地已经没有的在途文件（inflight）从暂存目录删掉。"""
-    groups = topup_groups(plan = plan)
-    files = new_files(dataset = DATASET, base = base, groups = groups, part = PART, inflight = True)
-    code = rsync_files(source = DATASET, target = STAGE / "stage", files = files)
-    if code != 0:
-        raise Blocked(f"同步到暂存目录失败（rsync 退出码 {code}）")
-    for group in groups:
-        name = Path(REPLAY_REL) / group / "train" / "raw" / f"inflight-{PART}.pkl"
-        if not (DATASET / name).exists() and (STAGE / "stage" / name).exists():
-            (STAGE / "stage" / name).unlink()
-    return len(files)
-
-
 def drop_orphan_shards(dataset, base, groups):
     """删掉没有索引文件的新 raw shard（同步在两次之间断开时留下的数据）：没有索引时 generate 会按同一个编号重新打开它、
     从偏移 0 记录，数据就错位了。返回删掉的文件。"""
@@ -281,25 +376,235 @@ def drop_orphan_shards(dataset, base, groups):
     return removed
 
 
-def restore_stage(base, plan):
-    """新的会话：从暂存目录取回已经生成的文件（本地已有的不覆盖），再删掉没有索引的 shard 数据。"""
+def restore_stage(skip = ()):
+    """从旧版本的暂存目录 stage/ 取回本地还没有的文件（不取 skip 中的路径和 rsync 留下的以点开头的临时文件），返回取回的个数。"""
     stage = STAGE / "stage"
     if not stage.is_dir():
         return 0
-    files = sorted(str(path.relative_to(stage)) for path in stage.rglob(pattern = "*") if path.is_file())
+    files = []
+    for path in sorted(stage.rglob(pattern = "*")):
+        name = path.relative_to(stage)
+        if path.is_file() and not any(item.startswith(".") for item in name.parts):
+            if str(name) not in skip and not (DATASET / name).exists():
+                files.append(str(name))
     if rsync_files(source = stage, target = DATASET, files = files, ignore_existing = True) != 0:
         raise Blocked("从暂存目录取回文件失败")
-    removed = drop_orphan_shards(dataset = DATASET, base = base, groups = topup_groups(plan = plan))
-    if removed:
-        log(f"删掉没有索引的 shard 数据：{removed}")
     return len(files)
 
 
-def step_check(base, plan):
-    """原有数据与本机相同（base.json）；输入齐全。"""
-    from pipeline.replay.store import list_shards, read_all_records
+def repair_topup(base, plan):
+    """补充生成的 raw shard：删掉没有索引的数据，按索引截掉多出的尾部（进程中途停下时留下的，与 generate 开始时的 repair 相同）。
+    登记上传之前做，登记过的二进制文件以后就不再改动。"""
+    from pipeline.replay.store import repair
+
+    groups = topup_groups(plan = plan)
+    removed = drop_orphan_shards(dataset = DATASET, base = base, groups = groups)
+    if removed:
+        log(f"删掉没有索引的 shard 数据：{removed}")
+    for group in groups:
+        raw = REPLAY_DIR / group / "train" / "raw"
+        if raw.is_dir():
+            repair(raw_dir = raw)
+
+
+def restore_uploads(base, plan):
+    """新的会话（本地没有上传登记表）：从 Drive 取回已经生成的文件，建立登记表。先按 manifest 解出压缩包（本地已有、内容相同的
+    不再解压），再从旧版本的暂存目录取回其余的文件（压缩包比暂存目录新，同一路径以压缩包为准），然后修复 shard。压缩包中的文件
+    记入登记表，以后不再上传；其余的（只在暂存目录中的）由随后的 enqueue 登记上传。同一个会话中重新运行（登记表已经存在）时
+    什么也不做：本地的文件比 Drive 上的新。"""
+    if (UPLOADS / "registry.json").exists():
+        return
+    manifest = replay_parts.read_json(path = PARTS / replay_parts.MANIFEST)
+    files, deleted = {}, set()
+    if manifest is not None:
+        started = time.time()
+        files, deleted = replay_parts.restore(parts_dir = PARTS, root = DATASET, manifest = manifest, log = log)
+        replay_parts.write_json(path = UPLOADS / replay_parts.MANIFEST, obj = manifest)
+        log(f"按 {PARTS / replay_parts.MANIFEST} 取回 {len(files)} 个文件，用时 {time.time() - started:.0f} 秒")
+    staged = restore_stage(skip = set(files) | deleted)
+    if staged:
+        log(f"从旧版本的暂存目录取回 {staged} 个文件")
+    repair_topup(base = base, plan = plan)
+    registry = {
+        "files": {},
+        "next": replay_parts.next_number(manifest = manifest or {"parts": []}),
+        "done": read_status().get("durable_done", []),
+    }
+    for path, (_, size, _) in files.items():
+        stat = (DATASET / path).stat()
+        if stat.st_size == size:
+            registry["files"][path] = [stat.st_size, stat.st_mtime_ns]
+    replay_parts.save_registry(uploads = UPLOADS, registry = registry)
+
+
+def teacher_complete(groups):
+    """top-32 已经全部算完的组：samples-<部分>.jsonl 中保留的样本都已记在 teacher 的进度中。"""
+    from pipeline.replay.teacher import done_samples, kept_records
+
+    complete = []
+    for group in groups:
+        split_dir = REPLAY_DIR / group / "train"
+        try:
+            kept = {record["sample_id"] for record in kept_records(split_dir = split_dir, part = PART)}
+        except SystemExit as reason:
+            log(f"{group} 的保留样本读不出（{reason}），它的 top-32 暂不上传")
+            continue
+        if kept <= done_samples(teacher_dir = split_dir / "teacher"):
+            complete.append(group)
+    return complete
+
+
+def upload_candidates(base, plan):
+    """要上传的文件（相对 $DATASET）：各组补充的提示、索引、raw shard、运行记录与在途样本，templates.json；finalize 之后再加上 top-32 已经
+    全部算完的组的 teacher 文件。算到一半的组不上传：它的 teacher shard 还会在各处写入，进度要与数据一起上传才对得上。"""
+    groups = topup_groups(plan = plan)
+    files = new_files(dataset = DATASET, base = base, groups = groups, part = PART, kind = "text", inflight = True)
+    # 补全后的 templates.json（place_templates）一起上传，以后的会话取回的是含全部组的这一份
+    if (DATASET / REPLAY_REL / "templates.json").is_file():
+        files.append(f"{REPLAY_REL}/templates.json")
+    if is_done("finalize"):
+        files += new_files(dataset = DATASET, base = base, groups = teacher_complete(groups = groups), part = PART, kind = "teacher")
+    return files
+
+
+def is_teacher_path(path):
+    return Path(path).parent.name == "teacher"
+
+
+def start_uploader():
+    """在新的会话组中启动后台的上传进程（驱动程序退出后它照常运行），输出追加到本地日志目录的 upload.log。"""
+    (LOCAL / "logs").mkdir(parents = True, exist_ok = True)
+    with open(file = LOCAL / "logs" / "upload.log", mode = "a") as handle:
+        subprocess.Popen(
+            args = [sys.executable, "-m", "pipeline.colab.replay_topup", "upload"],
+            cwd = REPO,
+            env = code_env(),
+            stdin = subprocess.DEVNULL,
+            stdout = handle,
+            stderr = subprocess.STDOUT,
+            start_new_session = True,
+        )
+
+
+def uploader_running():
+    with replay_parts.file_lock(path = UPLOADS / "uploader.lock", blocking = False) as acquired:
+        return not acquired
+
+
+def enqueue(base, plan, final = False):
+    """把新的或变过的文件登记成上传任务（只读写本地文件，见 replay_parts.enqueue），队列不空而上传进程没有在运行时启动它，
+    立即返回。"""
+    job = replay_parts.enqueue(
+        uploads = UPLOADS,
+        root = DATASET,
+        paths = upload_candidates(base = base, plan = plan),
+        done = read_status().get("done", []),
+        final = final,
+        parts_dir = PARTS,
+    )
+    if job is not None:
+        size = sum(item["size"] for item in job["files"])
+        log(
+            f"登记上传 {job['name']}：{len(job['files'])} 个文件（{size / 1e9:.2f} GB），删除 {len(job['deleted'])} 个，"
+            f"完成的步骤 {job['done']}{'，最后一个任务' if final else ''}"
+        )
+    if replay_parts.pending_jobs(uploads = UPLOADS) and not uploader_running():
+        start_uploader()
+    return job
+
+
+def pending_uploads(text_only = False):
+    """队列中还没有写完的任务；text_only 时只算含有 teacher 目录以外的文件（样本集合）的任务。"""
+    jobs = replay_parts.pending_jobs(uploads = UPLOADS)
+    if text_only:
+        jobs = [
+            job for job in jobs
+            if any(not is_teacher_path(path = path) for path in [item["path"] for item in job["files"]] + job["deleted"])
+        ]
+    return jobs
+
+
+def wait_uploads(text_only, minutes):
+    """等队列中的任务（text_only 时只等含样本集合的任务）写完，最多 minutes 分钟；上传进程停了（多次失败）时重新启动，最多
+    3 次。返回是否都已写完。"""
+    deadline = time.time() + minutes * 60
+    restarts = 0
+    while True:
+        if not pending_uploads(text_only = text_only):
+            return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(10)
+        if pending_uploads(text_only = text_only) and not uploader_running():
+            if restarts == 3:
+                return False
+            restarts += 1
+            log(f"上传进程已经停止，重新启动（第 {restarts} 次）")
+            start_uploader()
+
+
+def upload_complete():
+    manifest = replay_parts.read_json(path = UPLOADS / replay_parts.MANIFEST)
+    if manifest is None:
+        manifest = replay_parts.read_json(path = PARTS / replay_parts.MANIFEST)
+    return bool(manifest and manifest.get("complete"))
+
+
+def ensure_zstd():
+    """压缩包要用命令行的 zstd，没有时用 apt 安装。"""
+    if shutil.which("zstd") is None:
+        run(command = ["apt-get", "update", "-q"], log_name = "venv.log")
+        run(command = ["apt-get", "install", "-y", "-q", "zstd"], log_name = "venv.log")
+
+
+def place_templates():
+    """输入目录中有 templates.json 时放到回放目录：Colab 上原有的 templates.json 来自 replay-noloop-text.tar，没有带系统提示的
+    两组（replay-sys-text.tar 中没有这个文件）。本地已有的组的内容必须与输入的相同，否则停下（templates.json 给出生成时补上的
+    模板 token，不同就与原有数据不一致）。返回是否替换了本地的文件。"""
+    source = INPUTS / "templates.json"
+    if not source.exists():
+        return False
+    target = REPLAY_DIR / "templates.json"
+    new = json.loads(s = source.read_text(encoding = "utf-8"))
+    old = json.loads(s = target.read_text(encoding = "utf-8")) if target.exists() else {}
+    different = sorted(group for group in old if new.get(group) != old[group])
+    if different:
+        raise Blocked(f"{source} 与 {target} 中 {different} 的内容不同，没有替换；请核对哪一份与本机的原有数据一致")
+    if target.exists() and digest(path = target) == digest(path = source):
+        return False
+    target.parent.mkdir(parents = True, exist_ok = True)
+    shutil.copy2(src = source, dst = str(target) + ".tmp")
+    os.replace(src = str(target) + ".tmp", dst = target)
+    log(f"templates.json 换成 {source}（原有的组相同，新增 {sorted(set(new) - set(old))}）")
+    return True
+
+
+def template_problems(templates, groups):
+    """generate 补上的模板 token：模型自己写用户消息的组要有 between_ids，自己写系统提示的组还要有 system_between_ids。
+    返回缺少的项。"""
+    from pipeline.replay.groups import SELF_SYSTEM_GROUPS, self_roles
 
     problems = []
+    for group in groups:
+        needed = (["between_ids"] if self_roles(group = group) else []) + (["system_between_ids"] if group in SELF_SYSTEM_GROUPS else [])
+        missing = [key for key in needed if not templates.get(group, {}).get(key)]
+        if missing:
+            problems.append(f"templates.json 中 {group} 缺少 {missing}")
+    return problems
+
+
+def step_check(base, plan):
+    """原有数据与本机相同（base.json）；输入齐全；templates.json（先按输入目录放好）有各组生成要用的模板 token。"""
+    from pipeline.replay.store import list_shards, read_all_records
+
+    place_templates()
+    templates_path = REPLAY_DIR / "templates.json"
+    problems = []
+    if templates_path.exists():
+        templates = json.loads(s = templates_path.read_text(encoding = "utf-8"))
+        problems += template_problems(templates = templates, groups = topup_groups(plan = plan))
+    else:
+        problems.append(f"缺少 {templates_path}")
     for group in topup_groups(plan = plan):
         split_dir = REPLAY_DIR / group / "train"
         expected = base[group]
@@ -341,7 +646,8 @@ def copy_tree(source, target):
 
 
 def step_inputs(base, plan):
-    """每个会话：补充提示放进各组目录（与 Drive 上的输入逐字节相同），参考模型与 GlotLID 复制到本地盘，从暂存目录取回已生成的文件。"""
+    """每个会话：补充提示放进各组目录（与 Drive 上的输入逐字节相同），参考模型与 GlotLID 复制到本地盘；新的会话从 Drive 取回
+    已经生成的文件（restore_uploads）。"""
     for group in topup_groups(plan = plan):
         source = INPUTS / "prompts" / group / "train" / f"prompts-{PART}.jsonl"
         target = REPLAY_DIR / group / "train" / source.name
@@ -350,8 +656,9 @@ def step_inputs(base, plan):
             os.replace(src = str(target) + ".tmp", dst = target)
     copy_tree(source = INPUTS / "ref-lm", target = REF)
     copy_tree(source = INPUTS / "glotlid", target = LANGID_MODEL.parent)
-    restored = restore_stage(base = base, plan = plan)
-    log(f"输入已就位：补充提示 {len(topup_groups(plan = plan))} 组，参考模型 {REF}，从暂存目录取回 {restored} 个文件")
+    ensure_zstd()
+    restore_uploads(base = base, plan = plan)
+    log(f"输入已就位：补充提示 {len(topup_groups(plan = plan))} 组，参考模型 {REF}")
 
 
 def digest(path):
@@ -410,18 +717,19 @@ def step_venv():
 
 
 def resumable(command, log_name, what, base, plan):
-    """反复运行一个可续跑的命令（退出码 0 完成，3 时间用完待续跑），每段结束后同步到暂存目录。"""
+    """反复运行一个可续跑的命令（退出码 0 完成，3 时间用完待续跑）。一段结束后把这段写完的文件登记上传（只读写本地文件，
+    后台的上传进程写到 Drive），立即开始下一段；完成后由 main 登记。"""
     while True:
         if remaining_minutes() < TIME_BUDGET / 60 + 20:
             raise Pause(f"会话剩余约 {remaining_minutes():.0f} 分钟，不够再做一段{what}")
         start = time.time()
         code = run(command = command, log_name = log_name, env = code_env(), check = False)
-        files = sync_stage(base = base, plan = plan)
-        log(f"{what}：本段 {(time.time() - start) / 60:.1f} 分钟，退出码 {code}，暂存 {files} 个文件")
+        log(f"{what}：本段 {(time.time() - start) / 60:.1f} 分钟，退出码 {code}")
         if code == 0:
             return
         if code != 3:
             raise Blocked(f"{what}出错（退出码 {code}），见 {LOCAL / 'logs' / log_name}")
+        enqueue(base = base, plan = plan)
 
 
 def step_generate(base, plan):
@@ -471,7 +779,6 @@ def step_finalize(base, plan):
         log_name = "langid.log",
         env = code_env(),
     )
-    sync_stage(base = base, plan = plan)
 
 
 def teacher_plan(plan):
@@ -493,7 +800,6 @@ def step_teacher(base, plan):
         log_name = "verify.log",
         env = code_env(),
     )
-    sync_stage(base = base, plan = plan)
 
 
 def parse_run_specs(text):
@@ -592,43 +898,6 @@ def step_reader(plan):
     return report
 
 
-def tar_members(path):
-    with tarfile.open(name = path, mode = "r") as handle:
-        return {member.name: member.size for member in handle.getmembers() if member.isfile()}
-
-
-def pack_tar(files, name, dataset = None, upload = None):
-    """把 files（相对 dataset，默认 $DATASET）打成 <upload>/<name>（默认 $DRIVE_DIR/upload/）：先写 .tmp，核对成员与本地文件的
-    大小后改名。返回字节数。"""
-    dataset = Path(DATASET if dataset is None else dataset)
-    upload = Path(UPLOAD if upload is None else upload)
-    LOCAL.mkdir(parents = True, exist_ok = True)
-    listing = LOCAL / f"{name}.files"
-    listing.write_text(data = "".join(f"{path}\n" for path in files), encoding = "utf-8")
-    upload.mkdir(parents = True, exist_ok = True)
-    target = upload / name
-    tmp = upload / (name + ".tmp")
-    run(command = ["tar", "-C", dataset, "-cf", tmp, "-T", listing], log_name = "pack.log")
-    members = tar_members(path = tmp)
-    expected = {path: (dataset / path).stat().st_size for path in files}
-    if members != expected:
-        missing = sorted(set(expected) - set(members))[:5]
-        raise Blocked(f"{tmp} 的成员与本地文件不一致（缺 {missing}）")
-    os.replace(src = tmp, dst = target)
-    return target.stat().st_size
-
-
-def step_pack(base, plan):
-    groups = topup_groups(plan = plan)
-    text = new_files(dataset = DATASET, base = base, groups = groups, part = PART, kind = "text")
-    teacher = new_files(dataset = DATASET, base = base, groups = groups, part = PART, kind = "teacher")
-    if any(path.endswith(".pkl") for path in text):
-        raise Blocked("还有在途的样本（inflight），生成没有完成")
-    sizes = {TEXT_TAR: pack_tar(files = text, name = TEXT_TAR), TEACHER_TAR: pack_tar(files = teacher, name = TEACHER_TAR)}
-    log(f"已写出 {UPLOAD / TEXT_TAR}（{sizes[TEXT_TAR] / 1e9:.2f} GB，{len(text)} 个文件）与 {UPLOAD / TEACHER_TAR}（{sizes[TEACHER_TAR] / 1e9:.2f} GB，{len(teacher)} 个文件）")
-    return sizes
-
-
 def clean_local():
     """删掉本地的 vLLM 环境、语言识别环境、参考模型和 GlotLID 模型（Drive 上有缓存与原件）。"""
     for path in (VLLM_VENV, LANGID_VENV, REF, LANGID_MODEL.parent):
@@ -645,7 +914,6 @@ def estimate(plan):
         "finalize": 15,
         "teacher": total["teacher_tokens"] / TEACHER_TPS / 60 + 5,
         "reader": 5,
-        "pack": 15,
     }
     remaining = {key: value for key, value in stages.items() if not is_done(key)}
     hours = sum(remaining.values()) / 60
@@ -659,8 +927,31 @@ def estimate(plan):
     }
 
 
+def finish(base, plan):
+    """收尾：登记最后一个上传任务，等样本集合（teacher 目录以外的文件）写到 Drive，删掉本地的环境与模型，返回 0。top-32 的
+    压缩包由后台的上传进程继续写，写完后 manifest 的 complete 为 true、phase 由 uploading 改为 done。"""
+    set_status(phase = "uploading")
+    enqueue(base = base, plan = plan, final = True)
+    if not wait_uploads(text_only = True, minutes = 60):
+        raise Blocked(f"样本集合（提示、索引、raw shard、samples-{PART}.jsonl）60 分钟内没有写到 Drive，见 {LOCAL / 'logs' / 'upload.log'}")
+    if ENV.get("TOPUP_KEEP_LOCAL") != "1":
+        clean_local()
+    remaining = pending_uploads()
+    if remaining:
+        size = sum(item["size"] for job in remaining for item in job["files"])
+        log(
+            f"生成与检查已完成，后台继续上传 {len(remaining)} 个任务（原始 {size / 1e9:.2f} GB），写完后 "
+            f"{PARTS / replay_parts.MANIFEST} 的 complete 为 true，status.json 的 phase 为 done"
+        )
+    else:
+        log("全部完成")
+    return 0
+
+
 def main():
+    global PUSHER
     restore_status()
+    PUSHER = StatusPusher()
     try:
         base, plan = load_inputs()
         plan_estimate = estimate(plan = plan)
@@ -669,13 +960,22 @@ def main():
         if ENV.get("TOPUP_ESTIMATE_ONLY") == "1":
             return 0
         if is_done("pack"):
-            log(f"已经完成：{UPLOAD / TEXT_TAR}、{UPLOAD / TEACHER_TAR}")
+            log(f"旧版本已经完成：{DRIVE / 'upload'} 下的 replay-{PART}-text.tar、replay-{PART}-teacher.tar")
             set_status(phase = "done")
             return 0
+        if is_done("reader"):
+            if upload_complete():
+                log(f"已经完成：{PARTS / replay_parts.MANIFEST} 的 complete 为 true")
+                set_status(phase = "done")
+                return 0
+            # 同一个会话中重新运行，只剩上传（新的会话中 reader 只在 manifest 完成后才记为完成）
+            return finish(base = base, plan = plan)
         set_status(phase = "check")
         step_check(base = base, plan = plan)
         set_status(phase = "inputs")
         step_inputs(base = base, plan = plan)
+        # 本地有、压缩包中还没有的文件（旧版本只同步到暂存目录的，上次停下时还没写完的）先登记，与建立环境、生成同时上传
+        enqueue(base = base, plan = plan)
         set_status(phase = "venv")
         step_venv()
         for key, function in (("generate", step_generate), ("finalize", step_finalize), ("teacher", step_teacher)):
@@ -683,21 +983,18 @@ def main():
                 set_status(phase = key)
                 function(base = base, plan = plan)
                 mark_done(key)
+                enqueue(base = base, plan = plan)
         if not is_done("reader"):
             set_status(phase = "reader")
             step_reader(plan = plan)
             mark_done("reader")
-        set_status(phase = "pack")
-        sizes = step_pack(base = base, plan = plan)
-        mark_done("pack", tars = {name: size for name, size in sizes.items()})
-        if ENV.get("TOPUP_KEEP_LOCAL") != "1":
-            clean_local()
-        set_status(phase = "done")
-        log("全部完成")
-        return 0
+        return finish(base = base, plan = plan)
     except Pause as reason:
         log(f"暂停：{reason}；下一个会话重新运行即可接着做")
         set_status(phase = "paused", pause_reason = str(reason))
+        minutes = max(0.0, min(15.0, remaining_minutes() - 5))
+        if not wait_uploads(text_only = False, minutes = minutes):
+            log(f"上传队列 {minutes:.0f} 分钟内没有写完，下一个会话从已经写完的压缩包接着做")
         return 75
     except Blocked as reason:
         log(f"阻塞：{reason}")
@@ -708,8 +1005,49 @@ def main():
         set_status(phase = "error", error = repr(error))
         return 1
     finally:
+        # 最后的状态推送到 Drive，最多等 2 分钟
+        PUSHER.flush(timeout = 120)
+
+
+def upload_main():
+    """后台的上传进程（`python -m pipeline.colab.replay_topup upload`）：降低优先级，按顺序写出队列中的压缩包。每写完一个，
+    durable_done 记为 manifest 的 done；写完最后一个任务时 phase 由 uploading 改为 done。然后把状态推送到 Drive。"""
+    if UPLOAD_NICE:
+        os.nice(UPLOAD_NICE)
+
+    def on_job(job, entry, manifest):
+        with status_lock():
+            status = read_status()
+            status["durable_done"] = list(manifest["done"])
+            status.pop("upload_error", None)
+            status["upload"] = {
+                "parts": sum(1 for item in manifest["parts"] if item.get("name")),
+                "bytes": sum(item["bytes"] for item in manifest["parts"]),
+                "last": job["name"],
+                "pending": len(replay_parts.pending_jobs(uploads = UPLOADS)),
+                "complete": bool(manifest.get("complete")),
+            }
+            if manifest.get("complete") and status.get("phase") == "uploading":
+                status["phase"] = "done"
+            write_status(status = status)
+        if manifest.get("complete"):
+            log(f"上传全部完成：{PARTS / replay_parts.MANIFEST} 的 complete 为 true")
         push_status()
+
+    code = replay_parts.process_queue(
+        uploads = UPLOADS,
+        parts_dir = PARTS,
+        threads = ZSTD_THREADS,
+        level = ZSTD_LEVEL,
+        on_job = on_job,
+        log = log,
+    )
+    if code == 1:
+        update_status(upload_error = f"{time.strftime('%Y-%m-%d %H:%M:%S')} 上传多次失败，见 driver.log 与 {LOCAL / 'logs' / 'upload.log'}")
+        push_status()
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(upload_main() if sys.argv[1:] == ["upload"] else main())

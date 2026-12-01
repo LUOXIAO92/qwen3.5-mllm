@@ -9,8 +9,14 @@
   prompts_for_quota；check_against_log 容许训练时跳过的样本，发现日志比算出的多时报错。
 - ReaderTest：训练的读取程序把 samples-topup1.jsonl 接在 samples.jsonl 后面，补充的样本能读出 token 与 top-32；同一个
   sample_id 出现两次时报错；抽样器的状态记下各组样本数，续训时样本数变了就报错（没有样本数的旧状态照常续训）。
-- PackTest：new_files 只列出补充的文件，drop_orphan_shards 删掉没有索引的 shard 数据，pack_tar 的成员与本地文件相同；
-  reader_check 在补充的样本上通过，top-32 有问题时报出来。
+- PackTest：new_files 只列出补充的文件，drop_orphan_shards 删掉没有索引的 shard 数据；upload_candidates 在 finalize 之前
+  只有样本集合与在途样本，top-32 整组算完后才加入 teacher 文件；reader_check 在补充的样本上通过，top-32 有问题时报出来。
+- TemplatesTest：template_problems 报出要补充的组缺少的模板 token；place_templates 在原有的组相同时用输入目录中的
+  templates.json 替换本地的（并加入上传），不同时停下、本地的不变；step_check 在开始时就报出缺少的模板 token。
+- UploadFlowTest（需要命令行的 zstd，Drive 用临时目录代替）：会话中由旧版本换成新版本时接着用本地的状态，先修复中途停下的
+  shard，再把本地的文件（含已同步到 stage/ 的）全部登记上传；登记后被改写的文件，压缩包中是登记时的副本；Drive 上 status.json
+  的 done 只含输出已在压缩包中的步骤；新的会话按 manifest 取回的文件与原来逐字节相同，删掉的在途样本不会从 stage/ 回来；
+  只有 stage/ 时取回后全部登记上传；收尾时上传写完后 phase 为 done、manifest 完成；只含 top-32 文件的任务收尾时不等。
 - DryRunTest（需要模型目录中的分词器文件）：用假的 vLLM 引擎走一遍补充生成：原有提示生成前几条、finalize 写出 samples.jsonl；
   topup 的提示取原清单中没有生成过的行加上 part（cont_raw），带系统提示的组按元指令新抽、编号接在原清单之后；generate @topup1
   只投放这些提示，新的样本写进新的 shard，运行记录写到 runs-topup1.jsonl；finalize --part 写出 samples-topup1.jsonl；原有文件
@@ -20,6 +26,7 @@
 import argparse
 import hashlib
 import json
+import shutil
 import sys
 import tarfile
 import tempfile
@@ -33,7 +40,17 @@ import numpy as np
 from pipeline.colab import replay_topup
 from pipeline.replay import topup
 from pipeline.replay.store import in_part, index_files, load_prompts, part_file, supplement_parts
-from pipeline.replay.tests.test_system_prompts import ENDOFTEXT, HAS_MODEL, IM_END, FakeEngine, copy_tokenizer
+from pipeline.replay.tests.test_system_prompts import (
+    CHAT_BETWEEN,
+    ENDOFTEXT,
+    HAS_MODEL,
+    IM_END,
+    SYSTEM_BETWEEN,
+    SYSTEM_START,
+    USER_START,
+    FakeEngine,
+    copy_tokenizer,
+)
 from pipeline.train.replay import ReplayGroup, ReplaySampler
 from pipeline.train.tests.test_replay import FakeReplay
 
@@ -232,7 +249,13 @@ class ReaderTest(unittest.TestCase):
         self.assertEqual(other.state["sizes"], {"cont_raw": 4})
 
 
-class PackTest(unittest.TestCase):
+# 只补 cont_raw 一组的计划（replay_topup 的 topup_groups 用）
+PLAN = {"generate": {"plan": f"cont_raw:train@{PART}"}, "groups": {"cont_raw": {"deficit": 1}}}
+
+
+class TopupFixture:
+    """原有回放（FakeReplay）加 cont_raw 的一个补充 shard；replay_topup 的本地目录、Drive 上的暂存目录与压缩包目录都换成临时目录。"""
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.dataset = Path(self.tmp.name) / "dataset"
@@ -246,13 +269,28 @@ class PackTest(unittest.TestCase):
         (self.directory / "raw" / f"inflight-{PART}.pkl").write_bytes(b"x")
         (self.directory / "raw" / "runs.jsonl").write_text("{}\n")
         self.base = {"cont_raw": {"raw_shards": [0], "teacher_shards": [0]}}
-        self.local = mock.patch.object(replay_topup, "LOCAL", Path(self.tmp.name) / "local")
+        # 本地状态与 Drive（暂存目录、压缩包目录）都放在临时目录中
+        local = Path(self.tmp.name) / "local"
+        stage = Path(self.tmp.name) / "drive" / f"replay-{PART}"
+        self.local = mock.patch.multiple(
+            replay_topup,
+            DATASET = self.dataset,
+            REPLAY_DIR = self.root,
+            LOCAL = local,
+            UPLOADS = local / "uploads",
+            STAGE = stage,
+            PARTS = stage / "parts",
+            PUSHER = None,
+            UPLOAD_NICE = 0,
+        )
         self.local.start()
 
     def tearDown(self):
         self.local.stop()
         self.tmp.cleanup()
 
+
+class PackTest(TopupFixture, unittest.TestCase):
     def test_new_files(self):
         prefix = f"{replay_topup.REPLAY_REL}/cont_raw/train/"
         text = replay_topup.new_files(dataset = self.dataset, base = self.base, groups = ["cont_raw"], part = PART, kind = "text")
@@ -284,20 +322,18 @@ class PackTest(unittest.TestCase):
         self.assertTrue((self.directory / "raw" / "shard-00001.ids.i32").exists())
         self.assertTrue((self.directory / "raw" / "shard-00000.ids.i32").exists())
 
-    def test_pack_tar(self):
-        files = replay_topup.new_files(dataset = self.dataset, base = self.base, groups = ["cont_raw"], part = PART, kind = "teacher")
-        upload = Path(self.tmp.name) / "upload"
-        size = replay_topup.pack_tar(files = files, name = "t.tar", dataset = self.dataset, upload = upload)
-        self.assertEqual(size, (upload / "t.tar").stat().st_size)
-        self.assertFalse((upload / "t.tar.tmp").exists())
-        with tarfile.open(upload / "t.tar") as handle:
-            self.assertEqual(sorted(member.name for member in handle.getmembers()), files)
-        # 解到别处与原文件逐字节相同
-        target = Path(self.tmp.name) / "extract"
-        with tarfile.open(upload / "t.tar") as handle:
-            handle.extractall(path = target, filter = "data")
-        for name in files:
-            self.assertEqual((target / name).read_bytes(), (self.dataset / name).read_bytes())
+    def test_upload_candidates_wait_for_teacher(self):
+        prefix = f"{replay_topup.REPLAY_REL}/cont_raw/train/"
+        text = replay_topup.new_files(dataset = self.dataset, base = self.base, groups = ["cont_raw"], part = PART, kind = "text", inflight = True)
+        teacher = replay_topup.new_files(dataset = self.dataset, base = self.base, groups = ["cont_raw"], part = PART, kind = "teacher")
+        # finalize 之前只有样本集合与在途样本
+        self.assertEqual(replay_topup.upload_candidates(base = self.base, plan = PLAN), text)
+        self.assertIn(prefix + f"raw/inflight-{PART}.pkl", text)
+        replay_topup.mark_done("finalize")
+        self.assertEqual(sorted(replay_topup.upload_candidates(base = self.base, plan = PLAN)), sorted(text + teacher))
+        # top-32 还没有算完的组不上传 teacher 文件
+        write_jsonl(path = self.directory / "teacher" / f"progress-{PART}.jsonl", rows = [{"sample_ids": ["cont_raw-train-0000100"]}])
+        self.assertEqual(replay_topup.upload_candidates(base = self.base, plan = PLAN), text)
 
     def test_reader_check(self):
         report = replay_topup.reader_check(replay_dir = self.root, runs = {"x": "cont_raw=2,free_raw=1"}, part = PART, groups = ["cont_raw"])
@@ -310,6 +346,193 @@ class PackTest(unittest.TestCase):
         report = replay_topup.reader_check(replay_dir = self.root, runs = {"x": "cont_raw=1"}, part = PART, groups = ["cont_raw"])
         self.assertEqual(len(report["problems"]), 3)
 
+
+class TemplatesTest(TopupFixture, unittest.TestCase):
+    """templates.json：Colab 上由旧的 tar 解出的版本没有带系统提示的两组，check 一步先按输入目录补上，再核对各组要用的模板 token。"""
+
+    OLD = {
+        "cont_raw": {"start_text": "文档开头", "template": None},
+        "free_chat": {"start_ids": USER_START, "between_ids": CHAT_BETWEEN},
+    }
+    NEW = dict(OLD, free_sys_chat = {"start_ids": SYSTEM_START, "system_between_ids": SYSTEM_BETWEEN, "between_ids": CHAT_BETWEEN})
+
+    def setUp(self):
+        super().setUp()
+        self.inputs = Path(self.tmp.name) / "inputs"
+        self.inputs.mkdir()
+        self.extra = mock.patch.object(replay_topup, "INPUTS", self.inputs)
+        self.extra.start()
+        self.target = self.root / "templates.json"
+        self.target.write_text(json.dumps(self.OLD), encoding = "utf-8")
+
+    def tearDown(self):
+        self.extra.stop()
+        super().tearDown()
+
+    def test_template_problems(self):
+        groups = ["cont_raw", "free_raw", "free_chat", "free_sys_chat", "free_sys_chat_think"]
+        problems = replay_topup.template_problems(templates = self.OLD, groups = groups)
+        self.assertEqual(problems, [
+            "templates.json 中 free_sys_chat 缺少 ['between_ids', 'system_between_ids']",
+            "templates.json 中 free_sys_chat_think 缺少 ['between_ids', 'system_between_ids']",
+        ])
+        self.assertEqual(replay_topup.template_problems(templates = self.NEW, groups = groups[:4]), [])
+
+    def test_place_templates(self):
+        # 输入目录中没有 templates.json：不动本地的
+        self.assertFalse(replay_topup.place_templates())
+        (self.inputs / "templates.json").write_text(json.dumps(self.NEW), encoding = "utf-8")
+        self.assertTrue(replay_topup.place_templates())
+        self.assertEqual(json.loads(self.target.read_text(encoding = "utf-8")), self.NEW)
+        self.assertFalse(replay_topup.place_templates())
+        # 补全后的 templates.json 一起上传
+        self.assertIn(f"{replay_topup.REPLAY_REL}/templates.json", replay_topup.upload_candidates(base = self.base, plan = PLAN))
+        # 本地已有的组与输入不同：停下，本地的不变
+        changed = dict(self.NEW, free_chat = {"start_ids": USER_START, "between_ids": CHAT_BETWEEN[:-1]})
+        (self.inputs / "templates.json").write_text(json.dumps(changed), encoding = "utf-8")
+        with self.assertRaises(replay_topup.Blocked):
+            replay_topup.place_templates()
+        self.assertEqual(json.loads(self.target.read_text(encoding = "utf-8")), self.NEW)
+
+    def test_check_reports_missing_templates(self):
+        plan = {"generate": {"plan": f"cont_raw:train@{PART},free_sys_chat:train@{PART}"},
+                "groups": {"cont_raw": {"deficit": 1}, "free_sys_chat": {"deficit": 1}}}
+        base = dict(self.base, free_sys_chat = {"raw_shards": [0], "teacher_shards": [0]})
+        with self.assertRaises(replay_topup.Blocked) as caught:
+            replay_topup.step_check(base = base, plan = plan)
+        self.assertIn("templates.json 中 free_sys_chat 缺少", str(caught.exception))
+        (self.inputs / "templates.json").write_text(json.dumps(self.NEW), encoding = "utf-8")
+        with self.assertRaises(replay_topup.Blocked) as caught:
+            replay_topup.step_check(base = base, plan = plan)
+        self.assertNotIn("templates.json", str(caught.exception))
+
+
+@unittest.skipUnless(shutil.which("zstd") is not None, "需要命令行的 zstd")
+class UploadFlowTest(TopupFixture, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.prefix = f"{replay_topup.REPLAY_REL}/cont_raw/train/"
+        # 后台的上传进程由测试在需要的时候直接调用 upload_main
+        self.extra = mock.patch.multiple(replay_topup, start_uploader = mock.DEFAULT, clean_local = mock.DEFAULT)
+        self.extra.start()
+
+    def tearDown(self):
+        self.extra.stop()
+        super().tearDown()
+
+    def topup_files(self):
+        """补充生成的全部文件（含在途样本）及其 SHA-256。"""
+        paths = replay_topup.new_files(dataset = self.dataset, base = self.base, groups = ["cont_raw"], part = PART, inflight = True)
+        return {path: hashlib.sha256((self.dataset / path).read_bytes()).hexdigest() for path in paths}
+
+    def drive_status(self):
+        return json.loads((replay_topup.STAGE / "status.json").read_text(encoding = "utf-8"))
+
+    def write_local_status(self, status):
+        replay_topup.LOCAL.mkdir(parents = True, exist_ok = True)
+        (replay_topup.LOCAL / "status.json").write_text(json.dumps(status), encoding = "utf-8")
+
+    def test_switch_then_new_session(self):
+        prefix = self.prefix
+        # 旧版本的驱动程序：本地 status.json 没有 durable_done，raw shard 已经同步到 stage/
+        self.write_local_status(status = {"done": ["generate", "finalize"], "phase": "teacher"})
+        stage = replay_topup.STAGE / "stage"
+        for name in ("raw/shard-00001.ids.i32", "raw/shard-00001.lp.f32", "raw/shard-00001.jsonl"):
+            (stage / prefix / name).parent.mkdir(parents = True, exist_ok = True)
+            shutil.copy2(src = self.dataset / prefix / name, dst = stage / prefix / name)
+        # 旧版本的一段生成被中途停下：shard 尾部多出半条样本
+        binary = self.directory / "raw" / "shard-00001.ids.i32"
+        size = binary.stat().st_size
+        with open(binary, "ab") as handle:
+            handle.write(b"\0" * 12)
+        with open(self.directory / "raw" / "shard-00001.jsonl", "a", encoding = "utf-8") as handle:
+            handle.write('{"sample_id": "half')
+        # 换成新版本：接着用本地的状态，修复 shard 之后把本地的文件全部登记上传
+        replay_topup.restore_status()
+        self.assertEqual(replay_topup.read_status()["durable_done"], ["generate", "finalize"])
+        replay_topup.restore_uploads(base = self.base, plan = PLAN)
+        self.assertEqual(binary.stat().st_size, size)
+        candidates = replay_topup.upload_candidates(base = self.base, plan = PLAN)
+        self.assertIn(prefix + "teacher/shard-00001.top_ids.i32", candidates)
+        job = replay_topup.enqueue(base = self.base, plan = PLAN)
+        self.assertEqual(sorted(item["path"] for item in job["files"]), sorted(candidates))
+        replay_topup.start_uploader.assert_called_once()
+        # 下一段开始：追加运行记录、生成完成后删掉在途样本；上传进程写的是登记时的副本
+        with open(self.directory / "raw" / f"runs-{PART}.jsonl", "a", encoding = "utf-8") as handle:
+            handle.write('{"run": 2}\n')
+        (self.directory / "raw" / f"inflight-{PART}.pkl").unlink()
+        self.assertEqual(replay_topup.upload_main(), 0)
+        self.assertEqual(self.drive_status()["done"], ["generate", "finalize"])
+        replay_topup.mark_done("teacher")
+        second = replay_topup.enqueue(base = self.base, plan = PLAN)
+        self.assertEqual([item["path"] for item in second["files"]], [prefix + f"raw/runs-{PART}.jsonl"])
+        self.assertEqual(second["deleted"], [prefix + f"raw/inflight-{PART}.pkl"])
+        # 还没有写到 Drive：Drive 上的 done 不含 teacher，本地的在 done_local
+        replay_topup.push_status()
+        self.assertEqual(self.drive_status()["done"], ["generate", "finalize"])
+        self.assertIn("teacher", self.drive_status()["done_local"])
+        self.assertEqual(replay_topup.upload_main(), 0)
+        self.assertEqual(self.drive_status()["done"], ["generate", "finalize", "teacher"])
+        final = self.topup_files()
+        # 新的会话：本地盘清空，setup.sh 只解出了原有数据；stage/ 中还有旧版本留下的在途样本
+        (stage / prefix / f"raw/inflight-{PART}.pkl").write_bytes(b"stale")
+        for path in final:
+            (self.dataset / path).unlink()
+        shutil.rmtree(replay_topup.LOCAL)
+        replay_topup.restore_status()
+        status = replay_topup.read_status()
+        self.assertEqual((status["done"], status["durable_done"]), (["generate", "finalize", "teacher"],) * 2)
+        replay_topup.restore_uploads(base = self.base, plan = PLAN)
+        self.assertEqual(self.topup_files(), final)
+        self.assertFalse((self.directory / "raw" / f"inflight-{PART}.pkl").exists())
+        self.assertIsNone(replay_topup.enqueue(base = self.base, plan = PLAN))
+
+    def test_stage_only_files_are_uploaded(self):
+        # 新的会话，Drive 上只有旧版本的 stage/：取回后全部登记上传
+        stage = replay_topup.STAGE / "stage"
+        final = self.topup_files()
+        for path in final:
+            (stage / path).parent.mkdir(parents = True, exist_ok = True)
+            shutil.move(src = self.dataset / path, dst = stage / path)
+        (replay_topup.STAGE / "status.json").write_text(json.dumps({"done": ["generate"], "phase": "finalize"}), encoding = "utf-8")
+        replay_topup.restore_status()
+        replay_topup.restore_uploads(base = self.base, plan = PLAN)
+        self.assertEqual(self.topup_files(), final)
+        job = replay_topup.enqueue(base = self.base, plan = PLAN)
+        self.assertEqual(sorted(item["path"] for item in job["files"]), sorted(replay_topup.upload_candidates(base = self.base, plan = PLAN)))
+        self.assertEqual(job["done"], ["generate"])
+
+    def test_finish_hands_off_upload(self):
+        self.write_local_status(status = {"done": ["generate", "finalize", "teacher", "reader"]})
+        replay_topup.restore_status()
+        replay_topup.restore_uploads(base = self.base, plan = PLAN)
+        self.assertFalse(replay_topup.upload_complete())
+        # 上传进程在登记时当场运行（代替后台进程）
+        replay_topup.start_uploader.side_effect = replay_topup.upload_main
+        self.assertEqual(replay_topup.finish(base = self.base, plan = PLAN), 0)
+        replay_topup.clean_local.assert_called_once()
+        self.assertTrue(replay_topup.upload_complete())
+        self.assertEqual(replay_topup.read_status()["phase"], "done")
+        self.assertEqual(self.drive_status()["phase"], "done")
+        manifest = json.loads((replay_topup.PARTS / "manifest.json").read_text(encoding = "utf-8"))
+        self.assertTrue(manifest["complete"])
+        self.assertEqual(manifest["done"], ["generate", "finalize", "teacher", "reader"])
+
+    def test_text_only_wait(self):
+        replay_topup.restore_status()
+        replay_topup.restore_uploads(base = self.base, plan = PLAN)
+        replay_topup.mark_done("finalize")
+        replay_topup.enqueue(base = self.base, plan = PLAN)
+        self.assertEqual(len(replay_topup.pending_uploads(text_only = True)), 1)
+        self.assertEqual(replay_topup.upload_main(), 0)
+        # 只有 top-32 的文件变了：收尾时不等这个任务
+        with open(self.directory / "teacher" / f"verify-{PART}.jsonl", "a", encoding = "utf-8") as handle:
+            handle.write("{}\n")
+        job = replay_topup.enqueue(base = self.base, plan = PLAN)
+        self.assertEqual([item["path"] for item in job["files"]], [self.prefix + f"teacher/verify-{PART}.jsonl"])
+        self.assertEqual(replay_topup.pending_uploads(text_only = True), [])
+        self.assertEqual(len(replay_topup.pending_uploads()), 1)
+        self.assertTrue(replay_topup.wait_uploads(text_only = True, minutes = 0))
 
 def fake_args(replay_dir, prior_mean):
     return argparse.Namespace(

@@ -13,7 +13,7 @@
 | `setup.sh`、`requirements-train.txt` | Colab：建立训练环境，放回训练清单、背景声、dev 清单和模型，修正模型目录的分词器文件（#77） |
 | `shard_window.py` | Colab：开始训练前复制常驻分片和起点附近的顺序分片，训练期间在后台维护窗口 |
 | `bench_storage.py` | Colab：比较 Drive、存储桶和本地磁盘的顺序复制与随机读取速度 |
-| `replay_topup.py`、`requirements-vllm.txt`、`requirements-langid.txt` | Colab：为一整轮的训练补充生成回放数据（#71），打包到 Drive，见第 7 节 |
+| `replay_topup.py`、`replay_parts.py`、`requirements-vllm.txt`、`requirements-langid.txt` | Colab：为一整轮的训练补充生成回放数据（#71），生成的同时分批压缩上传到 Drive，见第 7 节 |
 
 下文的 `<工作目录>` 是本机的工作目录（环境变量 `WORK_DIR`），`$DATASET` 是本机的数据集目录。命令都在仓库根目录运行，本机用 `<工作目录>/envs/mllm-train/bin/python`。
 
@@ -97,7 +97,7 @@ Drive 上的目录（`$DRIVE_DIR` 是 Drive 上本项目的目录）：
 | `$DRIVE_DIR/upload/replay-noloop-text.tar`、`replay-noloop-teacher.tar` | #71 C 组的自生成回放数据（文本约 1.4 GB、top-32 约 17 GB），见单元格 7 的 #71 C 组 |
 | `$DRIVE_DIR/upload/replay-sys-text.tar`、`replay-sys-teacher.tar` | #71 带系统提示的两组回放 free_sys_chat、free_sys_chat_think（系统提示由参考模型按元指令写出；文本约 0.34 GB、top-32 约 4.5 GB），打包方法见单元格 7 的 #71 C 组 |
 | `$DRIVE_DIR/upload/replay-topup-inputs/` | 回放补充生成的输入：补充提示、`plan.json`、`base.json`、每步 ASR token 数、参考模型 `ref-lm/`、GlotLID 模型，见第 7 节 |
-| `$DRIVE_DIR/upload/replay-topup1-text.tar`、`replay-topup1-teacher.tar` | Colab 上补充生成的回放（约 1 GB 与 11 GB），由 `replay_topup.py` 写出，`setup.sh` 在原有回放之后解开 |
+| `$DRIVE_DIR/replay-topup1/parts/` | Colab 上补充生成的回放（原始约 12 GB），由 `replay_topup.py` 分批写成压缩包 `part-<编号>.tar.zst` 与 `manifest.json`，`setup.sh` 在上传全部完成后、原有回放之后解开 |
 | `$DRIVE_DIR/shards/v2b-e0/` | 索引和全部分片（`$SHARDS_DRIVE`） |
 | `$DRIVE_DIR/runs/v2b-4b/` | 训练输出目录：本机训练的输出目录复制过来，不含 `dataset/` |
 | `$DRIVE_DIR/wheels/` | 安装包缓存，第一次运行 `setup.sh` 时生成 |
@@ -528,13 +528,17 @@ python -m pipeline.replay.topup base --replay-dir $DATASET/text/qwen3.5-asr/repl
     --groups cont_raw free_raw free_sys_chat free_sys_chat_think --out <工作目录>/data/T71t/inputs/base.json
 ```
 
-`plan.json`、`asr_tokens-v2b-e0.npy`、`base.json`、`prompts/<组>/train/prompts-topup1.jsonl`、参考模型目录 `ref-lm/`（`run.sh export` 的输出）和 GlotLID 的 `glotlid/model_v3.bin` 一起放在 `$DRIVE_DIR/upload/replay-topup-inputs/`（约 5.4 GB）。
+`plan.json`、`asr_tokens-v2b-e0.npy`、`base.json`、`prompts/<组>/train/prompts-topup1.jsonl`、参考模型目录 `ref-lm/`（`run.sh export` 的输出）、GlotLID 的 `glotlid/model_v3.bin` 和本机回放目录中的 `templates.json`（全部 8 组的模板 token）一起放在 `$DRIVE_DIR/upload/replay-topup-inputs/`（约 5.4 GB）。Colab 上由 `replay-noloop-text.tar` 解出的 `templates.json` 是加入带系统提示的两组之前的版本（`replay-sys-text.tar` 中没有这个文件），驱动程序开始时换成输入目录中的这一份（原有的组必须逐项相同，否则停下），并核对每个要补充的组都有生成时要补上的模板 token。
 
 ### 7.2 补充生成（`replay_topup.py`）
 
-驱动程序在 Colab 上依次核对原有数据（`base.json`）、放好输入、建立 vLLM 环境（vLLM 0.28.0、transformers 5.16.1，与本机生成原有数据的环境相同，安装包缓存在 `$DRIVE_DIR/wheels-vllm/`）和语言识别环境（Python 3.12 与 fasttext-wheel 0.9.2），然后生成、整理（`finalize --part topup1`，带系统提示的两组按配额截取）、判断语言、计算 top-32 并抽样对照，再用训练的读取程序检查补充的样本、按每步的 ASR token 数模拟一整轮，确认两个运行都不重复，最后把补充的文件打成两个 tar 写到 `$DRIVE_DIR/upload/`。采样设置、循环检查与整条丢弃、16k 上限、元指令和重新采样的规则都与原有数据相同。原有文件都不改动：补充的提示、索引和新编号的 shard 都是新文件（`pipeline/replay/store.py`「补充生成」），训练读取时 `samples-topup1.jsonl` 接在 `samples.jsonl` 后面。
+驱动程序在 Colab 上依次核对原有数据（`base.json`）与 `templates.json`、放好输入、建立 vLLM 环境（vLLM 0.28.0、transformers 5.16.1，与本机生成原有数据的环境相同，安装包缓存在 `$DRIVE_DIR/wheels-vllm/`）和语言识别环境（Python 3.12 与 fasttext-wheel 0.9.2），然后生成、整理（`finalize --part topup1`，带系统提示的两组按配额截取）、判断语言、计算 top-32 并抽样对照，再用训练的读取程序检查补充的样本、按每步的 ASR token 数模拟一整轮，确认两个运行都不重复。采样设置、循环检查与整条丢弃、16k 上限、元指令和重新采样的规则都与原有数据相同。原有文件都不改动：补充的提示、索引和新编号的 shard 都是新文件（`pipeline/replay/store.py`「补充生成」），训练读取时 `samples-topup1.jsonl` 接在 `samples.jsonl` 后面。
 
-生成与 top-32 每段一小时，段与段之间把新文件同步到 `$DRIVE_DIR/replay-topup1/stage/`，会话中断时最多损失一段；新的会话重新运行驱动程序时从那里取回，接着做。状态、日志和读取检查的报告在 `$DRIVE_DIR/replay-topup1/`（`status.json`、`driver.log`、`reader.json`），各步的详细日志在本地的 `$WORK_DIR/replay-topup1/logs/`。用时按 G4 估计：环境第一次约 15 分钟（以后约 5 分钟），生成约 3.5 小时（解码速度按每秒 1 万 token 估计，本机 RTX 5090 在 256 条并发时为 7,700–9,600），整理与语言识别约 15 分钟，top-32 约 35 分钟，检查与打包约 20 分钟，合计约 5 小时、50 个计算单元。本地盘另用约 30 GB（vLLM 环境、参考模型、GlotLID 与补充数据，完成后删掉前三项）；Drive 上安装包缓存约 6 GB、暂存目录与两个 tar 各约 12 GB，确认 tar 无误后暂存目录可以删除。
+生成的文件在生成的同时分批压缩上传，GPU 不等 Drive。生成与 top-32 每段一小时，会话中断时最多损失一段。一段结束后，驱动程序只在本地把这段写完的文件登记成上传任务（二进制文件这时已经不再改动，原地登记；`.jsonl` 与 `.pkl` 复制一份），立即开始下一段；段与段之间剩下的等待是新一段的进程启动、vLLM 加载模型（每段的加载时间记在各组 `raw/runs-topup1.jsonl` 的 `load_seconds`）和重新预填充上一段暂停的在途样本。后台的上传进程（`replay_topup.py upload`，nice 10、zstd -3 两个线程，同一时间只有一个，见 `replay_parts.py`）按顺序把每个任务写成 `$DRIVE_DIR/replay-topup1/parts/part-<编号>.tar.zst`，成员路径相对 `$DATASET`：先写 `.tmp`，解压一遍核对每个成员的大小与 SHA-256，再改名并更新 `parts/manifest.json`（每个压缩包的成员、大小、SHA-256、删掉的文件和登记时已完成的步骤）。同一个文件可以出现在几个压缩包中，以编号最大的为准。top-32 算到一半的组不上传，整组算完后与它的进度一起上传。Drive 上 `status.json` 的 done 只记输出已经在压缩包中的步骤（本地已完成的另记在 done_local），新的会话重新运行驱动程序时按 manifest 取回文件（旧版本写的 `stage/` 也会读取），从那里接着做。
+
+全部检查通过后，驱动程序登记最后一个任务，等样本集合（提示、索引、raw shard、`samples-topup1.jsonl`、`templates.json`）写到 Drive 后就以退出码 0 结束，接着做的训练马上开始，其余的压缩包（主要是 top-32）由上传进程在训练开始后继续写。只等样本集合，是因为训练的抽样器记下各组的样本数并在续训时核对，样本集合一旦用于训练就不能再变；top-32 可以由同样的样本重新算出，会话在它上传完之前结束时，下一个会话重新运行驱动程序会补算缺少的组。上传全部完成后 `parts/manifest.json` 的 complete 为 true，`status.json` 的 phase 由 uploading 变为 done，以后的会话由 `setup.sh` 按 manifest 解开并核对。上传多次失败时 `status.json` 中有 upload_error，在同一个会话中运行 `"$PY" -m pipeline.colab.replay_topup upload` 重试。
+
+状态、日志和读取检查的报告在 `$DRIVE_DIR/replay-topup1/`（`status.json`、`driver.log`、`reader.json`），各步的详细日志在本地的 `$WORK_DIR/replay-topup1/logs/`（上传进程的输出在 `upload.log`）。用时按 G4 估计：环境第一次约 15 分钟（以后约 5 分钟），生成约 3.5 小时（解码速度按每秒 1 万 token 估计，本机 RTX 5090 在 256 条并发时为 7,700–9,600），整理与语言识别约 15 分钟，top-32 约 35 分钟，检查约 5 分钟，合计约 4.8 小时、48 个计算单元。本地盘另用约 30 GB（vLLM 环境、参考模型、GlotLID 与补充数据，完成后删掉前三项）；Drive 上安装包缓存约 6 GB，压缩包按本机实测的压缩率估计约 7 GB（原始约 12 GB）。manifest 完成后，旧版本留下的 `stage/` 可以删除。
 
 ### 7.3 一整轮的训练（`c_runs.py`，#79）
 
@@ -542,7 +546,7 @@ python -m pipeline.replay.topup base --replay-dir $DATASET/text/qwen3.5-asr/repl
 
 ### 7.4 Colab 单元格
 
-依次运行。每个新会话都从单元格 1 开始；补充生成完成之前（`$DRIVE_DIR/replay-topup1/status.json` 的 phase 不是 done）运行单元格 5，完成之后运行单元格 6。
+依次运行。每个新会话都从单元格 1 开始；补充生成完成之前（`$DRIVE_DIR/replay-topup1/status.json` 的 phase 不是 done）运行单元格 5，完成之后运行单元格 6。phase 为 uploading 表示生成与检查已经完成、训练已经开始、top-32 还在上传：同一个会话中不用再做什么；新的会话中看到它（上次会话在上传完之前结束了）时运行单元格 5，驱动程序会取回已有的压缩包、补算缺少的部分，再接着训练。
 
 **单元格 1：挂载 Drive。**
 
@@ -567,7 +571,7 @@ os.environ["PY"] = os.environ["WORK_DIR"] + "/envs/mllm-train/bin/python"
 os.environ["MODEL_NAME"] = "qwen3.5-2b-mllm"
 ```
 
-**单元格 3、4：代码与环境。** `setup.sh` 解开原有回放和（存在时）补充生成的两个 tar。
+**单元格 3、4：代码与环境。** `setup.sh` 解开原有回放和（上传已经完成时）补充生成的压缩包。
 
 ```bash
 %%bash
@@ -627,6 +631,48 @@ tail -n 5 "$DRIVE_DIR/replay-topup1/driver.log" 2>/dev/null
 tail -n 5 "$DRIVE_DIR/runs/c71-status/driver.log" 2>/dev/null
 tail -n 2 "$WORK_DIR"/v2b-2b-cpt77-c-*-full.log 2>/dev/null
 df -h / | tail -1
+```
+
+**单元格 8：会话中换用新的代码。** 补充生成进行中需要换用新提交的代码时，等一段生成或 top-32 结束（`driver.log` 新出现「本段」一行）后，停下单元格 5 启动的整个进程组（bash、驱动程序、刚开始加载的 vLLM），更新代码，再运行单元格 5；驱动程序已经停在 blocked 或 error 时直接更新代码。驱动程序的时限从它自己启动时算起，这里把剩余的小时数传给新的驱动程序。停下时已经完成的样本都在本地盘上，新的驱动程序接着用，并把压缩包中还没有的文件登记上传；后台的上传进程不在这个进程组中，照常运行。
+
+```python
+import json
+import os
+import signal
+import subprocess
+import time
+
+local = os.environ["WORK_DIR"] + "/replay-topup1"
+with open(file = local + "/status.json", encoding = "utf-8") as handle:
+    status = json.load(fp = handle)
+started = time.mktime(time.strptime(status["session_started"], "%Y-%m-%d %H:%M:%S"))
+hours = float(os.environ.get("TOPUP_DEADLINE_HOURS", "23")) - (time.time() - started) / 3600
+try:
+    group = os.getpgid(status["pid"])
+except ProcessLookupError:
+    group = None  # 驱动程序已经停了（blocked、error），直接更新代码
+if group is not None:
+    with open(file = local + "/driver.log", encoding = "utf-8") as handle:
+        seen = len(handle.readlines())
+    while True:
+        time.sleep(10)
+        with open(file = local + "/driver.log", encoding = "utf-8") as handle:
+            if any("：本段 " in line for line in handle.readlines()[seen:]):
+                break
+    os.killpg(group, signal.SIGTERM)
+    for _ in range(60):
+        try:
+            os.killpg(group, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(1)
+    else:
+        os.killpg(group, signal.SIGKILL)
+    time.sleep(5)
+subprocess.run(args = ["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv"], check = False)
+subprocess.run(args = ["git", "-C", os.environ["REPO"], "pull", "--ff-only"], check = True)
+os.environ["TOPUP_DEADLINE_HOURS"] = f"{hours:.2f}"
+print(f"剩余 {hours:.1f} 小时；nvidia-smi 中没有进程后运行单元格 5")
 ```
 
 只想先看估计时，单元格 5 中的两个命令前分别加 `TOPUP_ESTIMATE_ONLY=1`、`C71_ESTIMATE_ONLY=1`。驱动程序停在 `blocked` 或 `error` 时，原因写在对应 `status.json` 的 error 中，修好后重新运行同一个单元格即可。

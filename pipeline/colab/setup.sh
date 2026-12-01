@@ -17,9 +17,13 @@
 #   REPLAY_SYS_TEXT_TAR、REPLAY_SYS_TEACHER_TAR  带系统提示的两组回放 free_sys_chat、free_sys_chat_think（#71，元指令写的
 #                   系统提示，路径相对 $DATASET），默认 $DRIVE_DIR/upload/ 下的 replay-sys-text.tar、replay-sys-teacher.tar；
 #                   不存在时跳过
-#   REPLAY_TOPUP_TEXT_TAR、REPLAY_TOPUP_TEACHER_TAR  补充生成的回放（#71，pipeline/colab/replay_topup.py 写出，路径相对 $DATASET），
-#                   默认 $DRIVE_DIR/upload/ 下的 replay-topup1-text.tar、replay-topup1-teacher.tar；不存在时跳过。其中只有新的文件
-#                   （prompts-topup1.jsonl、samples-topup1.jsonl、新编号的 raw 与 teacher shard），在原有回放之后解开
+#   REPLAY_TOPUP_PARTS  补充生成的回放（#71、#79，pipeline/colab/replay_topup.py 写出）的压缩包目录，默认
+#                   $DRIVE_DIR/replay-topup1/parts：manifest.json 与 part-<编号>.tar.zst，成员路径相对 $DATASET。manifest 的
+#                   complete 为 true 时按 manifest 解开并核对（pipeline/colab/replay_parts.py restore），还没有完成时跳过（由
+#                   replay_topup.py 取回、接着做）。其中只有新的文件（prompts-topup1.jsonl、samples-topup1.jsonl、新编号的 raw 与
+#                   teacher shard）和补全了全部组的 templates.json，在原有回放之后解开
+#   REPLAY_TOPUP_TEXT_TAR、REPLAY_TOPUP_TEACHER_TAR  旧版本的 replay_topup.py 写出的两个 tar（内容同上），默认 $DRIVE_DIR/upload/ 下的
+#                   replay-topup1-text.tar、replay-topup1-teacher.tar；没有压缩包的 manifest、这两个 tar 存在时解开它们
 #   TORCH_INDEX     PyTorch 的包索引，默认 https://download.pytorch.org/whl/cu130
 set -euo pipefail
 : "${DRIVE_DIR:?请设置 DRIVE_DIR（Google Drive 上本项目的目录）}"
@@ -36,6 +40,7 @@ replay_text_tar="${REPLAY_TEXT_TAR:-$upload/replay-noloop-text.tar}"
 replay_teacher_tar="${REPLAY_TEACHER_TAR:-$upload/replay-noloop-teacher.tar}"
 replay_sys_text_tar="${REPLAY_SYS_TEXT_TAR:-$upload/replay-sys-text.tar}"
 replay_sys_teacher_tar="${REPLAY_SYS_TEACHER_TAR:-$upload/replay-sys-teacher.tar}"
+replay_topup_parts="${REPLAY_TOPUP_PARTS:-$DRIVE_DIR/replay-topup1/parts}"
 replay_topup_text_tar="${REPLAY_TOPUP_TEXT_TAR:-$upload/replay-topup1-text.tar}"
 replay_topup_teacher_tar="${REPLAY_TOPUP_TEACHER_TAR:-$upload/replay-topup1-teacher.tar}"
 torch_index="${TORCH_INDEX:-https://download.pytorch.org/whl/cu130}"
@@ -138,16 +143,34 @@ if ! done_before replay-sys-teacher && [ -f "$replay_sys_teacher_tar" ]; then
   tar -C "$DATASET" -xf "$replay_sys_teacher_tar"
   mark replay-sys-teacher
 fi
-# 5d. 补充生成的回放（#71 topup1）：只有新的文件，原有文件不变，训练读取时补充的样本（samples-topup1.jsonl）接在原有样本后面
-if ! done_before replay-topup-text && [ -f "$replay_topup_text_tar" ]; then
-  step "解开补充生成的回放文本 $replay_topup_text_tar"
-  tar -C "$DATASET" -xf "$replay_topup_text_tar"
-  mark replay-topup-text
-fi
-if ! done_before replay-topup-teacher && [ -f "$replay_topup_teacher_tar" ]; then
-  step "解开补充生成的回放的 top-32 $replay_topup_teacher_tar"
-  tar -C "$DATASET" -xf "$replay_topup_teacher_tar"
-  mark replay-topup-teacher
+# 5d. 补充生成的回放（#71 topup1）：只有新的文件，原有文件不变，训练读取时补充的样本（samples-topup1.jsonl）接在原有样本后面。
+#     新版本写压缩包与 manifest，上传全部完成（complete 为 true）才解开，边解边核对每个文件的大小与 SHA-256；旧版本写两个 tar。
+if [ -f "$replay_topup_parts/manifest.json" ]; then
+  if ! done_before replay-topup-parts; then
+    command -v zstd >/dev/null || { apt-get update -q && apt-get install -y -q zstd; }
+    step "解开补充生成的回放 $replay_topup_parts"
+    code=0
+    (cd "$repo" && "$venv/bin/python" -m pipeline.colab.replay_parts restore \
+      --parts-dir "$replay_topup_parts" --root "$DATASET") || code=$?
+    if [ "$code" -eq 0 ]; then
+      mark replay-topup-parts
+    elif [ "$code" -eq 3 ]; then
+      step "补充生成的上传还没有完成，跳过（由 replay_topup.py 取回并接着做）"
+    else
+      exit "$code"
+    fi
+  fi
+else
+  if ! done_before replay-topup-text && [ -f "$replay_topup_text_tar" ]; then
+    step "解开补充生成的回放文本 $replay_topup_text_tar"
+    tar -C "$DATASET" -xf "$replay_topup_text_tar"
+    mark replay-topup-text
+  fi
+  if ! done_before replay-topup-teacher && [ -f "$replay_topup_teacher_tar" ]; then
+    step "解开补充生成的回放的 top-32 $replay_topup_teacher_tar"
+    tar -C "$DATASET" -xf "$replay_topup_teacher_tar"
+    mark replay-topup-teacher
+  fi
 fi
 
 # 6. 融合模型（不在仓库中）复制到仓库根目录
