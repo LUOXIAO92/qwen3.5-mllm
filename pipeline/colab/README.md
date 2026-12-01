@@ -323,7 +323,7 @@ driver = subprocess.Popen(
 - 开始时打印并在 `status.json` 中写下估计：冒烟测试与第一次复制常驻分片约 33 分钟，projector 约 12 分钟，C0 训练约 110 分钟、加回放的运行约 127 分钟（冒烟测试后按实测速度重估），每个运行的评测约 57 分钟（其中思考检查约 18 分钟），参考模型约 27 分钟；合计约 19 小时、约 190 个计算单元（G4 约 10 单元/小时，`C71_CU_PER_HOUR` 可改）。只看估计时加 `C71_ESTIMATE_ONLY=1`。
 - 状态与日志：`$WORK_DIR/c71/status.json`、`driver.log`，随时复制到 `$DRIVE_DIR/runs/c71-status/`；每个训练的日志在 `$WORK_DIR/<运行名>.log`，回放的取样记录在输出目录的 `replay_log.jsonl`。运行名为 `v2b-2b-cpt77-<c0|c-free_raw|...>`，输出与评测结果在 Drive 的 `runs/<运行名>/`（评测在其中的 `eval/`），参考模型在 `runs/c71-ref/`，汇总在 `runs/c71-summary/`。
 - Drive 上每个运行的检查点只有 projector、日志和 `projector.json`；最近检查点的 `trainer_state.pt`（约 26 GB）在训练停下或结束时复制过去（只留这一份），训练完成时再复制最后检查点的 `language_model.safetensors`。训练中途也要定期保存续训状态时设 `C71_STATE_SYNC_STEPS=10000`（Drive 上删除的旧文件会进回收站、占用空间）。
-- 会话时限：默认在驱动程序启动后 23 小时内收尾（`C71_DEADLINE_HOURS`）：训练在时限前保存并停下，评测放不下时不开始，状态为 `paused`、退出码 75。新会话从单元格 1 开始，跑完单元格 4 和 FLEURS 准备后重新启动驱动程序，已完成的阶段跳过，停下的训练从 Drive 上的 `trainer_state.pt` 续训。冒烟测试失败、训练非正常退出、找不到突降点时状态为 `blocked`，停下等协调者处理。
+- 会话时限：默认在会话开始后 23 小时内收尾（`C71_DEADLINE_HOURS`；会话开始取虚拟机启动的时刻，见 `session.py`）：训练在时限前保存并停下，评测放不下时不开始，状态为 `paused`、退出码 75。新会话从单元格 1 开始，跑完单元格 4 和 FLEURS 准备后重新启动驱动程序，已完成的阶段跳过，停下的训练从 Drive 上的 `trainer_state.pt` 续训。冒烟测试失败、训练非正常退出、找不到突降点时状态为 `blocked`，停下等协调者处理。
 - 只训练、不评测：`C71_TRAIN_ONLY=1`（训练全部完成后状态为 `trained`；评测以后去掉它重新运行驱动程序补做，或在本机用 `pipeline/eval/c71_local.py` 进行，评测项目相同，见 `pipeline/README.md`「7. 评测」）。
 - 只跑其中几个运行：`C71_RUNS=c0,c-mix`；第二轮的 kl32 运行（回放损失为参考模型 top-32 的截断前向 KL，不加尾部项）要点名：`c-cont_raw-kl32`（与 c-cont_raw 只差损失）、`c-cont_think-kl32`（续写组加思考模式组）、`c-cont_raw-kl32tail`（与 c-cont_raw-kl32 只差尾部项：top-32 之外合成一个桶，目标为参考模型的剩余概率）、`c-cont_raw-kl32tail-lr5e-6`、`c-cont_raw-kl32tail-lr1e-6`（语言模型的峰值学习率由 1e-5 降到 5e-6、1e-6，projector 不变）；损失图第二轮用 `c71_plot --runs` 指定运行；回放比例 `C71_RATIO`（默认 0.5）；一步损失的分母 `C71_REPLAY_NORM`（默认 asr，按 token 归一化：分母为 (1 + r) × ASR 损失 token 数，回放的梯度份额约为 r / (1 + r)；step 为 ASR 与回放的全部损失 token 一起取平均，回放整条加入、集中在少数步里，按数据长度模拟的实际梯度份额只有 4%–20%，见 `pipeline/train/replay.py`「损失归一化与实际权重」）；思考检查的生成上限 `C71_THINK_MAX_NEW`（默认 16384，降低可省时间，比较的各模型要用同一个上限）。
 
@@ -633,7 +633,7 @@ tail -n 2 "$WORK_DIR"/v2b-2b-cpt77-c-*-full.log 2>/dev/null
 df -h / | tail -1
 ```
 
-**单元格 8：会话中换用新的代码。** 补充生成进行中需要换用新提交的代码时，等一段生成或 top-32 结束（`driver.log` 新出现「本段」一行）后，停下单元格 5 启动的整个进程组（bash、驱动程序、刚开始加载的 vLLM），更新代码，再运行单元格 5；驱动程序已经停在 blocked 或 error 时直接更新代码。驱动程序的时限从它自己启动时算起，这里把剩余的小时数传给新的驱动程序。停下时已经完成的样本都在本地盘上，新的驱动程序接着用，并把压缩包中还没有的文件登记上传；后台的上传进程不在这个进程组中，照常运行。
+**单元格 8：会话中换用新的代码。** 补充生成进行中需要换用新提交的代码时，等一段生成或 top-32 结束（`driver.log` 新出现「本段」一行）后，停下单元格 5 启动的整个进程组（bash、驱动程序、刚开始加载的 vLLM），更新代码，再运行单元格 5；驱动程序已经停在 blocked 或 error 时直接更新代码。两个驱动程序的时限都从虚拟机启动时算起（`session.py`），换用代码不影响时限。停下时已经完成的样本都在本地盘上，新的驱动程序接着用，并把压缩包中还没有的文件登记上传；后台的上传进程不在这个进程组中，照常运行。
 
 ```python
 import json
@@ -645,8 +645,6 @@ import time
 local = os.environ["WORK_DIR"] + "/replay-topup1"
 with open(file = local + "/status.json", encoding = "utf-8") as handle:
     status = json.load(fp = handle)
-started = time.mktime(time.strptime(status["session_started"], "%Y-%m-%d %H:%M:%S"))
-hours = float(os.environ.get("TOPUP_DEADLINE_HOURS", "23")) - (time.time() - started) / 3600
 try:
     group = os.getpgid(status["pid"])
 except ProcessLookupError:
@@ -671,8 +669,7 @@ if group is not None:
     time.sleep(5)
 subprocess.run(args = ["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv"], check = False)
 subprocess.run(args = ["git", "-C", os.environ["REPO"], "pull", "--ff-only"], check = True)
-os.environ["TOPUP_DEADLINE_HOURS"] = f"{hours:.2f}"
-print(f"剩余 {hours:.1f} 小时；nvidia-smi 中没有进程后运行单元格 5")
+print("nvidia-smi 中没有进程后运行单元格 5")
 ```
 
 只想先看估计时，单元格 5 中的两个命令前分别加 `TOPUP_ESTIMATE_ONLY=1`、`C71_ESTIMATE_ONLY=1`。驱动程序停在 `blocked` 或 `error` 时，原因写在对应 `status.json` 的 error 中，修好后重新运行同一个单元格即可。

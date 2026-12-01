@@ -42,8 +42,8 @@ manifest 的 done 是最后写完的任务登记时已完成的步骤，Drive �
 环境变量：REPO、WORK_DIR、DRIVE_DIR、DATASET、PY（训练环境的 python，setup.sh 建立）。可选：TOPUP_PART（默认 topup1）、
 TOPUP_INPUTS（默认 $DRIVE_DIR/upload/replay-topup-inputs）、TOPUP_STAGE（默认 $DRIVE_DIR/replay-topup1）、TOPUP_TIME_BUDGET
 （generate 与 teacher 每段的秒数，默认 3600）、TOPUP_MAX_NUM_SEQS（默认 512）、TOPUP_GPU_MEMORY_UTILIZATION（默认 0.88）、
-TOPUP_DECODE_TPS（估计用的解码速度，默认 10000 token/s）、TOPUP_CU_PER_HOUR（默认 10）、TOPUP_DEADLINE_HOURS（驱动程序开始后
-多少小时停下，默认 23）、TOPUP_ESTIMATE_ONLY=1（只打印估计）、TOPUP_KEEP_LOCAL=1、TOPUP_RUNS（reader 与 check 用的运行，
+TOPUP_DECODE_TPS（估计用的解码速度，默认 10000 token/s）、TOPUP_CU_PER_HOUR（默认 10）、TOPUP_DEADLINE_HOURS（会话开始后
+多少小时停下，默认 23；Colab 上会话开始取虚拟机启动的时刻，见 session.py）、TOPUP_ESTIMATE_ONLY=1（只打印估计）、TOPUP_KEEP_LOCAL=1、TOPUP_RUNS（reader 与 check 用的运行，
 默认两个一整轮运行的回放组）、TOPUP_ZSTD_THREADS（默认 2）、TOPUP_ZSTD_LEVEL（默认 3）、TOPUP_UPLOAD_NICE（默认 10）。
 
 用法（Colab 单元格中，环境变量已设置、setup.sh 已运行；见 pipeline/colab/README.md「回放数据的补充生成」）：
@@ -67,6 +67,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from pipeline.colab import replay_parts
+from pipeline.colab.session import session_started
 
 ENV = os.environ
 REPO = Path(ENV.get("REPO", "."))
@@ -99,7 +100,8 @@ DECODE_TPS = float(ENV.get("TOPUP_DECODE_TPS", "10000"))
 TEACHER_TPS = 30000.0
 CU_PER_HOUR = float(ENV.get("TOPUP_CU_PER_HOUR", "10"))
 DEADLINE_HOURS = float(ENV.get("TOPUP_DEADLINE_HOURS", "23"))
-STARTED = time.time()
+# 时限的起点：Colab 上为虚拟机启动的时刻（session.py）
+STARTED = session_started(deadline_hours = DEADLINE_HOURS)
 # 读取检查与整轮模拟用的运行：c_runs.py 中两个一整轮运行的回放组
 DEFAULT_RUNS = (
     "c-sys-kl32tail-lr5e-6-full=cont_raw=2,free_sys_chat=1,free_sys_chat_think=1;"

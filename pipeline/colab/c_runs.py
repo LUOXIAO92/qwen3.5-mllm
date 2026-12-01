@@ -30,7 +30,7 @@
   训练结束或中途停下时，把最近检查点的 trainer_state.pt 复制到 Drive（Drive 上每个运行只留这一份，较早的删除），
   训练完成时再复制最后检查点的 language_model.safetensors。C71_STATE_SYNC_STEPS 大于 0 时，训练中每隔这么多步也把最新的
   trainer_state.pt 同步一次（约 26 GB，Drive 删除的旧文件会进回收站占空间，默认不做）。
-- 会话时限：从驱动程序启动起算 C71_DEADLINE_HOURS（默认 23 小时）。训练用 --stop-after-minutes 在时限前保存并停下，
+- 会话时限：从会话开始起算 C71_DEADLINE_HOURS（默认 23 小时）；Colab 上会话开始取虚拟机启动的时刻，开机时长超过时限的机器取驱动程序启动的时刻（session.py）。训练用 --stop-after-minutes 在时限前保存并停下，
   评测开始前估计放不下就不开始；这时把状态写成 paused、同步到 Drive 后退出（退出码 75），下一个会话重新运行即可从
   Drive 上的 trainer_state.pt 续训。会话意外断开时，正在训练的运行从 Drive 上最近的 trainer_state.pt 续训，没有时
   把 Drive 上的这个运行目录改名为 <运行名>-aborted-<时间> 后从头开始（不删除）。
@@ -68,6 +68,8 @@ import sys
 import threading
 import time
 from pathlib import Path
+
+from pipeline.colab.session import session_started
 
 ENV = os.environ
 REPO = Path(ENV.get("REPO", "."))
@@ -198,7 +200,8 @@ def replay_loss(key):
     return "kl32" if key in KL_RUNS else "ntp"
 # 训练结束、停下后留给同步 trainer_state.pt（约 26 GB）和写状态的时间（分钟）。
 RESERVE_MINUTES = 40
-STARTED = time.time()
+# 时限的起点：Colab 上为虚拟机启动的时刻（session.py）
+STARTED = session_started(deadline_hours = DEADLINE_HOURS)
 
 # 时间估计（分钟）。训练速度取 t71 crit（CPT 格式，拼接批次，G4）：每秒约 5.5 步、3 万步约 100 分钟，另加每 2,500 步的
 # dev 损失和检查点；回放 r = 0.5 时语言模型一侧多出约 10–15% 的 token，另有长样本的纯文本微批，估计慢 15%。冒烟测试后按
