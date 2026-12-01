@@ -472,6 +472,24 @@ def same_size(local, remote):
     return Path(remote).exists() and Path(remote).stat().st_size == Path(local).stat().st_size
 
 
+def copy_to_drive(src, dst):
+    """把 src 复制成 dst（先写 dst.tmp 再改名）。先打开源文件再复制：训练程序保存下一个检查点时会删掉较早的 trainer_state.pt，
+    打开之后被删也能读完（2026-12-01 第 75,000 步的同步因复制途中源文件被删而出错，见 #79）。源文件已经不在时返回 False。"""
+    try:
+        reader = open(src, "rb")
+    except FileNotFoundError:
+        return False
+    tmp = Path(str(dst) + ".tmp")
+    with reader:
+        size = os.fstat(reader.fileno()).st_size
+        with open(tmp, "wb") as writer:
+            shutil.copyfileobj(reader, writer, 64 << 20)
+    if tmp.stat().st_size != size:
+        raise OSError(f"{tmp} 大小 {tmp.stat().st_size}，应为 {size}")
+    os.replace(src = tmp, dst = dst)
+    return True
+
+
 def prune_local(out, name = None, keep_lm_every = 0):
     """本地只留最近一个检查点的 language_model.safetensors（评测用最后一个检查点，较早的不再需要）。keep_lm_every 大于 0 时
     （一整轮的运行）步数是它的整数倍的检查点要留给评测：Drive 上有同样大小的副本（push_models）之后才删本地的。"""
@@ -500,9 +518,8 @@ def push_models(out, name, keep_lm_every):
         if not local.exists() or same_size(local = local, remote = remote):
             continue
         remote.parent.mkdir(parents = True, exist_ok = True)
-        shutil.copy2(src = local, dst = str(remote) + ".tmp")
-        os.replace(src = str(remote) + ".tmp", dst = remote)
-        copied.append(step)
+        if copy_to_drive(src = local, dst = remote):
+            copied.append(step)
     return copied
 
 
@@ -518,14 +535,17 @@ def push_state(out, name, with_model = False):
     names = ["trainer_state.pt"] + (["language_model.safetensors"] if with_model else [])
     for file_name in names:
         local = out / latest / file_name
-        if local.exists():
-            remote = target / latest / file_name
+        remote = target / latest / file_name
+        if local.exists() and not same_size(local = local, remote = remote):
             remote.parent.mkdir(parents = True, exist_ok = True)
-            if not remote.exists() or remote.stat().st_size != local.stat().st_size:
-                shutil.copy2(src = local, dst = str(remote) + ".tmp")
-                os.replace(src = str(remote) + ".tmp", dst = remote)
+            if not copy_to_drive(src = local, dst = remote):
+                # 复制前训练程序已保存了更新的检查点并删掉了这一份，下次同步时再复制新的
+                return None
+    if not (target / latest / "trainer_state.pt").exists():
+        return None
     (target / "latest").write_text(data = latest + "\n")
-    for state in target.glob(pattern = "checkpoint-*/trainer_state.pt"):
+    # 较早检查点的续训状态与中途留下的 .tmp 一起删掉
+    for state in target.glob(pattern = "checkpoint-*/trainer_state.pt*"):
         if state.parent.name != latest:
             state.unlink()
     return latest
@@ -538,16 +558,20 @@ def sync_loop(out, name, stop, keep_lm_every = 0, state_sync_steps = None):
     # 续训的会话从取回的检查点算起，不在开始后的第一个检查点就再同步一次
     last_state_step = (checkpoints(out = out) or [0])[-1]
     while not stop.wait(timeout = 600):
-        if keep_lm_every > 0:
-            copied = push_models(out = out, name = name, keep_lm_every = keep_lm_every)
-            if copied:
-                log(f"{name}：第 {copied} 步的 language_model.safetensors 已复制到 Drive")
-        if rsync(source = out, target = DRIVE / "runs" / name, excludes = PERIODIC_EXCLUDES) == 0:
-            prune_local(out = out, name = name, keep_lm_every = keep_lm_every)
-        steps = checkpoints(out = out)
-        if state_sync_steps > 0 and steps and steps[-1] >= last_state_step + state_sync_steps:
-            push_state(out = out, name = name)
-            last_state_step = steps[-1]
+        # 出错时记下、下一轮再试：线程停掉后训练照常进行，但不再有中途的同步（#79 第 75,000 步）
+        try:
+            if keep_lm_every > 0:
+                copied = push_models(out = out, name = name, keep_lm_every = keep_lm_every)
+                if copied:
+                    log(f"{name}：第 {copied} 步的 language_model.safetensors 已复制到 Drive")
+            if rsync(source = out, target = DRIVE / "runs" / name, excludes = PERIODIC_EXCLUDES) == 0:
+                prune_local(out = out, name = name, keep_lm_every = keep_lm_every)
+            steps = checkpoints(out = out)
+            if state_sync_steps > 0 and steps and steps[-1] >= last_state_step + state_sync_steps:
+                if push_state(out = out, name = name) is not None:
+                    last_state_step = steps[-1]
+        except Exception as error:
+            log(f"{name}：同步出错，下一轮再试：{error!r}")
 
 
 def restore_run(out, name):

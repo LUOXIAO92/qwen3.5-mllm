@@ -214,6 +214,69 @@ class FullEpochTest(unittest.TestCase):
                 c_runs.prune_local(out = out, name = "run", keep_lm_every = 25000)
                 self.assertTrue((directory / "language_model.safetensors").exists())
 
+    def test_copy_survives_source_deleted(self):
+        # 训练程序保存下一个检查点时会删掉较早的 trainer_state.pt；打开之后被删也要复制完整（#79 第 75,000 步）
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "trainer_state.pt"
+            src.write_bytes(b"s" * 100000)
+            dst = Path(tmp) / "remote" / "trainer_state.pt"
+            dst.parent.mkdir()
+            real_open = open
+
+            def open_then_delete(file, mode = "r", *args, **kwargs):
+                handle = real_open(file, mode, *args, **kwargs)
+                if Path(file) == src:
+                    src.unlink()
+                return handle
+
+            with mock.patch("builtins.open", side_effect = open_then_delete):
+                self.assertTrue(c_runs.copy_to_drive(src = src, dst = dst))
+            self.assertEqual(dst.read_bytes(), b"s" * 100000)
+            self.assertFalse(Path(str(dst) + ".tmp").exists())
+            # 源文件已经不在时不复制
+            self.assertFalse(c_runs.copy_to_drive(src = src, dst = Path(tmp) / "remote" / "other.pt"))
+
+    def test_push_state_when_source_gone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            drive = Path(tmp) / "drive"
+            out = Path(tmp) / "out"
+            for step in (50000, 75000):
+                directory = out / f"checkpoint-{step:07d}"
+                directory.mkdir(parents = True)
+                (directory / "projector.safetensors").write_bytes(b"p")
+            remote = drive / "runs" / "run"
+            (remote / "checkpoint-0050000").mkdir(parents = True)
+            (remote / "checkpoint-0050000" / "trainer_state.pt").write_bytes(b"old")
+            (out / "latest").write_text("checkpoint-0075000\n")
+            with mock.patch.object(c_runs, "DRIVE", drive), mock.patch.object(c_runs, "rsync", return_value = 0):
+                # 最近检查点的 trainer_state.pt 已被删：不改 latest，也不删 Drive 上较早的续训状态
+                self.assertIsNone(c_runs.push_state(out = out, name = "run"))
+                self.assertTrue((remote / "checkpoint-0050000" / "trainer_state.pt").exists())
+                self.assertFalse((remote / "latest").exists())
+                (out / "checkpoint-0075000" / "trainer_state.pt").write_bytes(b"new")
+                (remote / "checkpoint-0050000" / "trainer_state.pt.tmp").write_bytes(b"half")
+                self.assertEqual(c_runs.push_state(out = out, name = "run"), "checkpoint-0075000")
+                self.assertEqual((remote / "checkpoint-0075000" / "trainer_state.pt").read_bytes(), b"new")
+                self.assertEqual((remote / "latest").read_text().strip(), "checkpoint-0075000")
+                self.assertEqual(sorted(path.name for path in (remote / "checkpoint-0050000").iterdir()), [])
+
+    def test_sync_loop_survives_errors(self):
+        class Stop:
+            def __init__(self):
+                self.calls = 0
+
+            def wait(self, timeout):
+                self.calls += 1
+                return self.calls > 2
+
+        stop = Stop()
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(c_runs, "push_models", side_effect = OSError("boom")) as push, \
+                mock.patch.object(c_runs, "log") as log:
+            c_runs.sync_loop(out = Path(tmp), name = "run", stop = stop, keep_lm_every = 25000, state_sync_steps = 0)
+        self.assertEqual(push.call_count, 2)
+        self.assertTrue(any("同步出错" in call.args[0] for call in log.call_args_list))
+
     def test_total_steps_from_config(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp) / "work"
