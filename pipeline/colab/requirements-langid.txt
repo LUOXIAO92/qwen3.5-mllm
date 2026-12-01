@@ -1,0 +1,4 @@
+# 补充生成时判断回放文本的语言（pipeline/replay/langid.py，GlotLID）用的环境：与本机 envs/t03 相同的 Python 3.12、
+# fasttext-wheel 0.9.2 和 numpy 2.5.4（fasttext-wheel 没有 Python 3.13 的轮子，Python 3.12 由 uv 下载）。
+fasttext-wheel==0.9.2
+numpy==2.5.4

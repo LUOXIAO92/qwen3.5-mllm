@@ -1,0 +1,7 @@
+# Colab 上补充生成回放文本（#71，pipeline/colab/replay_topup.py）用的 vLLM 环境（Python 3.13）。vLLM、transformers、tokenizers
+# 与本机生成原有回放数据的环境 envs/mllm-eval（vLLM 0.28.0、transformers 5.16.1、tokenizers 0.23.2）相同。vLLM 0.28.0 自己固定
+# torch==2.13.0（PyPI 上的 CUDA 13.0 构建）、flashinfer-python 等，其余依赖由 pip 按 Python 3.13 解析；第一次运行时下载的
+# 安装包缓存在 $DRIVE_DIR/wheels-vllm/，以后的会话从缓存安装。
+vllm==0.28.0
+transformers==5.16.1
+tokenizers==0.23.2
