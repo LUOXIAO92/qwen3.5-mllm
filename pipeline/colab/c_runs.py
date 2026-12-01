@@ -334,6 +334,9 @@ def estimate(train_minutes = None):
     train_replay = ESTIMATE["train_replay"] if train_minutes is None else train_minutes[1]
     per_eval = sum(ESTIMATE[key] for key in ESTIMATE if key.startswith("eval_"))
     stages = {"smoke": ESTIMATE["shards_first_copy"] + ESTIMATE["smoke"], "projector": ESTIMATE["projector"]}
+    if ENV.get("C71_SKIP_SMOKE") == "1":
+        # 不做冒烟测试时只剩第一次复制常驻分片
+        stages["smoke"] = ESTIMATE["shards_first_copy"]
     for key in SELECTED:
         if key in FULL_EPOCH_RUNS:
             stages[f"train:{key}"] = ESTIMATE["train_full"]
