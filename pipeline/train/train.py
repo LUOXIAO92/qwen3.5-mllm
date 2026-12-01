@@ -55,6 +55,8 @@
   数值与它不同时打印提示。
 - 检查点每次多存 language_model.safetensors（bfloat16，评测用）；主权重（没有主权重时是语言模型参数）与 AdamW 状态
   在 trainer_state.pt 中，与 projector 的续训状态一样只在最近的检查点中保留（--keep-trainer-states）。格式见 checkpoint.py。
+  一整轮的长训练加 --keep-language-model-every 25000：较早检查点的 language_model.safetensors 只在第 25,000 步的整数倍
+  保留，最近的检查点总是保留（不在续训核对的配置中，可以中途加上）。
 
 样本格式 --prompt-format（任务 #71）：chat（默认）是聊天格式，用户回合为音频加固定指令，助手回合为目标文本；cpt 是纯续写
 格式，音频标记后直接接目标文本和 <|endoftext|>，不套 chat template（data.py）。它只改变每条样本的文字，训练计划（每一步
@@ -430,6 +432,13 @@ def parse_args(argv = None):
         type = int,
         default = 1,
         help = "保留续训状态的检查点个数，0 表示全部保留",
+    )
+    parser.add_argument(
+        "--keep-language-model-every",
+        type = int,
+        default = 0,
+        help = "大于 0 时较早检查点的 language_model.safetensors 只在步数是它的整数倍时保留（最近的检查点总是保留）；"
+        "0 表示每个检查点都保留",
     )
     parser.add_argument("--eval-manifest", default = None, help = "dev 清单 JSONL，用于定期计算 dev 损失")
     parser.add_argument("--eval-audio-root", default = None)
@@ -1460,6 +1469,7 @@ def main(argv = None):
             language_model = language_model,
             lora = lora_state,
             keep_language_models = args.language_model_lora_keep_merged,
+            keep_language_model_every = args.keep_language_model_every,
         )
         print(f"已保存 {directory}", flush = True)
         progress.write(step = step, last_checkpoint = directory.name)

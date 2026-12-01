@@ -13,6 +13,7 @@
 - language_model.safetensors：语言模型的全部参数（键名与完整模型一致，以 model.language_model. 开头；
   与输出层共用的词嵌入只存 model.language_model.embed_tokens.weight 一份），bfloat16，即训练中参与计算的权重，
   每个检查点都有，评测时在加载模型和 projector 之后载入（pipeline/eval/run_eval.py --language-model）。
+  --keep-language-model-every N 时较早的检查点只在步数是 N 的整数倍时保留它（一整轮的长训练用），最近的检查点总是保留。
 - trainer_state.pt 中多一项 language_model_master：语言模型的 float32 主权重，续训用；不用主权重时
   （--language-model-master-weights none）换成 language_model_weights：优化器直接更新的语言模型参数（bfloat16）。
   它在 trainer_state.pt 里面，随较早检查点的 trainer_state.pt 一起删除。AdamW 状态的格式由精度选项决定（precision.py）。
@@ -64,6 +65,7 @@ def save_checkpoint(
     language_model = None,
     lora = None,
     keep_language_models = 0,
+    keep_language_model_every = 0,
 ):
     """写出一个检查点。先写到临时目录再改名，中途中断不会留下不完整的检查点。
 
@@ -71,6 +73,8 @@ def save_checkpoint(
     或 LoRA 时合并后的权重（lora.merged_state），给出时写成 language_model.safetensors。lora 是 LoRA 参数
     {名称: CPU 上的 float32 张量}，给出时写成 lora.safetensors。keep_language_models 大于 0 时，有 lora.safetensors 的
     较早检查点只在最近这么多个中保留 language_model.safetensors（全量微调的检查点不删）。
+    keep_language_model_every 大于 0 时（一整轮的长训练，每个检查点 3.8 GB 的权重放不下），较早的检查点只在步数是它的
+    整数倍时保留 language_model.safetensors，最近的检查点（续训与最后的评测用）总是保留。
     """
     from safetensors.torch import save_file
 
@@ -144,7 +148,31 @@ def save_checkpoint(
         )
         for path in mergeable[:-keep_language_models]:
             (path / LANGUAGE_MODEL_FILE).unlink()
+    if keep_language_model_every > 0:
+        prune_language_models(output_dir = output_dir, latest = directory, every = keep_language_model_every)
     return directory
+
+
+def prune_language_models(output_dir, latest, every):
+    """删掉较早检查点中步数不是 every 整数倍的 language_model.safetensors（latest 是最近的检查点，总是保留），返回删掉的目录名。"""
+    removed = []
+    for path in sorted(Path(output_dir).glob(pattern = "checkpoint-*")):
+        if path == Path(latest) or not (path / LANGUAGE_MODEL_FILE).is_file():
+            continue
+        number = checkpoint_step(path = path)
+        if number is not None and number % every != 0:
+            (path / LANGUAGE_MODEL_FILE).unlink()
+            removed.append(path.name)
+    return removed
+
+
+def checkpoint_step(path):
+    """检查点目录 checkpoint-<步数> 的步数；不是这种名字（例如写到一半的 .tmp）时返回 None。"""
+    name = Path(path).name
+    prefix = "checkpoint-"
+    if not name.startswith(prefix) or not name[len(prefix):].isdigit():
+        return None
+    return int(name[len(prefix):])
 
 
 def latest_checkpoint(output_dir):

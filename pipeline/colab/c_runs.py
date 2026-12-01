@@ -46,6 +46,12 @@ C71_DEADLINE_HOURS、C71_CU_PER_HOUR（默认 10，#65 实测的 G4 消耗）、
 C71_STATE_SYNC_STEPS、C71_ESTIMATE_ONLY=1（只打印估计后退出）、C71_TRAIN_ONLY=1（只训练：跳过各运行的评测、参考模型的评测和
 汇总，训练全部完成后状态为 trained；以后去掉它重新运行驱动程序，只补做评测）。
 
+一整轮的运行（第八轮，c-sys-kl32tail-lr5e-6-full、c-frmix-kl32tail-lr5e-6-full，要点名）：--epochs 1（总步数由训练计划算出，
+v2b 为 317,483 步），开始前用 pipeline.replay.topup check 核对回放样本整轮不重复（需要 C71_ASR_TOKENS，默认
+$DRIVE_DIR/upload/replay-topup-inputs/asr_tokens-v2b-e0.npy；C71_ALLOW_REPLAY_REPEAT=1 时只记下）；语言模型权重只在每
+C71_FULL_KEEP_LM_EVERY（默认 25,000）步和最后一步保留，训练中复制到 Drive；续训状态默认每 C71_FULL_STATE_SYNC_STEPS
+（默认 25,000）步同步一次（C71_STATE_SYNC_STEPS 明确给出时以它为准）。一个运行约 21–22 小时，跨两个会话。
+
 用法（Colab 单元格中，环境变量已设置，已运行 setup.sh、fleurs_prepare；见 pipeline/colab/README.md「#71 C 组」）：
 
     subprocess.Popen([os.environ["PY"], "-m", "pipeline.colab.c_runs"], cwd = REPO, start_new_session = True, ...)
@@ -162,6 +168,24 @@ MIX_RUN = "c-frmix-kl32tail-lr5e-6"
 KL_RUNS[MIX_RUN] = "free_raw=4,free_chat=1,free_sys_chat=1,free_sys_chat_think=1,cont_raw=1"
 KL_TAIL_RUNS.add(MIX_RUN)
 LM_LR[MIX_RUN] = "5e-6"
+# 第八轮（用户 2026-12-01）：c-sys（cont_raw : 系统 : 系统思考 = 2 : 1 : 1）与 c-frmix 两个配方各训练一整轮（v2b 共 317,483 步，
+# 由训练计划算出：--epochs 1，余弦日程覆盖整轮，预热 1,000 步与学习率同 3 万步的运行），回放数据含补充生成的 topup1
+# （pipeline/replay/topup.py、pipeline/colab/replay_topup.py），一次训练中没有回放样本重复，开始前用 topup check 核对。
+# 检查点仍每 2,500 步保存（续训用，trainer_state.pt 只留最近一个）；language_model.safetensors 只在每 FULL_KEEP_LM_EVERY 步
+# 和最后一步保留，同步到 Drive 供评测。
+FULL_EPOCH_RUNS = {
+    "c-sys-kl32tail-lr5e-6-full": SYS_REPLAY,
+    "c-frmix-kl32tail-lr5e-6-full": KL_RUNS[MIX_RUN],
+}
+KL_RUNS.update(FULL_EPOCH_RUNS)
+KL_TAIL_RUNS.update(FULL_EPOCH_RUNS)
+LM_LR.update({key: "5e-6" for key in FULL_EPOCH_RUNS})
+FULL_KEEP_LM_EVERY = int(ENV.get("C71_FULL_KEEP_LM_EVERY", "25000"))
+# 一整轮的运行跨两个会话、无人值守：训练中每隔这么多步把续训状态同步到 Drive（会话意外断开时最多损失这么多步）。
+# C71_STATE_SYNC_STEPS 明确给出时以它为准。
+FULL_STATE_SYNC_STEPS = int(ENV.get("C71_FULL_STATE_SYNC_STEPS", "25000"))
+# 一整轮中每一步的 ASR 损失 token 数（topup.py asr-tokens 的输出），用来在开始前核对回放样本不重复
+ASR_TOKENS = Path(ENV.get("C71_ASR_TOKENS", str(DRIVE / "upload" / "replay-topup-inputs" / "asr_tokens-v2b-e0.npy")))
 ALL_RUNS = {**RUNS, **KL_RUNS}
 SELECTED = [key for key in ENV.get("C71_RUNS", ",".join(RUNS)).split(",") if key]
 UNKNOWN = [key for key in SELECTED if key not in ALL_RUNS]
@@ -185,6 +209,8 @@ ESTIMATE = {
     "projector": 12,
     "train_c0": 110,
     "train_replay": 127,
+    # 一整轮：G4 上 3 万步的回放运行实测约 122 分钟（含每 2,500 步的 dev 损失与检查点），按步数放大，另加每个会话开始的准备
+    "train_full": 122 * 317483 / 30000 + 30,
     "eval_fleurs": 15,
     "eval_probe": 15,
     "eval_lm_ppl": 3,
@@ -309,7 +335,10 @@ def estimate(train_minutes = None):
     per_eval = sum(ESTIMATE[key] for key in ESTIMATE if key.startswith("eval_"))
     stages = {"smoke": ESTIMATE["shards_first_copy"] + ESTIMATE["smoke"], "projector": ESTIMATE["projector"]}
     for key in SELECTED:
-        stages[f"train:{key}"] = train_c0 if ALL_RUNS[key] is None else train_replay
+        if key in FULL_EPOCH_RUNS:
+            stages[f"train:{key}"] = ESTIMATE["train_full"]
+        else:
+            stages[f"train:{key}"] = train_c0 if ALL_RUNS[key] is None else train_replay
         if not TRAIN_ONLY:
             stages[f"eval:{key}"] = per_eval
     if not TRAIN_ONLY:
@@ -399,15 +428,17 @@ def replay_arguments(spec, loss = "ntp", tail = False):
     ] + (["--replay-kl-tail"] if tail else [])
 
 
-def full_arguments(init, lm_lr = "1e-5", lora_rank = None):
-    """全量微调的参数；lora_rank 给出时语言模型改用这个秩的 LoRA（学习率 LORA_LR），其余不变。"""
+def full_arguments(init, lm_lr = "1e-5", lora_rank = None, full_epoch = False):
+    """全量微调的参数；lora_rank 给出时语言模型改用这个秩的 LoRA（学习率 LORA_LR），其余不变。full_epoch 为真时训练一整轮：
+    步数由训练计划算出（--epochs 1，余弦日程覆盖整轮），较早检查点的语言模型权重只在每 FULL_KEEP_LM_EVERY 步保留。"""
     language = (
         ["--train-language-model", "--language-model-lr", lm_lr] if lora_rank is None
         else ["--language-model-lora-rank", str(lora_rank), "--language-model-lora-lr", LORA_LR]
     )
+    length = ["--epochs", "1", "--keep-language-model-every", str(FULL_KEEP_LM_EVERY)] if full_epoch else ["--max-steps", str(FULL_STEPS)]
     return language + [
         "--lr", "1e-4", "--warmup-steps", "1000",
-        "--max-steps", str(FULL_STEPS), "--eval-every", str(SAVE_EVERY), "--save-every", str(SAVE_EVERY),
+        *length, "--eval-every", str(SAVE_EVERY), "--save-every", str(SAVE_EVERY),
         "--init-projector", str(init),
     ]
 
@@ -431,13 +462,42 @@ def rsync(source, target, excludes = ()):
 PERIODIC_EXCLUDES = ("trainer_state.pt", "language_model.safetensors", "dataset", "latest", "*.tmp")
 
 
-def prune_local(out):
-    """本地只留最近一个检查点的 language_model.safetensors（评测用最后一个检查点，较早的不再需要）。"""
+def same_size(local, remote):
+    return Path(remote).exists() and Path(remote).stat().st_size == Path(local).stat().st_size
+
+
+def prune_local(out, name = None, keep_lm_every = 0):
+    """本地只留最近一个检查点的 language_model.safetensors（评测用最后一个检查点，较早的不再需要）。keep_lm_every 大于 0 时
+    （一整轮的运行）步数是它的整数倍的检查点要留给评测：Drive 上有同样大小的副本（push_models）之后才删本地的。"""
     steps = checkpoints(out = out)
     for step in steps[:-1]:
         path = Path(out) / f"checkpoint-{step:07d}" / "language_model.safetensors"
-        if path.exists():
-            path.unlink()
+        if not path.exists():
+            continue
+        if keep_lm_every > 0 and step % keep_lm_every == 0:
+            if not same_size(local = path, remote = DRIVE / "runs" / name / path.parent.name / path.name):
+                continue
+        path.unlink()
+
+
+def push_models(out, name, keep_lm_every):
+    """一整轮的运行：把步数是 keep_lm_every 整数倍的检查点的 language_model.safetensors 复制到 Drive（先写 .tmp 再改名），
+    返回复制的检查点。最近的检查点也是整数倍时同样复制（它的 trainer_state.pt 仍由 push_state 处理）。"""
+    copied = []
+    if keep_lm_every <= 0:
+        return copied
+    for step in checkpoints(out = out):
+        if step % keep_lm_every != 0:
+            continue
+        local = Path(out) / f"checkpoint-{step:07d}" / "language_model.safetensors"
+        remote = DRIVE / "runs" / name / local.parent.name / local.name
+        if not local.exists() or same_size(local = local, remote = remote):
+            continue
+        remote.parent.mkdir(parents = True, exist_ok = True)
+        shutil.copy2(src = local, dst = str(remote) + ".tmp")
+        os.replace(src = str(remote) + ".tmp", dst = remote)
+        copied.append(step)
+    return copied
 
 
 def push_state(out, name, with_model = False):
@@ -465,14 +525,21 @@ def push_state(out, name, with_model = False):
     return latest
 
 
-def sync_loop(out, name, stop):
-    """训练期间每 10 分钟同步一次（不含大文件）并清理本地较早的语言模型权重；C71_STATE_SYNC_STEPS 大于 0 时按步数同步续训状态。"""
-    last_state_step = 0
+def sync_loop(out, name, stop, keep_lm_every = 0, state_sync_steps = None):
+    """训练期间每 10 分钟同步一次（不含大文件）并清理本地较早的语言模型权重；state_sync_steps（默认 C71_STATE_SYNC_STEPS）
+    大于 0 时按步数同步续训状态。keep_lm_every 大于 0 时（一整轮的运行）另把整数倍步数的语言模型权重复制到 Drive。"""
+    state_sync_steps = STATE_SYNC_STEPS if state_sync_steps is None else state_sync_steps
+    # 续训的会话从取回的检查点算起，不在开始后的第一个检查点就再同步一次
+    last_state_step = (checkpoints(out = out) or [0])[-1]
     while not stop.wait(timeout = 600):
+        if keep_lm_every > 0:
+            copied = push_models(out = out, name = name, keep_lm_every = keep_lm_every)
+            if copied:
+                log(f"{name}：第 {copied} 步的 language_model.safetensors 已复制到 Drive")
         if rsync(source = out, target = DRIVE / "runs" / name, excludes = PERIODIC_EXCLUDES) == 0:
-            prune_local(out = out)
+            prune_local(out = out, name = name, keep_lm_every = keep_lm_every)
         steps = checkpoints(out = out)
-        if STATE_SYNC_STEPS > 0 and steps and steps[-1] >= last_state_step + STATE_SYNC_STEPS:
+        if state_sync_steps > 0 and steps and steps[-1] >= last_state_step + state_sync_steps:
             push_state(out = out, name = name)
             last_state_step = steps[-1]
 
@@ -496,8 +563,9 @@ def restore_run(out, name):
     return True
 
 
-def run_training(name, extra, stop_check = None):
-    """训练一个运行（续训安全），返回 progress。stop_check(out) 返回真时向训练程序发 SIGTERM（projector 阶段用）。"""
+def run_training(name, extra, stop_check = None, keep_lm_every = 0, state_sync_steps = None):
+    """训练一个运行（续训安全），返回 progress。stop_check(out) 返回真时向训练程序发 SIGTERM（projector 阶段用）。
+    keep_lm_every、state_sync_steps 见 sync_loop（一整轮的运行用）。"""
     out = WORK / "runs" / name
     out.mkdir(parents = True, exist_ok = True)
     restore_run(out = out, name = name)
@@ -509,7 +577,17 @@ def run_training(name, extra, stop_check = None):
         raise Pause(f"会话剩余时间不够训练 {name}")
     window_proc = window(out = out)
     stop_sync = threading.Event()
-    sync_thread = threading.Thread(target = sync_loop, kwargs = {"out": out, "name": name, "stop": stop_sync}, daemon = True)
+    sync_thread = threading.Thread(
+        target = sync_loop,
+        kwargs = {
+            "out": out,
+            "name": name,
+            "stop": stop_sync,
+            "keep_lm_every": keep_lm_every,
+            "state_sync_steps": state_sync_steps,
+        },
+        daemon = True,
+    )
     sync_thread.start()
     proc = background(
         command = train_command(out = out, extra = extra + ["--stop-after-minutes", str(minutes)]),
@@ -527,6 +605,9 @@ def run_training(name, extra, stop_check = None):
     sync_thread.join(timeout = 900)
     window_proc.terminate()
     state = progress(out = out)
+    if keep_lm_every > 0:
+        push_models(out = out, name = name, keep_lm_every = keep_lm_every)
+        prune_local(out = out, name = name, keep_lm_every = keep_lm_every)
     push_state(out = out, name = name, with_model = state.get("status") == "finished")
     shutil.copy2(src = WORK / f"{name}.log", dst = DRIVE / "runs" / name / f"{name}.log")
     state["exit_code"] = proc.returncode
@@ -699,15 +780,54 @@ def run_name(key):
     return f"v2b-2b-cpt77-{key}{TAG}"
 
 
+def total_steps(name):
+    """运行的总步数：训练配置 train_config.json 中的 total_steps（一整轮的运行由训练计划算出），没有时为 FULL_STEPS。"""
+    for directory in (WORK / "runs" / name, DRIVE / "runs" / name):
+        config = load_json(path = directory / "train_config.json")
+        if config and config.get("total_steps"):
+            return int(config["total_steps"])
+    return FULL_STEPS
+
+
 def final_checkpoint(name):
-    """最后一个检查点（第 30,000 步）的目录：本地有语言模型权重时用本地，否则用 Drive 上的。"""
-    local = WORK / "runs" / name / f"checkpoint-{FULL_STEPS:07d}"
+    """最后一个检查点（3 万步的运行为第 30,000 步，一整轮的为最后一步）的目录：本地有语言模型权重时用本地，否则用 Drive 上的。"""
+    step = total_steps(name = name)
+    local = WORK / "runs" / name / f"checkpoint-{step:07d}"
     if (local / "language_model.safetensors").exists():
         return local
-    remote = DRIVE / "runs" / name / f"checkpoint-{FULL_STEPS:07d}"
+    remote = DRIVE / "runs" / name / f"checkpoint-{step:07d}"
     if (remote / "language_model.safetensors").exists():
         return remote
-    raise Blocked(f"找不到 {name} 第 {FULL_STEPS} 步的 language_model.safetensors")
+    raise Blocked(f"找不到 {name} 第 {step} 步的 language_model.safetensors")
+
+
+def check_replay_pool(key):
+    """一整轮的运行开始前，用回放目录中的全部样本（含补充生成的）按每步的 ASR token 数模拟一整轮（topup.py check），
+    有组会重复取样时停下（阻塞）。C71_ALLOW_REPLAY_REPEAT=1 时只记下。"""
+    if not ASR_TOKENS.exists():
+        raise Blocked(f"找不到每步的 ASR token 数 {ASR_TOKENS}（topup.py asr-tokens 的输出，C71_ASR_TOKENS 可改路径），无法核对回放样本是否重复")
+    result = subprocess.run(
+        args = [
+            PY, "-m", "pipeline.replay.topup", "check",
+            "--asr-tokens", str(ASR_TOKENS),
+            "--replay-dir", REPLAY_DIR,
+            "--groups", ALL_RUNS[key],
+            "--ratio", RATIO,
+        ],
+        cwd = REPO,
+        capture_output = True,
+        text = True,
+        check = False,
+    )
+    lines = result.stdout.strip().splitlines()
+    report = json.loads(s = lines[-1]) if lines else {}
+    log(f"{key} 回放取样模拟：{json.dumps(obj = report, ensure_ascii = False)[:1500]}")
+    if result.returncode == 0:
+        return report
+    if result.returncode == 1 and report.get("repeated") and ENV.get("C71_ALLOW_REPLAY_REPEAT") == "1":
+        log(f"{key}：{report['repeated']} 会重复取样，C71_ALLOW_REPLAY_REPEAT=1，照常训练")
+        return report
+    raise Blocked(f"{key} 的回放数据不够一整轮不重复（{report.get('repeated')}，退出码 {result.returncode}）：{result.stderr[-500:]}")
 
 
 def free_local(name):
@@ -727,20 +847,37 @@ def free_local(name):
             log(f"已删除本地的 {local}（Drive 上有同样大小的副本）")
 
 
+def state_sync_steps(key):
+    """训练中同步续训状态的间隔：C71_STATE_SYNC_STEPS 明确给出时用它，否则一整轮的运行为 FULL_STATE_SYNC_STEPS，其余为 0。"""
+    if "C71_STATE_SYNC_STEPS" in ENV:
+        return STATE_SYNC_STEPS
+    return FULL_STATE_SYNC_STEPS if key in FULL_EPOCH_RUNS else 0
+
+
 def phase_train(key):
     name = run_name(key = key)
     init = read_status()["projector_init"]
     tail = key in KL_TAIL_RUNS
+    full_epoch = key in FULL_EPOCH_RUNS
     log(
-        f"训练 {key}（{name}）：从 {init} 全量微调 {FULL_STEPS} 步，回放 {ALL_RUNS[key] or '无'}，"
+        f"训练 {key}（{name}）：从 {init} 全量微调 {'一整轮（--epochs 1）' if full_epoch else f'{FULL_STEPS} 步'}，回放 {ALL_RUNS[key] or '无'}，"
         f"损失 {replay_loss(key = key)}{'（加尾部项）' if tail else ''}，"
         + (f"语言模型 LoRA 秩 {LORA_RANK[key]}、学习率 {LORA_LR}" if key in LORA_RANK else f"语言模型学习率 {LM_LR.get(key, '1e-5')}")
     )
     set_status(phase = f"train:{key}")
+    if full_epoch and ALL_RUNS[key] is not None:
+        check_replay_pool(key = key)
     state = run_training(
         name = name,
-        extra = full_arguments(init = init, lm_lr = LM_LR.get(key, "1e-5"), lora_rank = LORA_RANK.get(key))
+        extra = full_arguments(
+            init = init,
+            lm_lr = LM_LR.get(key, "1e-5"),
+            lora_rank = LORA_RANK.get(key),
+            full_epoch = full_epoch,
+        )
         + replay_arguments(spec = ALL_RUNS[key], loss = replay_loss(key = key), tail = tail),
+        keep_lm_every = FULL_KEEP_LM_EVERY if full_epoch else 0,
+        state_sync_steps = state_sync_steps(key = key),
     )
     stats = train_stats(out = WORK / "runs" / name)
     runs = read_status().get("runs", {})
