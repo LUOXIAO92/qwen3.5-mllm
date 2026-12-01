@@ -10,7 +10,8 @@ think_check、replay_gap、c71_local、bench_local 的 --engine vllm）的单元
   完全相同，汇总只差在引擎的记录；任务中每条的种子为 --seed 加序号，温度、上限、结束符与 transformers 版相同。
 - ReplayTest：vLLM 的提示对数概率在计 NLL 的位置上取负，汇总与 transformers 版的汇总函数一致。
 - C71Test：--engine vllm 时各项命令带 vLLM 的参数（参考模型直接加载、运行导出并保留、每项一个任务目录），运行另有严格版
-  探针；默认顺序为 run；用假的 python 跑完驱动程序后，各运行的导出目录在最后一项之后删除，不做冒烟比较。
+  探针；默认顺序为 run；用假的 python 跑完驱动程序后，各运行的导出目录在最后一项之后删除，不做冒烟比较；带步数的标签
+  <运行>@<步数> 的导出目录、任务目录、docker 挂载与容器名。
 - BenchTest：简单基准的 vLLM 参数；每个模型先简单基准后 GPQA（run 顺序），导出目录只留给同一个模型的 GPQA。
 """
 
@@ -27,8 +28,9 @@ import numpy as np
 import torch
 
 from pipeline.colab import c_runs
-from pipeline.eval import bench_local, c71_local, replay_gap, think_check, vllm_generate, vllm_host
+from pipeline.eval import bench_local, c71_local, gpqa_vllm, replay_gap, think_check, vllm_generate, vllm_host
 from pipeline.eval.gpqa_vllm import EXPORT_MARKER
+from pipeline.eval.tests.fake_runs import FULL, write_checkpoints
 from pipeline.eval.tests.test_c71_local import fake_paths, read_calls, write_inputs, write_run
 from pipeline.eval.tests.test_gpqa_vllm import FAKE_DOCKER, FakeEngine, write_config_dir, write_script
 from pipeline.eval.tests.test_replay_evals import write_think_eval
@@ -307,6 +309,47 @@ class C71Test(unittest.TestCase):
         self.assertGreater(c0["fleurs"]["minutes"], c71_local.VLLM_MINUTES["fleurs"])
         self.assertEqual(c0["think"]["minutes"], c71_local.VLLM_MINUTES["think"])
         self.assertLess(sum(entry["minutes"] for entry in c0.values()), sum(entry["minutes"] for entry in hf.values()) / 3)
+
+    def test_step_label_paths(self):
+        """带步数的标签 <运行>@<步数>：导出目录、任务目录按标签区分，docker 的 -v 能正确拆开，容器名只留允许的字符，导出目录照常删除。"""
+        label = f"{FULL}@25000"
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = vllm_paths(root = tmp)
+            run_dir = write_checkpoints(root = paths["runs_root"], key = FULL, lm_steps = (25000,))
+            runs = c71_local.discover_runs(runs_root = paths["runs_root"], keys = [label])
+            plan = c71_local.build_plan(
+                runs = runs,
+                keys = [label],
+                paths = paths,
+                order = "run",
+                include_ref = False,
+            )
+            export = Path(tmp) / "vllm-lm" / label
+            command = gpqa_vllm.docker_command(
+                args = SimpleNamespace(image = "image"),
+                model_path = export,
+                job_dir = Path(tmp) / "vllm-job" / f"{label}-fleurs",
+                home = Path(tmp) / "vllm-home",
+                name = vllm_host.container_name(kind = "fleurs", label = label),
+                library_path = "",
+            )
+            export.mkdir(parents = True)
+            (export / EXPORT_MARKER).write_text(data = "{}")
+            c71_local.remove_export(paths = paths, label = label, log = lambda message: None)
+            removed = not export.exists()
+        self.assertEqual([entry["item"] for entry in plan], ["fleurs", "probe", "probe_strict", "lm_ppl", "replay_gap", "think"])
+        for entry in plan:
+            arguments = entry["command"]
+            self.assertEqual(entry["label"], label)
+            self.assertEqual(arguments[arguments.index("--export-dir") + 1], str(export))
+            self.assertEqual(arguments[arguments.index("--job-dir") + 1], str(Path(tmp) / "vllm-job" / f"{label}-{entry['item']}"))
+            self.assertEqual(arguments[arguments.index("--language-model") + 1], str(run_dir / "checkpoint-0025000" / "language_model.safetensors"))
+        mounts = [command[index + 1] for index, value in enumerate(command) if value == "-v"]
+        self.assertIn(f"{export.resolve()}:{export.resolve()}:ro", mounts)
+        self.assertTrue(all(len(mount.split(":")) == 3 for mount in mounts))
+        name = command[command.index("--name") + 1]
+        self.assertRegex(name, r"^[A-Za-z0-9_.-]+$")
+        self.assertTrue(removed)
 
     def test_main_removes_exports(self):
         with tempfile.TemporaryDirectory() as tmp:

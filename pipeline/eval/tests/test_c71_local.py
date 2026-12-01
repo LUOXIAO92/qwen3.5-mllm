@@ -10,6 +10,8 @@ python -m unittest pipeline.eval.tests.test_c71_local
 - MainTest：先做冒烟比较再评测，结论决定全部思考检查的实现（比较失败时 sdpa）；续跑时沿用已有结果的实现；--runs-root
   与环境变量 C71_RUNS_ROOT；演习列出运行目录与冒烟比较的命令。
 - SummaryTest：探针 summary.json 中的 config 不当作任务；汇总的两张表与和 C0 比较的表。
+- CheckpointKeyTest：运行写法中的步数（<运行>@<步数>、@last）：规范与报错（一整轮的运行不带步数时报错）；@last 换成运行目录中
+  语言模型与 projector 都完整的最后一步；命令、输出目录与标签用这个检查点；汇总的训练要点取到这一步为止；演习与完整运行。
 - ThinkBatchTest：思考检查按显存估算的每条用量（sdpa 与 flash_attention_2）与批大小；显存不足时对半拆开重试；参数。
 - ThinkFallbackTest：flash_attention_2 载入或生成出错时整项改用 sdpa 从头重做；显存不足不算出错。
 """
@@ -19,7 +21,6 @@ import fcntl
 import io
 import json
 import os
-import struct
 import sys
 import tempfile
 import time
@@ -32,16 +33,8 @@ import torch
 
 from pipeline.colab import c_runs
 from pipeline.eval import c71_local, think_check
+from pipeline.eval.tests.fake_runs import FULL, write_checkpoints, write_safetensors
 from pipeline.eval.think_check import SPLIT_SEED_OFFSET, fit_batch_size, generate_resilient, per_sample_bytes
-
-
-def write_safetensors(path, numbers = 4, truncate = 0):
-    """写一个只有一个 float32 张量的 safetensors 文件；truncate 大于 0 时去掉末尾这么多字节（模拟没下载完）。"""
-    header = json.dumps(obj = {"weight": {"dtype": "F32", "shape": [numbers], "data_offsets": [0, 4 * numbers]}}).encode()
-    data = struct.pack("<Q", len(header)) + header + bytes(4 * numbers)
-    path = Path(path)
-    path.parent.mkdir(parents = True, exist_ok = True)
-    path.write_bytes(data[: len(data) - truncate])
 
 
 def write_run(root, key, lm = True, projector = True, truncate_lm = 0, logs = True):
@@ -641,6 +634,184 @@ class SummaryTest(unittest.TestCase):
         self.assertEqual(data["runs"]["c-mix"]["probe"]["what_heard"]["heard_en"]["verbatim_share"], 0.2)
         self.assertNotIn("config", data["runs"]["c-mix"]["probe"])
         self.assertEqual(data["runs"]["c0"]["train"]["dev_loss"], 0.674)
+
+
+class CheckpointKeyTest(unittest.TestCase):
+    """运行写法中的步数：<运行>@<步数> 评测这一步的检查点，<运行>@last 为现有的最后一个完整检查点，标签为 <运行>@<步数>。"""
+
+    def setUp(self):
+        for signum in (c71_local.signal.SIGTERM, c71_local.signal.SIGINT):
+            self.addCleanup(c71_local.signal.signal, signum, c71_local.signal.getsignal(signum))
+        patcher = mock.patch.object(target = c71_local, attribute = "gpu_used_mib", return_value = None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_check_and_split(self):
+        keys, problems = c71_local.check_keys(keys = ["c0", f"{FULL}@025000", f"{FULL}@last", f"{FULL}@25000", "c-mix@30000"])
+        self.assertEqual(problems, [])
+        self.assertEqual(keys, ["c0", f"{FULL}@25000", f"{FULL}@last", "c-mix@30000"])
+        self.assertEqual(c71_local.split_key(key = "c0"), ("c0", None))
+        self.assertEqual(c71_local.split_key(key = f"{FULL}@25000"), (FULL, 25000))
+        self.assertEqual(c71_local.split_key(key = f"{FULL}@last"), (FULL, "last"))
+        self.assertEqual(c71_local.key_checkpoint(key = "c0"), "checkpoint-0030000")
+        self.assertEqual(c71_local.key_checkpoint(key = f"{FULL}@25000"), "checkpoint-0025000")
+        self.assertIsNone(c71_local.key_checkpoint(key = f"{FULL}@last"))
+        # 一整轮的运行没有第 30,000 步的最终模型，不带步数时报错
+        _, problems = c71_local.check_keys(keys = [FULL])
+        self.assertEqual(len(problems), 1)
+        self.assertIn(f"{FULL}@<步数>", problems[0])
+        for bad in (f"{FULL}@0", f"{FULL}@abc", f"{FULL}@", f"{FULL}@-5", f"{FULL}@２５", f"{FULL}@Last"):
+            self.assertEqual(len(c71_local.check_keys(keys = [bad])[1]), 1, msg = bad)
+        _, problems = c71_local.check_keys(keys = ["c0", "c-nope@100"])
+        self.assertTrue(problems[0].startswith("未知的运行：['c-nope@100']"))
+        base = ["--dataset", "data"]
+        self.assertEqual(c71_local.parse_args(argv = base + ["--runs", f"{FULL}@25000,c0"]).keys, [f"{FULL}@25000", "c0"])
+        stderr = io.StringIO()
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(new_target = stderr):
+            c71_local.parse_args(argv = base + ["--runs", FULL])
+        self.assertIn(f"{FULL}@last", stderr.getvalue())
+
+    def test_last_step_and_resolve(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = write_checkpoints(
+                root = tmp,
+                key = FULL,
+                lm_steps = (25000, 50000),
+                projector_steps = (2500, 52500),
+                truncated_lm_steps = (75000,),
+            )
+            # 第 75,000 步的语言模型没下载完、第 52,500 步只有 projector：最后一个完整的是第 50,000 步
+            self.assertEqual(c71_local.last_step(run_dir = run_dir), 50000)
+            self.assertIsNone(c71_local.last_step(run_dir = Path(tmp) / "none"))
+            other = "c-frmix-kl32tail-lr5e-6-full"
+            keys, notes = c71_local.resolve_keys(runs_root = tmp, keys = ["c0", f"{FULL}@last", f"{FULL}@50000", f"{other}@last"])
+            self.assertEqual(keys, ["c0", f"{FULL}@50000", f"{other}@last"])
+            self.assertIn(f"{FULL}@last 为第 50000 步", notes[0])
+            self.assertIn(f"{other}@last：运行目录中还没有", notes[1])
+            self.assertEqual(c71_local.resolve_keys(runs_root = None, keys = [f"{FULL}@last"])[0], [f"{FULL}@last"])
+            runs = c71_local.discover_runs(runs_root = tmp, keys = keys + [f"{FULL}@75000", f"{FULL}@52500"])
+        ready = runs[f"{FULL}@50000"]
+        self.assertTrue(ready["ready"])
+        self.assertEqual((ready["step"], ready["checkpoint"], ready["dir"]), (50000, run_dir / "checkpoint-0050000", run_dir))
+        self.assertEqual(ready["required"], ("checkpoint-0050000/language_model.safetensors", "checkpoint-0050000/projector.safetensors"))
+        self.assertEqual(ready["optional_missing"], [])
+        unresolved = runs[f"{other}@last"]
+        self.assertFalse(unresolved["ready"])
+        self.assertIsNone(unresolved["checkpoint"])
+        self.assertIn("@last", unresolved["missing"][0])
+        self.assertIn("没有下载完", runs[f"{FULL}@75000"]["missing"][0])
+        self.assertEqual(runs[f"{FULL}@52500"]["missing"], ["checkpoint-0052500/language_model.safetensors（不存在）"])
+        # 不带步数的写法与以前相同：第 30,000 步，step 为空
+        self.assertEqual(runs["c0"]["checkpoint"].name, "checkpoint-0030000")
+        self.assertIsNone(runs["c0"]["step"])
+
+    def test_plan_uses_step_checkpoint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = fake_paths(root = tmp)
+            write_run(root = paths["runs_root"], key = "c0")
+            run_dir = write_checkpoints(root = paths["runs_root"], key = FULL, lm_steps = (25000,))
+            keys = ["c0", f"{FULL}@25000"]
+            runs = c71_local.discover_runs(runs_root = paths["runs_root"], keys = keys)
+            plan = c71_local.build_plan(runs = runs, keys = keys, paths = paths)
+            only_c0 = c71_local.build_plan(runs = runs, keys = ["c0"], paths = paths)
+        label = f"{FULL}@25000"
+        entries = {entry["item"]: entry for entry in plan if entry["label"] == label}
+        self.assertEqual(set(entries), {"fleurs", "probe", "lm_ppl", "replay_gap", "think"})
+        checkpoint = run_dir / "checkpoint-0025000"
+        for item, entry in entries.items():
+            command = entry["command"]
+            self.assertEqual(command[command.index("--language-model") + 1], str(checkpoint / "language_model.safetensors"))
+            if item in ("fleurs", "probe"):
+                self.assertEqual(command[command.index("--projector") + 1], str(checkpoint / "projector.safetensors"))
+            self.assertTrue(str(entry["marker"]).startswith(str(paths["eval_root"] / label) + "/"))
+            self.assertEqual(entry["log"], paths["eval_root"] / label / f"{item}.log")
+        # c0 的项目与只评测 c0 时相同
+        self.assertEqual(
+            [entry for entry in plan if entry["label"] == "c0"],
+            [entry for entry in only_c0 if entry["label"] == "c0"],
+        )
+
+    def test_summary_reads_logs_until_step(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = fake_paths(root = tmp)
+            write_run(root = paths["runs_root"], key = "c0")
+            write_checkpoints(root = paths["runs_root"], key = FULL, lm_steps = (25000, 50000))
+            keys = ["c0", f"{FULL}@25000", f"{FULL}@50000"]
+            runs = c71_local.discover_runs(runs_root = paths["runs_root"], keys = keys)
+            for label, gap in (("c0", 0.30), (f"{FULL}@25000", 0.12), (f"{FULL}@50000", 0.10)):
+                fake_results(
+                    eval_root = paths["eval_root"],
+                    label = label,
+                    gap = gap,
+                    ppl_zh = 12.0,
+                    closed = 0.9,
+                )
+            labels = c71_local.write_summary(
+                paths = paths,
+                runs = runs,
+                keys = keys,
+                with_report = False,
+                log = print,
+            )
+            text = (paths["out_dir"] / "summary" / "summary.md").read_text(encoding = "utf-8")
+            data = json.loads(s = (paths["out_dir"] / "summary" / "summary.json").read_text(encoding = "utf-8"))
+        self.assertEqual(labels, keys)
+        self.assertIn("projector 起点：第 2700 步", text)
+        # dev 损失与回放比例取到这一步为止的最后一行
+        self.assertIn(f"| {FULL}@25000 | 0.975 | 0.5025 | 0.4 | 0.1200 |", text)
+        self.assertIn(f"| {FULL}@50000 | 0.95 | 0.505 | 0.4 | 0.1000 |", text)
+        self.assertEqual(data["runs"][f"{FULL}@25000"]["train"]["dev_step"], 25000)
+        self.assertEqual(data["runs"][f"{FULL}@25000"]["train"]["last_step"], 25000)
+        self.assertEqual(data["runs"]["c0"]["train"]["dev_loss"], 0.674)
+        self.assertTrue(any(line.startswith(f"| {FULL}@25000 | ") and "0.1200（-0.1800）" in line for line in text.splitlines()))
+
+    def test_main_with_steps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = write_inputs(root = tmp)
+            runs_root = Path(tmp) / "runs"
+            write_run(root = runs_root, key = "c0")
+            run_dir = write_checkpoints(
+                root = runs_root,
+                key = FULL,
+                lm_steps = (25000, 50000),
+                projector_steps = (52500,),
+            )
+            calls_path = Path(tmp) / "bin" / "calls.txt"
+            argv = base + ["--runs-root", str(runs_root), "--think-attention", "sdpa", "--runs", f"c0,{FULL}@last"]
+            # 演习：@last 换成第 50,000 步，计划与命令用这个检查点
+            output = io.StringIO()
+            with contextlib.redirect_stdout(new_target = output):
+                self.assertEqual(c71_local.main(argv = argv + ["--dry-run"]), 0)
+            text = output.getvalue()
+            self.assertIn(f"{FULL}@last 为第 50000 步，标签 {FULL}@50000", text)
+            self.assertIn("齐全（checkpoint-0050000）", text)
+            self.assertIn(f"fleurs      {FULL}@50000", text)
+            self.assertFalse(calls_path.exists())
+            # 完整运行：c0 与 @last 各 5 项，参考模型 3 项
+            self.assertEqual(c71_local.main(argv = argv), 0)
+            calls = read_calls(path = calls_path)
+            self.assertEqual(len(calls), 2 * 5 + 3)
+            full_calls = [args for _, args in calls if "--language-model" in args and FULL in args[args.index("--language-model") + 1]]
+            self.assertEqual(len(full_calls), 5)
+            for args in full_calls:
+                self.assertEqual(args[args.index("--language-model") + 1], str(run_dir / "checkpoint-0050000" / "language_model.safetensors"))
+            self.assertTrue((Path(tmp) / "out" / "eval" / f"{FULL}@50000" / "think" / "summary.json").exists())
+            status = json.loads(s = (Path(tmp) / "out" / "status.json").read_text(encoding = "utf-8"))
+            self.assertEqual(status["results"][f"{FULL}@50000:think"]["status"], "ok")
+            log = (Path(tmp) / "out" / "driver.log").read_text(encoding = "utf-8")
+            self.assertIn(f"检查点：{FULL}@last 为第 50000 步", log)
+            summary = (Path(tmp) / "out" / "summary" / "summary.md").read_text(encoding = "utf-8")
+            self.assertIn(f"| {FULL}@50000 | 0.95 |", summary)
+            # 再评测第 25,000 步：只做这一个检查点的 5 项，结果放在另一个目录
+            calls_path.write_text(data = "")
+            self.assertEqual(c71_local.main(argv = base + ["--runs-root", str(runs_root), "--think-attention", "sdpa", "--runs", f"{FULL}@25000"]), 0)
+            calls = read_calls(path = calls_path)
+            self.assertEqual(len(calls), 5)
+            self.assertTrue(all("checkpoint-0025000" in args[args.index("--language-model") + 1] for _, args in calls))
+            self.assertEqual(
+                sorted(path.name for path in (Path(tmp) / "out" / "eval").iterdir()),
+                sorted(["c0", f"{FULL}@25000", f"{FULL}@50000", "ref"]),
+            )
 
 
 # 2B 语言模型的配置（qwen3.5-2b-mllm/config.json 的 text_config 中用到的几项）

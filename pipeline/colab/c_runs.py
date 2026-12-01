@@ -618,9 +618,14 @@ def run_training(name, extra, stop_check = None, keep_lm_every = 0, state_sync_s
     return state
 
 
-def train_stats(out):
-    """训练日志的要点：最后的 dev 损失、平均速度、峰值显存、回放的实际比例。"""
+def train_stats(out, until_step = None):
+    """训练日志的要点：最后的 dev 损失、平均速度、峰值显存、回放的实际比例。
+
+    until_step 给出时只看到这一步为止的日志（本机评测在中间的检查点上评测时，取这个检查点时的 dev 损失等）。
+    """
     rows = train_log(out = out)
+    if until_step is not None:
+        rows = [row for row in rows if row["step"] <= until_step]
     if not rows:
         return {}
     speeds = [row["it_per_s"] for row in rows if row.get("it_per_s")]
@@ -636,6 +641,8 @@ def train_stats(out):
     eval_path = Path(out) / "eval_log.jsonl"
     if eval_path.exists():
         lines = [json.loads(s = line) for line in eval_path.read_text(encoding = "utf-8").splitlines() if line.strip()]
+        if until_step is not None:
+            lines = [line for line in lines if line["step"] <= until_step]
         if lines:
             stats["dev_loss"] = round(number = lines[-1]["overall"]["loss"], ndigits = 4)
             stats["dev_step"] = lines[-1]["step"]

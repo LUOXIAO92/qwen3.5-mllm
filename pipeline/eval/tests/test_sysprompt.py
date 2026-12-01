@@ -1,19 +1,24 @@
 """系统提示遵循评测（任务 #71）中不需要模型的部分：python -m unittest pipeline.eval.tests.test_sysprompt
 
-条目文件的完整性、三种条件的对话、请求的排列、成对差、单个模型的汇总、语音探针中系统消息的提示、驱动程序的计划与跨模型汇总。
+条目文件的完整性、三种条件的对话、请求的排列、成对差、单个模型的汇总、语音探针中系统消息的提示、驱动程序的计划与跨模型汇总、
+运行写法中的步数（<运行>@<步数>、@last：检查点、标签与导出目录，--rerun-user 同样换成具体步数）。
 用 langdetect 与 nltk 重新生成条目并用官方代码判定的两项在没有这两个包的环境中跳过（用有这两个包的 python 运行）。
 """
 
 import collections
+import contextlib
 import importlib.util
+import io
 import json
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
-from pipeline.eval import sysprompt_bench, sysprompt_local
+from pipeline.eval import c71_local, sysprompt_bench, sysprompt_local
 from pipeline.eval.instruct_probe import probe_prompt, system_messages
+from pipeline.eval.tests.fake_runs import FULL, write_checkpoints
 
 HAS_IFEVAL_DEPS = bool(importlib.util.find_spec("langdetect") and importlib.util.find_spec("nltk"))
 
@@ -181,6 +186,48 @@ class DriverTest(unittest.TestCase):
         self.assertEqual(command[command.index("--tasks") + 1:command.index("--tasks") + 3], ["transcribe", "translate"])
         rerun = sysprompt_local.label_entries(label = "c0", run = run, paths = paths, rerun_user = True)
         self.assertEqual([entry["item"] for entry in rerun], ["text", "audio_user", "audio_system"])
+
+    def test_step_keys(self):
+        """带步数的运行：检查点、标签、输出与导出目录都按 <运行>@<步数>；@last 与 --rerun-user 中的同样换成具体步数。"""
+        base = ["--runs-root", "runs", "--dry-run"]
+        args = sysprompt_local.parse_args(argv = base + ["--runs", f"{FULL}@25000", "--rerun-user", f"{FULL}@025000"])
+        self.assertEqual((args.keys, args.rerun), ([f"{FULL}@25000"], [f"{FULL}@25000"]))
+        for extra in (["--runs", FULL], ["--runs", "c0", "--rerun-user", FULL]):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(new_target = io.StringIO()):
+                sysprompt_local.parse_args(argv = base + extra)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = self.paths(root = root)
+            run_dir = write_checkpoints(root = paths["runs_root"], key = FULL, lm_steps = (25000, 50000))
+            runs = c71_local.discover_runs(runs_root = paths["runs_root"], keys = [f"{FULL}@25000"])
+            label = f"{FULL}@25000"
+            entries = sysprompt_local.label_entries(label = label, run = runs[label], paths = paths)
+            command = entries[1]["command"]
+            self.assertEqual(command[command.index("--projector") + 1], str(run_dir / "checkpoint-0025000" / "projector.safetensors"))
+            self.assertEqual(command[command.index("--language-model") + 1], str(run_dir / "checkpoint-0025000" / "language_model.safetensors"))
+            self.assertEqual(command[command.index("--export-dir") + 1], str(root / "export" / label))
+            self.assertEqual(command[command.index("--job-dir") + 1], str(root / "job" / f"{label}-audio_system"))
+            self.assertEqual(command[command.index("--output-dir") + 1], str(root / "out" / label / "audio_system"))
+            text = entries[0]["command"]
+            self.assertEqual(text[text.index("--label") + 1], label)
+            # 演习：@last 换成第 50,000 步，--rerun-user 中的 @last 同样换，于是这个运行另做 audio_user
+            argv = [
+                "--work-dir", str(root),
+                "--runs-root", str(paths["runs_root"]),
+                "--runs", f"{FULL}@last",
+                "--rerun-user", f"{FULL}@last",
+                "--no-ref",
+                "--out-dir", str(root / "out"),
+                "--dry-run",
+            ]
+            output = io.StringIO()
+            with mock.patch.object(target = c71_local, attribute = "vllm_checks", return_value = []), contextlib.redirect_stdout(new_target = output):
+                sysprompt_local.main(argv = argv)
+        printed = output.getvalue()
+        self.assertIn(f"检查点：{FULL}@last 为第 50000 步", printed)
+        self.assertIn(f"audio_user    {FULL}@50000", printed)
+        self.assertIn(f"audio_system  {FULL}@50000", printed)
+        self.assertIn(str(run_dir / "checkpoint-0050000" / "projector.safetensors"), printed)
 
     def test_target_script(self):
         def item(instruction, lang, output):

@@ -18,6 +18,10 @@
 各运行指令在用户回合的结果直接取已有的严格版探针 <--user-probe-root>/<运行>/probe_strict/summary.json（c71_local 用 vLLM 做的，
 同样的样本与指令，另含时间段一项），不重做。
 
+检查点：--runs 中的运行默认用第 30,000 步的检查点；写成 <运行>@<步数> 或 <运行>@last 时用这个检查点，标签为 <运行>@<步数>，
+一整轮的运行必须带步数（写法与 c71_local 开头「检查点的选择」相同）。带步数的运行在用户回合的结果取 c71_local 中同一标签的
+probe_strict，所以要先用 c71_local 评测同一个检查点。
+
 模型与导出：参考模型直接加载 --ref-lm（已导出的参考模型目录）；每个运行在第一项时把语言模型导出到 --vllm-export-root/<运行>
 （约 3.8 GB，配置与分词器取自 --ref-lm），这个运行的各项共用，最后一项结束（或失败）后删除。任务目录为
 --vllm-job-root/<标签>-<项目>，完成后删除。容器中的 HOME（编译缓存）默认与 c71_local 共用。
@@ -85,7 +89,7 @@ def load_json(path):
 def label_entries(label, run, paths, rerun_user = False):
     """一个模型的评测项目：[{label, item, command, marker, minutes, log}]。run 为 c71_local.discover_runs 的一项，参考模型为 None。"""
     out = paths["out_dir"] / label
-    checkpoint = None if run is None else run["dir"] / c71_local.CHECKPOINT
+    checkpoint = None if run is None else c71_local.checkpoint_of(run = run)
     lm_args = [] if checkpoint is None else ["--language-model", str(checkpoint / "language_model.safetensors")]
     projector = paths["ref_projector"] if checkpoint is None else checkpoint / "projector.safetensors"
 
@@ -472,10 +476,11 @@ def parse_args(argv = None):
     parser.add_argument(
         "--runs",
         default = ",".join(key for key in c_runs.ALL_RUNS if key not in c_runs.FULL_EPOCH_RUNS),
-        help = "逗号分隔的运行，默认 c_runs.ALL_RUNS 中 3 万步的全部（一整轮的运行要点名）；空字符串时只做参考模型",
+        help = "逗号分隔的运行，默认 c_runs.ALL_RUNS 中 3 万步的全部；<运行>@<步数> 或 <运行>@last 评测这个检查点（一整轮的运行"
+        "必须这样写，见 c71_local 开头「检查点的选择」）；空字符串时只做参考模型",
     )
     parser.add_argument("--no-ref", action = "store_true", help = "不评测参考模型")
-    parser.add_argument("--rerun-user", default = "", help = "逗号分隔的运行：另做指令在用户回合的语音探针，与已有结果核对")
+    parser.add_argument("--rerun-user", default = "", help = "逗号分隔的运行（写法与 --runs 相同）：另做指令在用户回合的语音探针，与已有结果核对")
     parser.add_argument("--out-dir", default = None, help = "输出目录，默认 <工作目录>/data/T71e/sysprompt")
     parser.add_argument("--items", default = str(ITEMS_PATH), help = "文本条目（sysprompt_bench build 的输出）")
     parser.add_argument("--fleurs-dir", default = None, help = "FLEURS 评测清单目录，默认 <工作目录>/data/T02")
@@ -496,11 +501,10 @@ def parse_args(argv = None):
     parser.add_argument("--dry-run", action = "store_true", help = "只检查输入、列出计划")
     parser.add_argument("--summary-only", action = "store_true", help = "只根据已有结果写汇总")
     args = parser.parse_args(args = argv)
-    args.keys = [key for key in args.runs.split(",") if key]
-    unknown = [key for key in args.keys if key not in c_runs.ALL_RUNS]
-    if unknown:
-        parser.error(f"未知的运行：{unknown}，可选 {list(c_runs.ALL_RUNS)}")
-    args.rerun = [key for key in args.rerun_user.split(",") if key]
+    args.keys, problems = c71_local.check_keys(keys = [key for key in args.runs.split(",") if key])
+    args.rerun, rerun_problems = c71_local.check_keys(keys = [key for key in args.rerun_user.split(",") if key])
+    if problems or rerun_problems:
+        parser.error("；".join(problems + [f"--rerun-user：{problem}" for problem in rerun_problems]))
     if args.keys and not args.runs_root and not args.summary_only:
         parser.error("需要 --runs-root（或环境变量 C71_RUNS_ROOT）")
     if not args.dry_run and not args.summary_only and not args.py_ifeval:
@@ -511,7 +515,9 @@ def parse_args(argv = None):
 def main(argv = None):
     args = parse_args(argv = argv)
     paths = resolve_paths(args = args)
-    keys = args.keys
+    # @last 在启动时换成具体步数（--rerun-user 中的同样换），这次运行中的标签不再改变
+    keys, notes = c71_local.resolve_keys(runs_root = paths["runs_root"], keys = args.keys)
+    rerun, _ = c71_local.resolve_keys(runs_root = paths["runs_root"], keys = args.rerun)
     include_ref = not args.no_ref
     labels = ([REF] if include_ref else []) + keys
     if args.summary_only:
@@ -523,11 +529,13 @@ def main(argv = None):
         keys = keys,
         paths = paths,
         include_ref = include_ref,
-        rerun_user = args.rerun,
+        rerun_user = rerun,
     )
     checks = check_inputs(paths = paths, keys = keys, runs = runs)
     if args.dry_run:
         print("#71 系统提示遵循评测：演习（只检查和列出计划，不占用 GPU）")
+        for note in notes:
+            print(f"  检查点：{note}")
         for ok, text in checks:
             print(f"  {'通过' if ok else '缺少'}  {text}")
         total = 0.0
@@ -551,6 +559,8 @@ def main(argv = None):
     signal.signal(signal.SIGINT, on_signal)
     driver.set_status(pid = os.getpid(), started = time.strftime("%Y-%m-%d %H:%M:%S"), phase = "start", current = None)
     driver.log(f"开始（pid {os.getpid()}，模型 {list(plan)}，输出 {paths['out_dir']}）")
+    for note in notes:
+        driver.log(f"检查点：{note}")
     failed_inputs = [text for ok, text in checks if not ok]
     if failed_inputs:
         driver.log(f"缺少基本输入：{failed_inputs}")

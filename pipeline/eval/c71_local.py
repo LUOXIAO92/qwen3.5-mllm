@@ -38,6 +38,13 @@ C71_RUNS_ROOT，再没有时为 <工作目录>/data/T71c/runs）。用户把运�
 驱动程序启动时检查哪些运行的两个必需文件齐全（按 safetensors 文件头核对文件长度，下载到一半的文件算缺少），只评测齐全
 的运行；每做完一种评测项目重新检查一次，中途下载完成的运行在后面的项目中补上，前面的项目下次运行驱动程序时补做。
 
+检查点的选择（#79）：--runs 中的运行默认评测第 30,000 步的检查点（上面的 checkpoint-0030000）。写成 <运行>@<步数> 时评测这一步
+的检查点 checkpoint-<7 位步数>/，需要其中的 language_model.safetensors 与 projector.safetensors（一整轮的运行只在每 25,000 步和
+最后一步保留语言模型）；<运行>@last 在驱动程序启动时换成运行目录中这两个文件都完整的最后一个检查点的步数。带步数的运行，标签和
+输出目录为 <运行>@<步数>（步数不带前导零，例如 c-sys-kl32tail-lr5e-6-full@25000），与不带步数的结果分开存放；汇总中的训练要点
+（dev 损失、回放比例与梯度份额）取到这一步为止的日志，projector 的起点仍读运行目录中的 train_config.json。一整轮的运行
+（c_runs.FULL_EPOCH_RUNS）没有第 30,000 步的最终模型，不带步数时报错。bench_local 与 sysprompt_local 用同样的写法和标签。
+
 续跑与失败：结果文件（c_runs 的完成标志，例如 fleurs/summary.json）已存在的项目跳过。单项失败（非零退出、超时）记在
 status.json 的 results 中，接着做下一项；重新运行驱动程序只重做缺少结果的项目。单项超过估计时间的 --timeout-factor 倍
 （至少 30 分钟）视为超时，结束它的进程组。
@@ -115,9 +122,14 @@ VLLM_MINUTES = {"replay_gap": 3.2, "lm_ppl": 1.5, "fleurs": 4.0, "probe": 3.5, "
 VLLM_EXPORT_MINUTES = 1.0
 # 本机在 c_runs 的命令之后追加的参数。
 LOCAL_EXTRA = {"think": ["--fit-memory"]}
+# 不带步数的运行评测的检查点（第 30,000 步）
 CHECKPOINT = f"checkpoint-{c_runs.FULL_STEPS:07d}"
-REQUIRED_FILES = (f"{CHECKPOINT}/language_model.safetensors", f"{CHECKPOINT}/projector.safetensors")
-OPTIONAL_FILES = (f"{CHECKPOINT}/projector.json", "train_config.json", "train_log.jsonl", "eval_log.jsonl", "replay_log.jsonl")
+# 检查点中评测必需的两个文件；运行目录中汇总用的文件（另有检查点中的 projector.json，缺少时表中留空，见开头「下载」）。
+CHECKPOINT_FILES = ("language_model.safetensors", "projector.safetensors")
+RUN_FILES = ("train_config.json", "train_log.jsonl", "eval_log.jsonl", "replay_log.jsonl")
+# 运行写法中的检查点（见开头「检查点的选择」）：<运行>@<步数> 或 <运行>@last。
+STEP_MARK = "@"
+LAST_STEP = "last"
 # 各运行每个文件的大约大小（字节），只用来报告下载量。
 APPROX_BYTES = {"language_model.safetensors": 3.76e9, "projector.safetensors": 3.4e7}
 BUSY_POLL_SECONDS = 300
@@ -208,23 +220,144 @@ def safetensors_complete(path):
     return True, ""
 
 
+def checkpoint_name(step):
+    """第 step 步的检查点目录名（与训练程序相同，7 位步数）。"""
+    return f"checkpoint-{step:07d}"
+
+
+def split_key(key):
+    """运行的写法拆成 (运行名, 步数)：不带步数时步数为 None，@last 时为 LAST_STEP，否则为整数（写法已由 check_keys 规范）。"""
+    base, mark, step = key.partition(STEP_MARK)
+    if not mark:
+        return key, None
+    return base, step if step == LAST_STEP else int(step)
+
+
+def check_keys(keys):
+    """检查并规范 --runs 中的运行写法，返回 (写法列表, 问题列表)。
+
+    运行名要在 c_runs.ALL_RUNS 中；步数写成正整数（去掉前导零）或 last；同样的写法只留一个。一整轮的运行
+    （c_runs.FULL_EPOCH_RUNS）没有第 30,000 步的最终模型，不带步数时记为问题，要写明评测哪个检查点。
+    """
+    normalized = []
+    unknown = []
+    problems = []
+    for key in keys:
+        base, mark, step = key.partition(STEP_MARK)
+        if base not in c_runs.ALL_RUNS:
+            unknown.append(key)
+            continue
+        if not mark and base in c_runs.FULL_EPOCH_RUNS:
+            problems.append(
+                f"{base} 是一整轮的运行，没有第 {c_runs.FULL_STEPS:,} 步的最终模型，要写明检查点：{base}{STEP_MARK}<步数> 或 "
+                f"{base}{STEP_MARK}{LAST_STEP}"
+            )
+            continue
+        if mark and step != LAST_STEP:
+            if not re.fullmatch(pattern = r"[0-9]+", string = step) or int(step) == 0:
+                problems.append(f"{key} 的步数应为正整数或 {LAST_STEP}")
+                continue
+            key = f"{base}{STEP_MARK}{int(step)}"
+        if key not in normalized:
+            normalized.append(key)
+    if unknown:
+        problems.insert(0, f"未知的运行：{unknown}，可选 {list(c_runs.ALL_RUNS)}")
+    return normalized, problems
+
+
+def key_checkpoint(key):
+    """写法对应的检查点目录名：不带步数时为 CHECKPOINT（第 30,000 步），带步数时为这一步的；@last 还没有换成具体步数时为 None。"""
+    _, step = split_key(key = key)
+    if step is None:
+        return CHECKPOINT
+    if step == LAST_STEP:
+        return None
+    return checkpoint_name(step = step)
+
+
+def run_checkpoint(runs_root, key):
+    """写法对应的检查点目录 <运行目录>/<运行名>/checkpoint-<步数>；@last 还没有换成具体步数时为 None。"""
+    base, _ = split_key(key = key)
+    checkpoint = key_checkpoint(key = key)
+    return None if checkpoint is None else Path(runs_root) / c_runs.run_name(key = base) / checkpoint
+
+
+def checkpoint_of(run):
+    """discover_runs 的一项要评测的检查点目录；只有 dir 的项（例如测试中手写的）为第 30,000 步的。"""
+    if "checkpoint" in run:
+        return run["checkpoint"]
+    return Path(run["dir"]) / CHECKPOINT
+
+
+def last_step(run_dir):
+    """运行目录中语言模型与 projector 都完整的最后一个检查点的步数，没有时为 None。"""
+    steps = []
+    for path in Path(run_dir).glob(pattern = "checkpoint-*"):
+        match = re.fullmatch(pattern = r"checkpoint-([0-9]+)", string = path.name)
+        if match and path.is_dir():
+            steps.append(int(match.group(1)))
+    for step in sorted(steps, reverse = True):
+        directory = Path(run_dir) / checkpoint_name(step = step)
+        if all(safetensors_complete(path = directory / name)[0] for name in CHECKPOINT_FILES):
+            return step
+    return None
+
+
+def resolve_keys(runs_root, keys):
+    """把 <运行>@last 换成 <运行>@<步数>（运行目录中现有的最后一个完整检查点），返回 (写法列表, 说明列表)。
+
+    驱动程序启动时调用一次，此后标签不变；还没有完整检查点的保留 @last（discover_runs 把它记为缺少），下次启动时再换。
+    换完后与已有写法重复的只留一个。
+    """
+    resolved = []
+    notes = []
+    for key in keys:
+        base, step = split_key(key = key)
+        if step == LAST_STEP:
+            found = None if runs_root is None else last_step(run_dir = Path(runs_root) / c_runs.run_name(key = base))
+            if found is None:
+                notes.append(f"{key}：运行目录中还没有语言模型与 projector 都完整的检查点")
+            else:
+                key = f"{base}{STEP_MARK}{found}"
+                notes.append(f"{base}{STEP_MARK}{LAST_STEP} 为第 {found} 步，标签 {key}")
+        if key not in resolved:
+            resolved.append(key)
+    return resolved, notes
+
+
 def discover_runs(runs_root, keys):
-    """各运行的文件状况：{key: {"name", "dir", "ready", "missing", "optional_missing"}}。ready 为两个必需文件都完整。"""
+    """各运行的文件状况：{写法: {"name", "dir", "step", "checkpoint", "required", "ready", "missing", "optional_missing"}}。
+
+    写法可以带步数（见 check_keys）。checkpoint 为要评测的检查点目录（@last 还没有换成具体步数时为 None），step 为写法中的
+    步数（不带步数时为 None），required 为两个必需文件相对运行目录的路径。ready 为两个必需文件都完整。
+    """
     found = {}
     for key in keys:
-        name = c_runs.run_name(key = key)
+        base, step = split_key(key = key)
+        name = c_runs.run_name(key = base)
         run_dir = Path(runs_root) / name
+        checkpoint = key_checkpoint(key = key)
         missing = []
-        for relative in REQUIRED_FILES:
+        if checkpoint is None:
+            required = ()
+            missing.append(f"没有语言模型与 projector 都完整的检查点（{STEP_MARK}{LAST_STEP}）")
+            optional_files = RUN_FILES
+        else:
+            required = tuple(f"{checkpoint}/{file_name}" for file_name in CHECKPOINT_FILES)
+            optional_files = (f"{checkpoint}/projector.json", *RUN_FILES)
+        for relative in required:
             ok, reason = safetensors_complete(path = run_dir / relative)
             if not ok:
                 missing.append(f"{relative}（{reason}）")
-        optional = [relative for relative in OPTIONAL_FILES if not (run_dir / relative).exists()]
-        if key == BASE:
+        optional = [relative for relative in optional_files if not (run_dir / relative).exists()]
+        if base == BASE:
             optional = [relative for relative in optional if relative != "replay_log.jsonl"]
         found[key] = {
             "name": name,
             "dir": run_dir,
+            "step": step if isinstance(step, int) else None,
+            "checkpoint": None if checkpoint is None else run_dir / checkpoint,
+            "required": required,
             "ready": not missing,
             "missing": missing,
             "optional_missing": optional,
@@ -332,7 +465,7 @@ def label_items(label, run, paths):
             **common,
         )
     else:
-        checkpoint = run["dir"] / CHECKPOINT
+        checkpoint = checkpoint_of(run = run)
         items = c_runs.eval_items(
             out = out,
             projector = checkpoint / "projector.safetensors",
@@ -685,7 +818,8 @@ def write_summary(paths, runs, keys, with_report, log):
             ).returncode
         if code != 0:
             log(f"report 失败（退出码 {code}），见 {summary_dir / 'report.log'}")
-    train = {key: c_runs.train_stats(out = runs[key]["dir"]) for key in labels if key in runs}
+    # 带步数的标签只看到这一步为止的训练日志（dev 损失、回放比例等取这个检查点时的）
+    train = {key: c_runs.train_stats(out = runs[key]["dir"], until_step = runs[key].get("step")) for key in labels if key in runs}
     start = projector_start(runs = {key: runs[key] for key in keys if key in runs})
     lines = ["# #71 C 组第一轮汇总（本机评测）", ""]
     if start is not None:
@@ -987,9 +1121,11 @@ def vllm_checks(paths):
     return checks
 
 
-def dry_run(paths, keys, order, include_ref, think_attention = "auto"):
-    """检查输入、列出计划和时间估计，不占用 GPU。返回退出码（基本输入不全时为 2）。"""
+def dry_run(paths, keys, order, include_ref, think_attention = "auto", notes = ()):
+    """检查输入、列出计划和时间估计，不占用 GPU。notes 为 resolve_keys 的说明。返回退出码（基本输入不全时为 2）。"""
     print("#71 C 组第一轮的本机评测：演习（只检查和列出计划，不占用 GPU）")
+    for note in notes:
+        print(f"  检查点：{note}")
     for name in ("model_dir", "fleurs", "replay", "runs_root", "out_dir", "python_audio", "python_text"):
         print(f"  {name}: {paths[name]}")
     print(f"  思考检查的生成上限：{paths['think_max_new']}")
@@ -1034,10 +1170,13 @@ def dry_run(paths, keys, order, include_ref, think_attention = "auto"):
     for key in keys:
         run = runs[key]
         if run["ready"]:
-            text = "齐全"
+            text = "齐全" if run["step"] is None else f"齐全（{run['checkpoint'].name}）"
         else:
             text = "缺少 " + "；".join(run["missing"])
-            pending_bytes += sum(APPROX_BYTES[Path(relative).name] for relative in REQUIRED_FILES if any(item.startswith(relative) for item in run["missing"]))
+            if run["required"]:
+                pending_bytes += sum(APPROX_BYTES[Path(relative).name] for relative in run["required"] if any(item.startswith(relative) for item in run["missing"]))
+            else:
+                pending_bytes += sum(APPROX_BYTES.values())
         if run["optional_missing"]:
             text += "；汇总用的文件缺少 " + "、".join(run["optional_missing"])
         print(f"  {key:<12} {run['dir']}：{text}")
@@ -1049,7 +1188,8 @@ def dry_run(paths, keys, order, include_ref, think_attention = "auto"):
         order = order,
         include_ref = include_ref,
     )
-    all_ready = {key: dict(runs[key], ready = True) for key in keys}
+    # 下载齐全后的计划；@last 还没有换成具体步数的运行不知道评测哪个检查点，不列出
+    all_ready = {key: dict(runs[key], ready = runs[key]["checkpoint"] is not None) for key in keys}
     plan_full = build_plan(
         runs = all_ready,
         keys = keys,
@@ -1070,7 +1210,8 @@ def dry_run(paths, keys, order, include_ref, think_attention = "auto"):
     smoke = SMOKE_MINUTES if planned is None else 0
     now = smoke + sum(entry["minutes"] for entry in plan_now if not entry["marker"].exists())
     full = smoke + sum(entry["minutes"] for entry in plan_full if not entry["marker"].exists())
-    per_run = sum(entry["minutes"] for entry in plan_full if entry["label"] == BASE)
+    example = BASE if BASE in keys or not keys else keys[0]
+    per_run = sum(entry["minutes"] for entry in plan_full if entry["label"] == example)
     per_ref = sum(entry["minutes"] for entry in plan_full if entry["label"] == REF)
     if paths["engine"] == "vllm":
         detail = f"vLLM，含导出语言模型约 {VLLM_EXPORT_MINUTES + LM_LOAD_MINUTES:.1f} 分钟"
@@ -1143,7 +1284,12 @@ def parse_args(argv = None):
     parser.add_argument("--py-audio", default = None, help = "fleurs、probe 用的 python，默认 <工作目录>/envs/mllm-eval/bin/python")
     parser.add_argument("--py-text", default = None, help = "lm_ppl、replay_gap、think 用的 python，默认 <工作目录>/envs/mllm-train/bin/python")
     parser.add_argument("--gpu-lock", default = None, help = "GPU 锁文件，默认 <工作目录>/gpu.lock")
-    parser.add_argument("--runs", default = ",".join(c_runs.RUNS), help = "逗号分隔的运行，默认第一轮的六个；第二轮的 kl32 运行（c_runs.KL_RUNS）要点名")
+    parser.add_argument(
+        "--runs",
+        default = ",".join(c_runs.RUNS),
+        help = "逗号分隔的运行，默认第一轮的六个；第二轮的 kl32 运行（c_runs.KL_RUNS）要点名；<运行>@<步数> 或 <运行>@last "
+        "评测这个检查点（一整轮的运行必须这样写，见开头「检查点的选择」）",
+    )
     parser.add_argument("--no-ref", action = "store_true", help = "不评测参考模型")
     parser.add_argument(
         "--order",
@@ -1184,10 +1330,9 @@ def parse_args(argv = None):
     )
     parser.add_argument("--dry-run", action = "store_true", help = "只检查输入、列出计划与时间估计")
     args = parser.parse_args(args = argv)
-    keys = [key for key in args.runs.split(",") if key]
-    unknown = [key for key in keys if key not in c_runs.ALL_RUNS]
-    if unknown:
-        parser.error(f"未知的运行：{unknown}，可选 {list(c_runs.ALL_RUNS)}")
+    keys, problems = check_keys(keys = [key for key in args.runs.split(",") if key])
+    if problems:
+        parser.error("；".join(problems))
     if not args.dataset and not args.replay_dir:
         parser.error("需要 --dataset（或环境变量 DATASET）或 --replay-dir")
     if args.order is None:
@@ -1199,7 +1344,8 @@ def parse_args(argv = None):
 def main(argv = None):
     args = parse_args(argv = argv)
     paths = resolve_paths(args = args)
-    keys = args.keys
+    # @last 在启动时换成具体步数，这次运行中的标签不再改变
+    keys, notes = resolve_keys(runs_root = paths["runs_root"], keys = args.keys)
     include_ref = not args.no_ref
     if args.dry_run:
         return dry_run(
@@ -1208,6 +1354,7 @@ def main(argv = None):
             order = args.order,
             include_ref = include_ref,
             think_attention = args.think_attention,
+            notes = notes,
         )
     paths["out_dir"].mkdir(parents = True, exist_ok = True)
     driver = Driver(paths = paths, busy_mib = args.busy_mib, timeout_factor = args.timeout_factor)
@@ -1230,6 +1377,8 @@ def main(argv = None):
         f"开始（pid {os.getpid()}，引擎 {args.engine}，顺序 {args.order}，运行 {keys}，参考模型 {'评测' if include_ref else '不评测'}，"
         f"运行目录 {paths['runs_root']}）"
     )
+    for note in notes:
+        driver.log(f"检查点：{note}")
     failed_inputs = [text for ok, text in check_inputs(paths = paths, check_python = True) if not ok]
     if failed_inputs:
         driver.log(f"缺少基本输入：{failed_inputs}")

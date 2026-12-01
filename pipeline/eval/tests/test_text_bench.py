@@ -8,9 +8,13 @@ python -m unittest pipeline.eval.tests.test_text_bench
 - LetterScoreTest：右侧填充时取每条最后一个真实位置的字母对数概率；准确率、字母概率和、按组统计。
 - PlanTest：先做全部模型的简单基准、最后做 GPQA；参考模型不带 --language-model；运行按语言模型权重是否完整决定。
 - MainTest：用假的 python 跑完整个驱动程序：续跑时跳过已有结果、IFEval 打分、GPQA 数据缺少时跳过（退出码 3）、汇总表。
+- StepKeyTest：运行写法中的步数（<运行>@<步数>、@last，见 c71_local 开头「检查点的选择」）：语言模型取这个检查点的，标签与
+  输出目录为 <运行>@<步数>；一整轮的运行不带步数时报错；@last 在启动时换成具体步数。
 """
 
+import contextlib
 import csv
+import io
 import json
 import os
 import stat
@@ -24,6 +28,7 @@ import torch
 
 from pipeline.colab import c_runs
 from pipeline.eval import bench_local, c71_local, text_bench
+from pipeline.eval.tests.fake_runs import FULL, write_checkpoints
 from pipeline.eval.tests.test_c71_local import write_safetensors
 
 
@@ -418,6 +423,71 @@ class MainTest(unittest.TestCase):
             self.assertTrue(status["results"]["ref:ifeval_score"]["status"].startswith("未打分"))
             self.assertTrue((Path(tmp) / "out" / "ref" / "ifeval.responses.jsonl").exists())
             self.assertFalse((Path(tmp) / "out" / "ref" / "ifeval.json").exists())
+
+
+class StepKeyTest(unittest.TestCase):
+    def setUp(self):
+        for signum in (bench_local.signal.SIGTERM, bench_local.signal.SIGINT):
+            self.addCleanup(bench_local.signal.signal, signum, bench_local.signal.getsignal(signum))
+        patcher = mock.patch.object(target = c71_local, attribute = "gpu_used_mib", return_value = None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_ready_and_plan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = fake_paths(root = tmp)
+            run_dir = write_checkpoints(root = paths["runs_root"], key = FULL, lm_steps = (25000,))
+            write_lm(runs_root = paths["runs_root"], key = "c0")
+            keys = ["c0", f"{FULL}@25000", f"{FULL}@50000", f"{FULL}@last"]
+            ready, missing = bench_local.ready_runs(runs_root = paths["runs_root"], keys = keys)
+            plan = bench_local.build_plan(
+                paths = paths,
+                ready = ready,
+                keys = keys,
+                include_ref = False,
+                benches = ["mmlu_redux"],
+            )
+        self.assertEqual(ready, {
+            "c0": paths["runs_root"] / c_runs.run_name(key = "c0") / bench_local.LM_FILE,
+            f"{FULL}@25000": run_dir / "checkpoint-0025000" / "language_model.safetensors",
+        })
+        self.assertIn("checkpoint-0050000/language_model.safetensors（不存在）", missing[f"{FULL}@50000"])
+        self.assertIn("没有语言模型与 projector 都完整的检查点", missing[f"{FULL}@last"])
+        entry = plan[1]
+        command = entry["command"]
+        self.assertEqual(entry["label"], f"{FULL}@25000")
+        self.assertEqual(command[command.index("--language-model") + 1], str(run_dir / "checkpoint-0025000" / "language_model.safetensors"))
+        self.assertEqual(command[command.index("--label") + 1], f"{FULL}@25000")
+        self.assertEqual(command[command.index("--out-dir") + 1], str(paths["out_dir"] / f"{FULL}@25000"))
+        self.assertEqual(entry["log"], paths["out_dir"] / f"{FULL}@25000" / "simple.log")
+
+    def test_parse_and_main(self):
+        base = ["--work-dir", "/w", "--data-dir", "/d"]
+        self.assertEqual(bench_local.parse_args(argv = base + ["--runs", f"c0,{FULL}@025000"]).keys, ["c0", f"{FULL}@25000"])
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(new_target = io.StringIO()):
+            bench_local.parse_args(argv = base + ["--runs", FULL])
+        with tempfile.TemporaryDirectory() as tmp:
+            argv = write_inputs(root = tmp)
+            calls_path = Path(tmp) / "calls.txt"
+            run_dir = write_checkpoints(
+                root = Path(tmp) / "runs",
+                key = FULL,
+                lm_steps = (25000, 50000),
+                projector_steps = (52500,),
+            )
+            with mock.patch.dict(in_dict = os.environ, values = {"FAKE_CALLS": str(calls_path)}):
+                self.assertEqual(bench_local.main(argv = argv + ["--runs", f"{FULL}@last", "--benches", "mmlu_redux"]), 0)
+            calls = self.read_calls(path = calls_path)
+            log = (Path(tmp) / "out" / "driver.log").read_text(encoding = "utf-8")
+            summary = (Path(tmp) / "out" / "summary.md").read_text(encoding = "utf-8")
+            self.assertTrue((Path(tmp) / "out" / f"{FULL}@50000" / "mmlu_redux.json").exists())
+        self.assertEqual([call[call.index("--label") + 1] for call in calls], ["ref", f"{FULL}@50000"])
+        self.assertEqual(calls[1][calls[1].index("--language-model") + 1], str(run_dir / "checkpoint-0050000" / "language_model.safetensors"))
+        self.assertIn(f"检查点：{FULL}@last 为第 50000 步", log)
+        self.assertIn(f"| {FULL}@50000 | 60.0（-10.0） |", summary)
+
+    def read_calls(self, path):
+        return [json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()]
 
 
 if __name__ == "__main__":

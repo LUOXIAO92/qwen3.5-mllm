@@ -5,6 +5,8 @@
 
 模型：参考模型（ref，融合模型中原始的语言模型）和 c_runs.RUNS 的六个运行（<运行目录>/v2b-2b-cpt77-<运行>/
 checkpoint-0030000/language_model.safetensors，按 safetensors 文件头核对已下载完整；纯文本评测不需要 projector）。
+--runs 中写成 <运行>@<步数> 或 <运行>@last 时评测这个检查点的语言模型，标签与输出目录为 <运行>@<步数>，一整轮的运行必须带步数；
+写法、@last 的含义与标签都与 c71_local 相同（见它开头的「检查点的选择」），同一个检查点在两个驱动程序中的结果目录同名。
 
 顺序：先对每个模型做四项简单基准（每个模型一个进程，模型只载入一次，约几分钟），参考模型在前；全部模型做完后，再对每个
 模型做 GPQA（每个模型约 42 分钟，最费时，放在最后）。IFEval 生成之后，用 --py-ifeval（需要 langdetect 与 nltk 的
@@ -127,12 +129,22 @@ def bench_output(bench, label_dir):
     return Path(label_dir) / ("ifeval.responses.jsonl" if bench == "ifeval" else f"{bench}.json")
 
 
+def lm_path(runs_root, key):
+    """运行写法（可以带步数，见 c71_local 开头「检查点的选择」）对应的语言模型权重；@last 还没有换成具体步数时为 None。"""
+    checkpoint = c71_local.run_checkpoint(runs_root = runs_root, key = key)
+    return None if checkpoint is None else checkpoint / "language_model.safetensors"
+
+
 def ready_runs(runs_root, keys):
     """各运行的语言模型权重：{key: 路径}（只含下载完整的）与 {key: 缺少的原因}。"""
     ready = {}
     missing = {}
     for key in keys:
-        path = Path(runs_root) / c_runs.run_name(key = key) / LM_FILE
+        path = lm_path(runs_root = runs_root, key = key)
+        if path is None:
+            base, _ = c71_local.split_key(key = key)
+            missing[key] = f"{Path(runs_root) / c_runs.run_name(key = base)}（没有语言模型与 projector 都完整的检查点）"
+            continue
         ok, reason = c71_local.safetensors_complete(path = path)
         if ok:
             ready[key] = path
@@ -532,8 +544,10 @@ def vllm_checks(paths):
     return checks
 
 
-def dry_run(paths, keys, include_ref, benches):
+def dry_run(paths, keys, include_ref, benches, notes = ()):
     print("#71 文本基准的本机驱动程序：演习（只检查和列出计划，不占用 GPU）")
+    for note in notes:
+        print(f"  检查点：{note}")
     for name in ("model_dir", "data_dir", "runs_root", "out_dir", "python_text", "python_ifeval", "engine", "gpqa_engine", "order"):
         print(f"  {name}: {paths[name]}")
     if paths["gpqa_engine"] == "vllm" or paths["engine"] == "vllm":
@@ -547,7 +561,9 @@ def dry_run(paths, keys, include_ref, benches):
     print("\n运行（语言模型权重）")
     for key in keys:
         print(f"  {key:<12} {'齐全' if key in ready else '缺少 ' + missing[key]}")
-    all_ready = {key: Path(paths["runs_root"]) / c_runs.run_name(key = key) / LM_FILE for key in keys}
+    # 下载齐全后的计划；@last 还没有换成具体步数的运行不知道评测哪个检查点，不列出
+    all_ready = {key: lm_path(runs_root = paths["runs_root"], key = key) for key in keys}
+    all_ready = {key: path for key, path in all_ready.items() if path is not None}
     plan_now = build_plan(
         paths = paths,
         ready = ready,
@@ -643,7 +659,12 @@ def parse_args(argv = None):
         help = "IFEval 打分用的 python（需要 langdetect、nltk ≥ 3.9.1 与 punkt_tab 数据），默认环境变量 IFEVAL_PYTHON",
     )
     parser.add_argument("--gpu-lock", default = None, help = "GPU 锁文件，默认 <工作目录>/gpu.lock")
-    parser.add_argument("--runs", default = ",".join(c_runs.RUNS), help = "逗号分隔的运行，默认第一轮的六个；第二轮的 kl32 运行（c_runs.KL_RUNS）要点名")
+    parser.add_argument(
+        "--runs",
+        default = ",".join(c_runs.RUNS),
+        help = "逗号分隔的运行，默认第一轮的六个；第二轮的 kl32 运行（c_runs.KL_RUNS）要点名；<运行>@<步数> 或 <运行>@last "
+        "评测这个检查点（一整轮的运行必须这样写，见 c71_local 开头「检查点的选择」）",
+    )
     parser.add_argument("--no-ref", action = "store_true", help = "不评测参考模型")
     parser.add_argument("--benches", default = ",".join(BENCH_CHOICES), help = "逗号分隔的基准，默认全部")
     parser.add_argument("--gpqa-max-new-tokens", type = int, default = 16384, help = "GPQA 的生成上限（各模型要用同一个）")
@@ -692,10 +713,9 @@ def parse_args(argv = None):
     parser.add_argument("--timeout-factor", type = float, default = 3.0, help = "单项超过估计用时的这么多倍（至少 30 分钟）时结束它")
     parser.add_argument("--dry-run", action = "store_true", help = "只检查输入、列出计划与时间估计")
     args = parser.parse_args(args = argv)
-    args.keys = [key for key in args.runs.split(",") if key]
-    unknown = [key for key in args.keys if key not in c_runs.ALL_RUNS]
-    if unknown:
-        parser.error(f"未知的运行：{unknown}，可选 {list(c_runs.ALL_RUNS)}")
+    args.keys, problems = c71_local.check_keys(keys = [key for key in args.runs.split(",") if key])
+    if problems:
+        parser.error("；".join(problems))
     args.bench_list = [bench for bench in args.benches.split(",") if bench]
     unknown = [bench for bench in args.bench_list if bench not in BENCH_CHOICES]
     if unknown:
@@ -710,10 +730,17 @@ def parse_args(argv = None):
 def main(argv = None):
     args = parse_args(argv = argv)
     paths = resolve_paths(args = args)
-    keys = args.keys
+    # @last 在启动时换成具体步数，这次运行中的标签不再改变
+    keys, notes = c71_local.resolve_keys(runs_root = paths["runs_root"], keys = args.keys)
     include_ref = not args.no_ref
     if args.dry_run:
-        return dry_run(paths = paths, keys = keys, include_ref = include_ref, benches = args.bench_list)
+        return dry_run(
+            paths = paths,
+            keys = keys,
+            include_ref = include_ref,
+            benches = args.bench_list,
+            notes = notes,
+        )
     paths["out_dir"].mkdir(parents = True, exist_ok = True)
     driver = c71_local.Driver(paths = paths, busy_mib = args.busy_mib, timeout_factor = args.timeout_factor)
 
@@ -724,6 +751,8 @@ def main(argv = None):
     signal.signal(signal.SIGINT, on_signal)
     driver.set_status(pid = os.getpid(), started = time.strftime("%Y-%m-%d %H:%M:%S"), phase = "start", current = None, benches = args.bench_list)
     driver.log(f"开始（pid {os.getpid()}，基准 {args.bench_list}，运行 {keys}，参考模型 {'评测' if include_ref else '不评测'}）")
+    for note in notes:
+        driver.log(f"检查点：{note}")
     checks = check_inputs(paths = paths, benches = args.bench_list)
     failed_inputs = [text for ok, text, required in checks if required and not ok]
     if failed_inputs:
