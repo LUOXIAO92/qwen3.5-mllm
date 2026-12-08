@@ -285,11 +285,17 @@ class C71Test(unittest.TestCase):
 
         c0 = {entry["item"]: entry for entry in plan if entry["label"] == "c0"}
         ref = {entry["item"]: entry for entry in plan if entry["label"] == "ref"}
-        self.assertEqual(list(c0), ["fleurs", "probe", "probe_strict", "lm_ppl", "replay_gap", "think"])
+        self.assertEqual(list(c0), ["fleurs", "probe", "probe_strict", "lm_ppl", "lm_kl", "replay_gap", "think"])
         self.assertEqual(set(ref), {"lm_ppl", "replay_gap", "think"})
         hf = {entry["item"]: entry for entry in hf_plan if entry["label"] == "c0"}
         self.assertNotIn("probe_strict", hf)
+        # KL散度只有 transformers 版：不加 vLLM 的参数，命令与 --engine hf 时相同，用时按本机估计
+        self.assertNotIn("--engine", c0["lm_kl"]["command"])
+        self.assertEqual(c0["lm_kl"]["command"], hf["lm_kl"]["command"])
+        self.assertEqual(c0["lm_kl"]["minutes"], hf["lm_kl"]["minutes"])
         for item, entry in c0.items():
+            if item in c71_local.HF_ONLY_ITEMS:
+                continue
             self.assertEqual(value(entry = entry, flag = "--engine"), "vllm")
             self.assertEqual(value(entry = entry, flag = "--export-dir"), str(Path(tmp) / "vllm-lm" / "c0"))
             self.assertEqual(value(entry = entry, flag = "--config-dir"), str(Path(tmp) / "ref-lm"))
@@ -337,13 +343,15 @@ class C71Test(unittest.TestCase):
             (export / EXPORT_MARKER).write_text(data = "{}")
             c71_local.remove_export(paths = paths, label = label, log = lambda message: None)
             removed = not export.exists()
-        self.assertEqual([entry["item"] for entry in plan], ["fleurs", "probe", "probe_strict", "lm_ppl", "replay_gap", "think"])
+        self.assertEqual([entry["item"] for entry in plan], ["fleurs", "probe", "probe_strict", "lm_ppl", "lm_kl", "replay_gap", "think"])
         for entry in plan:
             arguments = entry["command"]
             self.assertEqual(entry["label"], label)
+            self.assertEqual(arguments[arguments.index("--language-model") + 1], str(run_dir / "checkpoint-0025000" / "language_model.safetensors"))
+            if entry["item"] in c71_local.HF_ONLY_ITEMS:
+                continue
             self.assertEqual(arguments[arguments.index("--export-dir") + 1], str(export))
             self.assertEqual(arguments[arguments.index("--job-dir") + 1], str(Path(tmp) / "vllm-job" / f"{label}-{entry['item']}"))
-            self.assertEqual(arguments[arguments.index("--language-model") + 1], str(run_dir / "checkpoint-0025000" / "language_model.safetensors"))
         mounts = [command[index + 1] for index, value in enumerate(command) if value == "-v"]
         self.assertIn(f"{export.resolve()}:{export.resolve()}:ro", mounts)
         self.assertTrue(all(len(mount.split(":")) == 3 for mount in mounts))
@@ -377,9 +385,10 @@ class C71Test(unittest.TestCase):
         self.assertFalse(any("--smoke" in args for _, args in calls))
         self.assertEqual(status["order"], "run")
         self.assertEqual(status["think_attention"]["use"], "vllm")
-        # 参考模型 3 项，两个运行各 6 项（含严格版探针）
-        self.assertEqual(len(calls), 3 + 2 * 6)
-        self.assertTrue(all("--engine" in args and args[args.index("--engine") + 1] == "vllm" for _, args in calls))
+        # 参考模型 3 项，两个运行各 7 项（含严格版探针与只有 transformers 版的 KL散度）
+        self.assertEqual(len(calls), 3 + 2 * 7)
+        self.assertTrue(all("--engine" in args and args[args.index("--engine") + 1] == "vllm" for module, args in calls if module != "pipeline.eval.lm_kl"))
+        self.assertEqual(sum(module == "pipeline.eval.lm_kl" for module, _ in calls), 2)
         self.assertEqual(remaining, ["c-free_raw"])
         self.assertIn("删除导出目录", log)
 

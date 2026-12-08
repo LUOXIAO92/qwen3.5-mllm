@@ -145,7 +145,14 @@ class PlanTest(unittest.TestCase):
             think_max_new = 16384,
         )
         local = {entry["item"]: entry for entry in plan if entry["label"] == "c-mix"}
-        self.assertEqual(set(local), {"fleurs", "probe", "lm_ppl", "replay_gap", "think"})
+        self.assertEqual(set(local), {"fleurs", "probe", "lm_ppl", "lm_kl", "replay_gap", "think"})
+        # KL散度只在本机加（不在 c_runs 中），用 --py-text，评测检查点的语言模型
+        kl = local["lm_kl"]["command"]
+        self.assertEqual(kl[0], "/envs/text/bin/python")
+        self.assertEqual(kl[1:3], ["-m", "pipeline.eval.lm_kl"])
+        self.assertEqual(kl[kl.index("--language-model") + 1], str(checkpoint / "language_model.safetensors"))
+        self.assertEqual(kl[kl.index("--model-dir") + 1], str(self.paths["model_dir"]))
+        self.assertEqual(local["lm_kl"]["marker"], out / "lm_kl" / "summary.json")
         for name, command, marker, _ in reference:
             entry = local[name]
             python = {"audio": "/envs/audio/bin/python", "text": "/envs/text/bin/python"}[c71_local.PYTHON_OF_ITEM[name]]
@@ -225,6 +232,7 @@ class PlanTest(unittest.TestCase):
             [
                 ("replay_gap", "ref"), ("replay_gap", "c0"), ("replay_gap", "c-mix"),
                 ("lm_ppl", "ref"), ("lm_ppl", "c0"), ("lm_ppl", "c-mix"),
+                ("lm_kl", "c0"), ("lm_kl", "c-mix"),
                 ("fleurs", "c0"), ("fleurs", "c-mix"),
                 ("probe", "c0"), ("probe", "c-mix"),
                 ("think", "ref"), ("think", "c0"), ("think", "c-mix"),
@@ -241,8 +249,8 @@ class PlanTest(unittest.TestCase):
             order = "run",
             include_ref = False,
         )
-        self.assertEqual([entry["label"] for entry in by_run], ["c0"] * 5 + ["c-mix"] * 5)
-        self.assertEqual([entry["item"] for entry in by_run[:5]], ["fleurs", "probe", "lm_ppl", "replay_gap", "think"])
+        self.assertEqual([entry["label"] for entry in by_run], ["c0"] * 6 + ["c-mix"] * 6)
+        self.assertEqual([entry["item"] for entry in by_run[:6]], ["fleurs", "probe", "lm_ppl", "lm_kl", "replay_gap", "think"])
 
 
 def marker_command(marker, counter, code = 0):
@@ -464,7 +472,7 @@ class MainTest(unittest.TestCase):
             # 只有两个运行下载齐全：先做冒烟比较，再做完它们和参考模型，退出码 3
             self.assertEqual(c71_local.main(argv = argv), 3)
             calls = read_calls(path = calls_path)
-            self.assertEqual(len(calls), 1 + 2 * 5 + 3)
+            self.assertEqual(len(calls), 1 + 2 * 6 + 3)
             self.assertEqual(calls[0][0], "pipeline.eval.think_check")
             self.assertIn("--smoke", calls[0][1])
             self.assertNotIn("--language-model", calls[0][1])
@@ -483,13 +491,13 @@ class MainTest(unittest.TestCase):
             self.assertIn("c-free_raw", status["runs_missing"])
             summary = (Path(tmp) / "out" / "summary" / "summary.md").read_text(encoding = "utf-8")
             self.assertIn("思考检查中语言模型全注意力层的实现：c0 flash_attention_2，c-mix flash_attention_2，ref flash_attention_2", summary)
-            # 其余四个运行下载完后重新运行：已有结果的跳过，不再做冒烟比较（沿用已有结果的实现），只做新运行的 4 × 5 项，退出码 0
+            # 其余四个运行下载完后重新运行：已有结果的跳过，不再做冒烟比较（沿用已有结果的实现），只做新运行的 4 × 6 项，退出码 0
             for key in ("c-free_raw", "c-free_chat", "c-cont_raw", "c-cont_chat"):
                 write_run(root = runs_root, key = key)
             calls_path.write_text("")
             self.assertEqual(c71_local.main(argv = argv), 0)
             calls = read_calls(path = calls_path)
-            self.assertEqual(len(calls), 4 * 5)
+            self.assertEqual(len(calls), 4 * 6)
             self.assertEqual(self.think_attention_of(calls = calls), ["flash_attention_2"] * 4)
             status = json.loads(s = (Path(tmp) / "out" / "status.json").read_text(encoding = "utf-8"))
             self.assertEqual(status["phase"], "done")
@@ -716,7 +724,7 @@ class CheckpointKeyTest(unittest.TestCase):
             only_c0 = c71_local.build_plan(runs = runs, keys = ["c0"], paths = paths)
         label = f"{FULL}@25000"
         entries = {entry["item"]: entry for entry in plan if entry["label"] == label}
-        self.assertEqual(set(entries), {"fleurs", "probe", "lm_ppl", "replay_gap", "think"})
+        self.assertEqual(set(entries), {"fleurs", "probe", "lm_ppl", "lm_kl", "replay_gap", "think"})
         checkpoint = run_dir / "checkpoint-0025000"
         for item, entry in entries.items():
             command = entry["command"]
@@ -787,12 +795,12 @@ class CheckpointKeyTest(unittest.TestCase):
             self.assertIn("齐全（checkpoint-0050000）", text)
             self.assertIn(f"fleurs      {FULL}@50000", text)
             self.assertFalse(calls_path.exists())
-            # 完整运行：c0 与 @last 各 5 项，参考模型 3 项
+            # 完整运行：c0 与 @last 各 6 项，参考模型 3 项
             self.assertEqual(c71_local.main(argv = argv), 0)
             calls = read_calls(path = calls_path)
-            self.assertEqual(len(calls), 2 * 5 + 3)
+            self.assertEqual(len(calls), 2 * 6 + 3)
             full_calls = [args for _, args in calls if "--language-model" in args and FULL in args[args.index("--language-model") + 1]]
-            self.assertEqual(len(full_calls), 5)
+            self.assertEqual(len(full_calls), 6)
             for args in full_calls:
                 self.assertEqual(args[args.index("--language-model") + 1], str(run_dir / "checkpoint-0050000" / "language_model.safetensors"))
             self.assertTrue((Path(tmp) / "out" / "eval" / f"{FULL}@50000" / "think" / "summary.json").exists())
@@ -802,11 +810,11 @@ class CheckpointKeyTest(unittest.TestCase):
             self.assertIn(f"检查点：{FULL}@last 为第 50000 步", log)
             summary = (Path(tmp) / "out" / "summary" / "summary.md").read_text(encoding = "utf-8")
             self.assertIn(f"| {FULL}@50000 | 0.95 |", summary)
-            # 再评测第 25,000 步：只做这一个检查点的 5 项，结果放在另一个目录
+            # 再评测第 25,000 步：只做这一个检查点的 6 项，结果放在另一个目录
             calls_path.write_text(data = "")
             self.assertEqual(c71_local.main(argv = base + ["--runs-root", str(runs_root), "--think-attention", "sdpa", "--runs", f"{FULL}@25000"]), 0)
             calls = read_calls(path = calls_path)
-            self.assertEqual(len(calls), 5)
+            self.assertEqual(len(calls), 6)
             self.assertTrue(all("checkpoint-0025000" in args[args.index("--language-model") + 1] for _, args in calls))
             self.assertEqual(
                 sorted(path.name for path in (Path(tmp) / "out" / "eval").iterdir()),

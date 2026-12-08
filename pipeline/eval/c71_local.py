@@ -4,7 +4,7 @@
 pipeline/colab/c_runs.py 的 eval_items（同一份代码），这里只换成本机的路径，另做下面几处本机的调整：
 
 - python：读音频的两项（fleurs 即 run_eval，probe 即 instruct_probe）要 soundfile，用 --py-audio（默认
-  <工作目录>/envs/mllm-eval）；纯文本的三项（lm_ppl、replay_gap、think_check）用 --py-text（默认 envs/mllm-train，有
+  <工作目录>/envs/mllm-eval）；纯文本的四项（lm_ppl、lm_kl、replay_gap、think_check）用 --py-text（默认 envs/mllm-train，有
   flash-linear-attention 与 mm_assistant_mask，#70 参考模型的 teacher 对数概率也是在这个环境里算的）。本机没有同时装
   这两样的环境；Colab 的训练环境两样都有。envs/mllm-eval 里线性注意力用 transformers 的 PyTorch 实现，数值与 fla
   内核有极小的差别，C 组各运行都在本机用同样的环境评测，彼此可以直接比较。
@@ -13,6 +13,8 @@ pipeline/colab/c_runs.py 的 eval_items（同一份代码），这里只换成�
   10 GiB（T54 实测），lm_ppl 一批 32 条最长的一批（菲律宾语）词表输出约 11 GB，replay_gap 每批 32,768 个 token（#70 的
   teacher 在本机用 65,536 个 token 一批）。所有子进程设 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True，减少反复
   拼接 KV 缓存造成的显存碎片。
+- KL散度（lm_kl，任务 #80，用户 2026-12-08 决定）：不在 c_runs.eval_items 中，本机只对训练后的运行加这一项（kl_item），
+  在 replay 评测集与 FLEURS test 原文上算参考模型到训练后模型的全词表 KL散度，只用 transformers（HF_ONLY_ITEMS）。
 - 顺序：默认按评测项目排列（--order item）：先对参考模型和全部运行做回放差距与困惑度（几分钟一项），再做 FLEURS、探针，
   最后做最费时的思考检查；一晚做不完时，已完成的部分在各运行之间可以直接比较。--order run 与 Colab 相同，一个运行做完
   全部项目再做下一个，最后做参考模型。
@@ -108,9 +110,20 @@ from pipeline.tokenizer_fix import TOKENIZER_CLASS
 REPO = Path(__file__).resolve().parents[2]
 REF = "ref"
 BASE = "c0"
-ITEM_ORDER = ("replay_gap", "lm_ppl", "fleurs", "probe", "probe_strict", "think")
+ITEM_ORDER = ("replay_gap", "lm_ppl", "lm_kl", "fleurs", "probe", "probe_strict", "think")
 # 各项评测用的 python：audio 为 --py-audio（soundfile），text 为 --py-text（fla、mm_assistant_mask）。
-PYTHON_OF_ITEM = {"fleurs": "audio", "probe": "audio", "probe_strict": "audio", "lm_ppl": "text", "replay_gap": "text", "think": "text"}
+PYTHON_OF_ITEM = {
+    "fleurs": "audio",
+    "probe": "audio",
+    "probe_strict": "audio",
+    "lm_ppl": "text",
+    "lm_kl": "text",
+    "replay_gap": "text",
+    "think": "text",
+}
+# 只有 transformers 版的项目：--engine vllm 时也不加 vLLM 的参数，用时按 local_minutes 估计。KL散度（lm_kl，任务 #80）要两个
+# 模型在每个位置的全词表对数概率，vLLM 只返回少数几个，所以只用 transformers；只评测训练后的运行，不评测参考模型本身。
+HF_ONLY_ITEMS = ("lm_kl",)
 ENGINES = ("hf", "vllm")
 # 严格版指令探针（只在 --engine vllm 时加入计划）在 c_runs 的 probe 命令上换掉的参数。
 STRICT_PROBE_ARGS = ["--instruction-set", "strict", "--tasks", "transcribe", "translate", "timestamps"]
@@ -180,9 +193,11 @@ def local_minutes(item, think_max_new, think_attention = c_runs.THINK_ATTENTION)
     - probe：与 fleurs 同样是逐批贪心生成，按同样的比例换算（G4 15 → 22）。
     - lm_ppl：G4 估计 3，纯前向，本机相同。
     - replay_gap：#70 的参考模型前向在本机约 3 万 token/s，五组评测集约 620 万 token，加载模型，约 5（G4 估计 6）。
+    - lm_kl：参考模型与训练后模型各做一遍前向（replay 评测集七组约 105 万个位置、FLEURS test 原文约 50 万），每个位置
+      两个模型的全词表投影，加载两个模型，估计约 6（没有实测）。
     - think：见 think_minutes。
     """
-    minutes = {"fleurs": 22, "probe": 22, "lm_ppl": 3, "replay_gap": 5}
+    minutes = {"fleurs": 22, "probe": 22, "lm_ppl": 3, "lm_kl": 6, "replay_gap": 5}
     if item == "think":
         return think_minutes(max_new = think_max_new, attention = think_attention)
     return minutes[item]
@@ -374,7 +389,7 @@ def localize(items, python_audio, python_text, think_max_new, think_attention = 
     pythons = {"audio": str(python_audio), "text": str(python_text)}
     localized = []
     for name, command, marker, _ in items:
-        if vllm_args is None:
+        if vllm_args is None or name in HF_ONLY_ITEMS:
             minutes = local_minutes(
                 item = name,
                 think_max_new = think_max_new,
@@ -408,6 +423,20 @@ def strict_probe_item(items):
         command[start:end] = ["--prompt-format", "chat"]
         return ("probe_strict", command + STRICT_PROBE_ARGS, out / "summary.json", minutes)
     return None
+
+
+def kl_item(out, paths, language_model):
+    """KL散度（pipeline/eval/lm_kl.py）的项目，形式与 c_runs.eval_items 的项目相同：(名称, 命令, 完成标志文件, 估计分钟)。
+    命令开头的 python 由 localize 换成 --py-text。"""
+    return (
+        "lm_kl",
+        [
+            "python", "-m", "pipeline.eval.lm_kl", "--model-dir", str(paths["model_dir"]), "--language-model", str(language_model),
+            "--replay-dir", str(paths["replay"]), "--manifest-dir", str(paths["fleurs"]), "--output-dir", str(out / "lm_kl"),
+        ],
+        out / "lm_kl" / "summary.json",
+        local_minutes(item = "lm_kl", think_max_new = 0),
+    )
 
 
 def vllm_arguments(paths, label, run, item):
@@ -476,6 +505,13 @@ def label_items(label, run, paths):
         if strict is not None:
             position = [name for name, _, _, _ in items].index("probe") + 1
             items = items[:position] + [strict] + items[position:]
+        position = [name for name, _, _, _ in items].index("lm_ppl") + 1
+        kl = kl_item(
+            out = out,
+            paths = paths,
+            language_model = checkpoint / "language_model.safetensors",
+        )
+        items = items[:position] + [kl] + items[position:]
 
     def vllm_args(item):
         return vllm_arguments(
@@ -697,6 +733,18 @@ RECOGNITION_COLUMNS = [
         scale = 1.0,
         digits = 4,
     ),
+    column(
+        title = "KL散度 replay（各组平均）",
+        path = ("lm_kl", "replay", "ALL", "kl_mean_unweighted"),
+        scale = 1.0,
+        digits = 4,
+    ),
+    column(
+        title = "KL散度 FLEURS（各语言平均）",
+        path = ("lm_kl", "fleurs", "ALL", "kl_mean_unweighted"),
+        scale = 1.0,
+        digits = 4,
+    ),
 ] + [
     column(
         title = "每字困惑度 zh" if lang == "zh" else lang,
@@ -839,6 +887,11 @@ def write_summary(paths, runs, keys, with_report, log):
             mixed = "；".join(f"{label} " + "、".join(f"{item} {engine}" for item, engine in entry.items()) for label, entry in engines.items())
             lines += [f"评测引擎（hf 为 transformers，vllm 为 vLLM；两种引擎的数值只在内核的舍入上有差别）：{mixed}", ""]
     body, table = c_runs.summary_tables(labels = labels, eval_root = eval_root, runs = train)
+    # KL散度（lm_kl）不在 c_runs 的汇总中，在这里补进比较表用的数据
+    for label in labels:
+        kl = load_json(path = eval_root / label / "lm_kl" / "summary.json")
+        if kl is not None:
+            table.setdefault(label, {})["lm_kl"] = kl
     lines += body
     tables = load_json(path = summary_dir / "tables.json") or {}
     lines += [""] + comparison_lines(table = table, fleurs_mean = tables.get("fleurs_mean"), labels = labels)
@@ -1282,7 +1335,7 @@ def parse_args(argv = None):
     parser.add_argument("--fleurs-dir", default = None, help = "FLEURS 评测清单目录，默认 <工作目录>/data/T02")
     parser.add_argument("--replay-dir", default = None, help = "回放数据目录，默认 <数据集目录>/text/qwen3.5-asr/replay-noloop")
     parser.add_argument("--py-audio", default = None, help = "fleurs、probe 用的 python，默认 <工作目录>/envs/mllm-eval/bin/python")
-    parser.add_argument("--py-text", default = None, help = "lm_ppl、replay_gap、think 用的 python，默认 <工作目录>/envs/mllm-train/bin/python")
+    parser.add_argument("--py-text", default = None, help = "lm_ppl、lm_kl、replay_gap、think 用的 python，默认 <工作目录>/envs/mllm-train/bin/python")
     parser.add_argument("--gpu-lock", default = None, help = "GPU 锁文件，默认 <工作目录>/gpu.lock")
     parser.add_argument(
         "--runs",

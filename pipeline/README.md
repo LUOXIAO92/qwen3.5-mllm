@@ -146,6 +146,13 @@ flock <工作目录>/gpu.lock python -m pipeline.eval.think_check --model-dir qw
 
 `lm_ppl` 是语言模型对 FLEURS 参考文本的每字困惑度（与 #66、#71 第一轮的计算相同）。`replay_gap` 在五组回放评测集上按训练时的损失位置算每 token 负对数似然，减去参考模型的（teacher 中的 `lp.f32`），得到前向 KL 的估计，free_chat_think 另分推理和回答。`think_check` 用 free_chat_think 评测集中参考模型自己写的 200 条提问开启思考生成（温度 1、不设 top-k / top-p，最多 16,384 个新 token），统计写完 `</think>` 的比例、推理与回答的长度和循环比例。`--attn-implementation flash_attention_2` 让语言模型的 6 个全注意力层用 FlashAttention-2（线性注意力层仍用 fla 的内核），载入或生成出错时自动改用 sdpa 从头重做，`summary.json` 的 `attn_implementation_used` 记下实际的实现；比较不同模型时要用同一种实现。在 32 GB 的显卡上加 `--fit-memory`，按剩余显存和注意力实现把 200 条分成几批（RTX 5090 上两种实现都是 3 批、每批 67 条，每条约 0.26 GiB 与 0.36 GiB），提问、温度和上限不变。`--smoke` 在 4 条左填充的提问上逐步比较 sdpa 与 FlashAttention-2 的分布，给出该用哪一种。
 
+KL散度（#80，用户 2026-12-08 决定在训练后的评测中对每 2.5 万步的检查点测）：`pipeline/eval/lm_kl.py` 在每个位置用参考模型与训练后模型分别算全词表的对数概率，得到参考模型到训练后模型的 KL散度，在两种文本上测：replay 评测集七组（参考模型自己采样的文本，每组整条取样到约 15 万个计损失的 token，位置与训练相同）和 FLEURS test 原文（人写的文本，分词与 `lm_ppl` 相同）。结果给出各组、各语言 KL散度的平均、中位数、99 分位和两个模型概率最高的 token 相同的比例；replay 评测集上另用回放目录中保存的参考模型 top-32 算训练所用的 KL损失（top-32，replay），看它比 KL散度低多少。vLLM 只返回少数几个对数概率，这一项只用 transformers；`c71_local.py` 只对训练后的运行加这一项，`--engine vllm` 时也不加 vLLM 的参数。
+
+```bash
+flock <工作目录>/gpu.lock python -m pipeline.eval.lm_kl --model-dir qwen3.5-2b-mllm --language-model <检查点>/language_model.safetensors \
+    --replay-dir $DATASET/text/qwen3.5-asr/replay-noloop --manifest-dir <工作目录>/data/T02 --output-dir <输出目录>/lm_kl
+```
+
 #71 C 组第一轮在 Colab 上只训练，全部评测在本机进行，由 `pipeline/eval/c71_local.py` 完成。从 Google Drive 下载每个运行 `runs/v2b-2b-cpt77-<c0|c-free_raw|c-free_chat|c-cont_raw|c-cont_chat|c-mix>/` 中的 `checkpoint-0030000/language_model.safetensors`（约 3.76 GB）、`projector.safetensors`、`projector.json`，以及运行目录中的 `train_config.json`、`train_log.jsonl`、`eval_log.jsonl`、`replay_log.jsonl`（C0 没有），保持同样的目录结构放到运行目录下（`--runs-root` 或环境变量 `C71_RUNS_ROOT` 指定，不指定时为 `<工作目录>/data/T71c/runs/`；这次放在 F 盘，见下面的启动命令），六个运行共约 22.8 GB，`trainer_state.pt` 不用下载。F 盘在 WSL 中是 9P 挂载，实测顺序读约 150 MB/s，每项评测载入语言模型约 25 秒。驱动程序对下载齐全的运行和参考模型做 Colab 驱动程序 `c_runs.py` 中同样的评测项目（命令由 `c_runs.eval_items` 生成，只换成本机的路径和 python），已有结果的项目跳过，单项失败记下后接着做，每一项持有 GPU 锁，结束后不留 GPU 进程；开始时先用参考模型做一次思考检查的冒烟比较（约 5 分钟），一致时所有模型的思考检查都用 FlashAttention-2，否则都用 sdpa；默认先对所有模型做回放差距与困惑度，再做 FLEURS、探针，最后做最费时的思考检查。结果、`summary/summary.md`（与 Colab 汇总同样的表格，另加与 C0 比较的两张表，并列出各模型思考检查实际所用的注意力实现）、冒烟比较的 `think_smoke/`、`status.json` 和 `driver.log` 都在 `<工作目录>/data/T71c/` 下。先用 `--dry-run` 检查输入、列出计划和时间估计，再在后台启动：
 
 ```bash
