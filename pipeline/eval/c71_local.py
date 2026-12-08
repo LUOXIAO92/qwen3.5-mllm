@@ -728,7 +728,7 @@ RECOGNITION_COLUMNS = [
         digits = 4,
     ),
     column(
-        title = "回放差距（各组平均）",
+        title = "KL散度 replay（采样估计，五组平均）",
         path = ("replay_gap", "mean_gap"),
         scale = 1.0,
         digits = 4,

@@ -1,4 +1,6 @@
-"""回放差距（任务 #71）：训练后的语言模型在回放评测集上的每 token 负对数似然（NLL），减去参考模型的 NLL。
+"""KL散度 replay（采样估计；任务 #71，原称「回放差距」）：训练后的语言模型在回放评测集上的每 token 负对数似然（NLL），
+减去参考模型的 NLL。汇总表中的列名为「KL散度 replay（采样估计，五组平均）」（用户 2026-12-08 统一用语）；全词表的 KL散度见
+lm_kl.py。
 
     flock <gpu.lock> python -m pipeline.eval.replay_gap --model-dir <融合模型目录> \\
         [--language-model <检查点>/language_model.safetensors] \\
@@ -235,7 +237,7 @@ def format_markdown(summary):
     lines = [
         f"模型：{summary['model']}",
         "",
-        "| 组 | 样本 | token | NLL | 参考 NLL | 差距（前向 KL 估计） |",
+        "| 组 | 样本 | token | NLL | 参考 NLL | KL散度（采样估计） |",
         "| --- | ---: | ---: | ---: | ---: | ---: |",
     ]
     for group, item in summary["groups"].items():

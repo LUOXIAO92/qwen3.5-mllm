@@ -1070,7 +1070,7 @@ def summary_tables(labels, eval_root, runs):
     """
     eval_root = Path(eval_root)
     lines = [
-        "| 运行 | dev 损失 | 回放比例 | 回放梯度份额 | 差距 free_raw | free_chat | cont_raw | cont_chat | free_chat_think | 各组平均 |",
+        "| 运行 | dev 损失 | 回放比例 | 回放在损失中所占的权重 | KL散度 replay（采样估计） free_raw | free_chat | cont_raw | cont_chat | free_chat_think | 五组平均 |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     table = {}
