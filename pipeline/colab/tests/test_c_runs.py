@@ -67,8 +67,8 @@ class SysRunsTest(unittest.TestCase):
         self.assertEqual(c_runs.ALL_RUNS["c-cont_raw-kl32tail-lr5e-6"], "cont_raw=1")
         self.assertEqual(c_runs.LORA_RANK["c-cont_raw-kl32tail-lora90"], 90)
         self.assertEqual(c_runs.LM_LR["c-cont_raw-kl32tail-lr5e-6"], "5e-6")
-        # 加上第六轮的两个 free_raw 运行、改名的 -8bit 运行、第七轮的混合运行和第八轮的两个一整轮运行
-        self.assertEqual(len(c_runs.ALL_RUNS), 21)
+        # 加上第六轮的两个 free_raw 运行、改名的 -8bit 运行、第七轮的混合运行、第八轮的两个一整轮运行和 #80 的 1e-6 整轮
+        self.assertEqual(len(c_runs.ALL_RUNS), 22)
 
     def test_run_names(self):
         self.assertEqual(c_runs.run_name(key = "c-sys-kl32tail-lora90"), "v2b-2b-cpt77-c-sys-kl32tail-lora90" + c_runs.TAG)
@@ -152,6 +152,17 @@ class FullEpochTest(unittest.TestCase):
             self.assertIn(key, c_runs.FULL_EPOCH_RUNS)
         # 3 万步的运行不受影响
         self.assertNotIn("c-sys-kl32tail-lr5e-6", c_runs.FULL_EPOCH_RUNS)
+
+    def test_lm_lr_1e6_run(self):
+        """#80：回放配方与 c-frmix 整轮相同，只把语言模型学习率改为 1e-6，Drive 上的输出目录与本机的运行名相同。"""
+        key = "c-frmix-kl32tail-lr1e-6-full"
+        self.assertIn(key, c_runs.FULL_EPOCH_RUNS)
+        self.assertEqual(c_runs.ALL_RUNS[key], c_runs.ALL_RUNS["c-frmix-kl32tail-lr5e-6-full"])
+        self.assertEqual(c_runs.replay_loss(key = key), "kl32")
+        self.assertIn(key, c_runs.KL_TAIL_RUNS)
+        self.assertEqual(c_runs.LM_LR[key], "1e-6")
+        self.assertEqual(c_runs.LM_LR["c-frmix-kl32tail-lr5e-6-full"], "5e-6")
+        self.assertEqual(c_runs.run_name(key = key), "v2b-2b-cpt77-c-frmix-kl32tail-lr1e-6-full")
 
     def test_full_epoch_arguments(self):
         arguments = c_runs.full_arguments(init = "init", lm_lr = "5e-6", full_epoch = True)

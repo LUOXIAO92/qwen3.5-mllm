@@ -179,9 +179,14 @@ FULL_EPOCH_RUNS = {
     "c-sys-kl32tail-lr5e-6-full": SYS_REPLAY,
     "c-frmix-kl32tail-lr5e-6-full": KL_RUNS[MIX_RUN],
 }
+LM_LR.update({key: "5e-6" for key in FULL_EPOCH_RUNS})
+# #80（用户 2026-12-07）：c-frmix 回放配方、语言模型峰值学习率 1e-6 的一整轮，其余设置与 c-frmix-kl32tail-lr5e-6-full 逐项相同。
+# 在本机开始训练（<工作目录>/data/T80/run_full_local.sh），用户 12-10 决定从本机停下的第 216,641 步起改在 Colab 上续训：
+# 本机的检查点（trainer_state.pt 等）已上传到 Drive 的 runs/v2b-2b-cpt77-c-frmix-kl32tail-lr1e-6-full/，由 restore_run 取回。
+FULL_EPOCH_RUNS["c-frmix-kl32tail-lr1e-6-full"] = KL_RUNS[MIX_RUN]
+LM_LR["c-frmix-kl32tail-lr1e-6-full"] = "1e-6"
 KL_RUNS.update(FULL_EPOCH_RUNS)
 KL_TAIL_RUNS.update(FULL_EPOCH_RUNS)
-LM_LR.update({key: "5e-6" for key in FULL_EPOCH_RUNS})
 FULL_KEEP_LM_EVERY = int(ENV.get("C71_FULL_KEEP_LM_EVERY", "25000"))
 # 一整轮的运行跨两个会话、无人值守：训练中每隔这么多步把续训状态同步到 Drive（会话意外断开时最多损失这么多步）。
 # C71_STATE_SYNC_STEPS 明确给出时以它为准。
