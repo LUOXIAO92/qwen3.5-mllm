@@ -49,7 +49,7 @@ asr-hf 和 asr-gigaam 里的 torch 2.15.0 是 `+cu132` 构建，asr-nemo 里的 
 | --- | --- | --- | --- |
 | `envs/runner` | 3.12.13 | `pipeline.runner`、`pipeline.compare`（调度与比对） | 独立 |
 | `envs/tn` | 3.14.7 | `pipeline.tn`（文本规范化） | 独立 |
-| `envs/plot` | 3.12 | `pipeline.train.plot_curves`（训练与验证损失曲线，只装 matplotlib） | 独立 |
+| `envs/plot` | 3.12 | `pipeline.train.plot_curves`（训练与验证损失曲线）、`pipeline.eval.plot_error_bars`（FLEURS 各语言错误率柱状图），只装 matplotlib | 独立 |
 | `envs/tts-omnivoice` | 3.11.15 | `pipeline.tts.omnivoice` | 独立 |
 | `envs/tts-voxcpm2` | 3.12.13 | `pipeline.tts.voxcpm2` | 独立 |
 | `envs/tts-qwen3` | 3.12.13 | `pipeline.tts.qwen3_tts` | 独立 |

@@ -15,6 +15,10 @@ eval_log.jsonl（每 --eval-every 步一行：FLEURS dev 上的总体损失与�
 
 --min-step、--max-step 只画这一段步数（如去掉起步阶段、比较只跑了一段的运行）；--ylim-from-step 计算损失纵轴上限时忽略这一步之前的点，
 默认是最长那条曲线步数的 2%。纵轴截掉的部分在图中注明。
+
+--dev-metric 选验证损失的算法：loss（默认）是把 FLEURS dev 所有 token 放在一起的平均交叉熵；lang_mean_loss 先在每种语言内平均、
+再对 18 种语言取平均，与结果文件（results/）中的验证损失相同。--train-window N 把训练损失按每 N 步一段取平均后再画，
+曲线更平滑（训练日志本身每 --log-every 步一行）。
 """
 
 import argparse
@@ -36,15 +40,32 @@ def read_jsonl(path: Path) -> list:
         return [json.loads(s = line) for line in handle if line.strip()]
 
 
-def load_run(directory: Path) -> dict:
-    """返回 {train: [(步数, 损失)], lr: [(步数, 学习率)], dev: [(步数, 损失)]}；同一步有多行时取最后一行。"""
+DEV_LABELS = {
+    "loss": "验证损失（FLEURS dev）",
+    "lang_mean_loss": "验证损失（FLEURS dev，各语言平均）",
+}
+
+
+def load_run(directory: Path, dev_metric: str = "loss") -> dict:
+    """返回 {train: [(步数, 损失)], lr: [(步数, 学习率)], dev: [(步数, 损失)]}；同一步有多行时取最后一行。
+
+    dev_metric 是 eval_log.jsonl 中 overall 下的键：loss（所有 token 一起平均）或 lang_mean_loss（各语言平均后再平均）。
+    """
     train, lr, dev = {}, {}, {}
     for row in read_jsonl(path = directory / "train_log.jsonl"):
         train[row["step"]] = row["loss"]
         lr[row["step"]] = row["lr"]
     for row in read_jsonl(path = directory / "eval_log.jsonl"):
-        dev[row["step"]] = row["overall"]["loss"]
+        dev[row["step"]] = row["overall"][dev_metric]
     return {name: sorted(values.items()) for name, values in (("train", train), ("lr", lr), ("dev", dev))}
+
+
+def window_mean(points: list, window: int) -> list:
+    """把 (步数, 值) 按每 window 步一段取平均：第 k 段是 ((k-1)·window, k·window] 的记录，画在该段的最后一条记录处。"""
+    groups = {}
+    for step, value in points:
+        groups.setdefault((step - 1) // window, []).append((step, value))
+    return [(rows[-1][0], sum(value for _, value in rows) / len(rows)) for _, rows in sorted(groups.items())]
 
 
 def style(axis, ylabel: str) -> None:
@@ -100,7 +121,14 @@ def clip_note(axis, series: list, top: float, what: str = "训练损失") -> Non
         )
 
 
-def plot(runs: dict, out: Path, title: str, ylim_from_step: int = None) -> None:
+def plot(
+    runs: dict,
+    out: Path,
+    title: str,
+    ylim_from_step: int = None,
+    train_label: str = "训练损失（每 100 步平均）",
+    dev_label: str = DEV_LABELS["loss"],
+) -> None:
     import matplotlib
 
     matplotlib.use("Agg")
@@ -122,8 +150,8 @@ def plot(runs: dict, out: Path, title: str, ylim_from_step: int = None) -> None:
     if single:
         name, data = next(iter(runs.items()))
         loss_axis, lr_axis = axes
-        loss_axis.plot(*zip(*data["train"]), color = SERIES[0], linewidth = 1.2, label = "训练损失（每 100 步平均）")
-        loss_axis.plot(*zip(*data["dev"]), color = SERIES[1], linewidth = 2, marker = "o", markersize = 4.5, label = "验证损失（FLEURS dev）")
+        loss_axis.plot(*zip(*data["train"]), color = SERIES[0], linewidth = 1.2, label = train_label)
+        loss_axis.plot(*zip(*data["dev"]), color = SERIES[1], linewidth = 2, marker = "o", markersize = 4.5, label = dev_label)
         end_label(axis = loss_axis, points = data["train"], text = "训练", color = SERIES[0], offset = -8)
         end_label(axis = loss_axis, points = data["dev"], text = "验证", color = SERIES[1], offset = 8)
         style(axis = loss_axis, ylabel = "每 token 交叉熵")
@@ -145,7 +173,7 @@ def plot(runs: dict, out: Path, title: str, ylim_from_step: int = None) -> None:
                 end_label(axis = dev_axis, points = data["dev"], text = name, color = color)
             if data["lr"]:
                 lr_axis.plot(*zip(*data["lr"]), color = color, linewidth = 1.5, label = name)
-        style(axis = train_axis, ylabel = "训练损失")
+        style(axis = train_axis, ylabel = train_label)
         trains = [data["train"] for data in runs.values() if data["train"]]
         if trains:
             top = loss_top(series = trains, start = ylim_from_step)
@@ -158,7 +186,7 @@ def plot(runs: dict, out: Path, title: str, ylim_from_step: int = None) -> None:
             if max(value for points in devs for _, value in points) > top:
                 dev_axis.set_ylim(bottom = min(value for points in devs for _, value in points) * 0.95, top = top)
                 clip_note(axis = dev_axis, series = devs, top = top, what = "验证损失")
-        style(axis = dev_axis, ylabel = "验证损失（FLEURS dev）")
+        style(axis = dev_axis, ylabel = dev_label)
         style(axis = lr_axis, ylabel = "学习率")
         train_axis.legend(loc = "upper right", frameon = False, fontsize = 9, labelcolor = TEXT_PRIMARY)
     lr_axis.xaxis.set_major_formatter(steps_fmt)
@@ -177,16 +205,31 @@ def main() -> None:
     parser.add_argument("--min-step", type = int, default = None, help = "从这一步开始画")
     parser.add_argument("--max-step", type = int, default = None, help = "只画到这一步")
     parser.add_argument("--ylim-from-step", type = int, default = None, help = "计算损失纵轴上限时忽略这一步之前的点")
+    parser.add_argument("--dev-metric", default = "loss", choices = sorted(DEV_LABELS), help = "验证损失的算法（见模块说明）")
+    parser.add_argument("--train-window", type = int, default = None, help = "训练损失按每这么多步一段取平均后再画")
     args = parser.parse_args()
     runs = {}
     for item in args.run:
         name, _, directory = item.partition("=")
-        data = load_run(directory = Path(directory))
+        data = load_run(directory = Path(directory), dev_metric = args.dev_metric)
         low = args.min_step if args.min_step is not None else float("-inf")
         high = args.max_step if args.max_step is not None else float("inf")
         data = {key: [(step, value) for step, value in points if low <= step <= high] for key, points in data.items()}
+        if args.train_window:
+            data["train"] = window_mean(points = data["train"], window = args.train_window)
         runs[name] = data
-    plot(runs = runs, out = args.out, title = args.title, ylim_from_step = args.ylim_from_step)
+    if args.train_window:
+        train_label = f"训练损失（每 {args.train_window:,} 步平均）"
+    else:
+        train_label = "训练损失（每 100 步平均）" if len(runs) == 1 else "训练损失"
+    plot(
+        runs = runs,
+        out = args.out,
+        title = args.title,
+        ylim_from_step = args.ylim_from_step,
+        train_label = train_label,
+        dev_label = DEV_LABELS[args.dev_metric],
+    )
     for name, data in runs.items():
         last_dev = data["dev"][-1] if data["dev"] else None
         print(f"{name}: 训练记录 {len(data['train'])} 行，验证 {len(data['dev'])} 次，最后的验证损失 {last_dev}")
