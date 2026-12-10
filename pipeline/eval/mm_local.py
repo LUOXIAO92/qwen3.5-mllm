@@ -54,14 +54,14 @@ PREP_RANK = {"belebele": -1, "videomme": 1, "dailyomni": 2, "worldsense": 3}
 # 每个模型每个评测集的 GPU 时间估计（分钟，含约 1 分钟的载入）：按 2026-12-11 冒烟测试（每项 6–24 条，RTX 5090）的生成用时
 # 与题数外推，长回答的尾部与视频的中长片段另留余量
 MINUTES = {
-    "mmmu": 15, "mmbench": 12, "ocrbench": 5, "mathvista": 12,
+    "mmmu": 15, "mmbench": 8, "ocrbench": 5, "mathvista": 12,
     "videomme": 210, "videomme_nothink": 60,
     "mmau": 4, "mmar": 4, "mmsu": 6, "vb_openbookqa": 5, "vb_mmsu": 12, "vb_ifeval": 5, "belebele": 15,
     "dailyomni": 40, "worldsense": 120,
 }
 METRIC = {
     "mmmu": "acc（validation）",
-    "mmbench": "CircularEval acc（dev v1.0）",
+    "mmbench": "CircularEval acc（dev v1.1）",
     "ocrbench": "答对题数 / 10",
     "mathvista": "acc（规则抽取）",
     "videomme": "acc（思考，全部题目为分母）",
@@ -837,6 +837,8 @@ def run_all(args, labels: list, benches: list, limit: int | None, process, log) 
         signal.signal(signum, on_signal)
     prompter = Prompter(model_dir = args.model_dir)
     models = {label: resolve_model(label = label, args = args) for label in labels}
+    # 启动时已经存在的导出目录可能是另一个同时运行的驱动程序在用（例如正式评测旁的冒烟测试），结束时只删除本次新导出的
+    existing = {label for label, model in models.items() if Path(model["export"]).exists()}
     failures = []
     # 评测集在外层、模型在内层：每做完一个评测集，两个模型的结果就可以比较
     pending = list(benches)
@@ -870,8 +872,10 @@ def run_all(args, labels: list, benches: list, limit: int | None, process, log) 
     if not args.keep_export:
         from pipeline.eval import mm_vllm
 
-        for model in models.values():
-            if Path(model["export"]).exists():
+        for label, model in models.items():
+            if label in existing:
+                log(f"{model['export']} 在启动时已经存在，保留（可能有其他驱动程序在用）")
+            elif Path(model["export"]).exists():
                 mm_vllm.remove_export(export_dir = model["export"], log = log)
     if process is not None and process.poll() is None:
         log("等后台准备进程结束")

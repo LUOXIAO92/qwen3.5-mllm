@@ -7,8 +7,8 @@
   presence_penalty 1.5），视频用模型卡视频评测的设置（思考模式，温度 1.0、top_p 0.95、top_k 20、presence_penalty
   1.5），每题一个固定种子；音频与音视频没有模型卡数值，贪心解码；
 - max_tokens：每题最多生成的 token 数；
-- requests(items)：每题的请求（content 为用户消息的内容列表：text / image / video / audio / av），MMBench 每题按选项
-  轮换展开成几条（CircularEval）；
+- requests(items)：每题的请求（content 为用户消息的内容列表：text / image / video / audio / av），MMBench 每题展开成
+  数据集自带的几个选项轮换版本（CircularEval）；
 - score(request, text)：一条请求的判定；summarize(records)：汇总（score 为主指标，百分数）。
 
 提示的写法与打分规则的出处见 pipeline/eval/mm_score.py 开头与各评测集的说明。
@@ -137,35 +137,34 @@ class MMMU(Bench):
 
 
 class MMBench(Bench):
-    """MMBench 英文 dev（lmms-lab 的镜像，v1.0 的 4,377 题；模型卡为 v1.1 dev）。提示按 VLMEvalKit 的 build_prompt，
-    最后一行用 Qwen3-VL 的 "Answer with the option letter only."。CircularEval：每题按选项轮换 n 次（n 为选项数），
-    全部答对才算对；抽取用 VLMEvalKit 的 can_infer，没有语言模型评判，抽不出的算错。"""
+    """MMBench 英文 dev v1.1（VLMEvalKit 的 MMBench_DEV_EN_V11.tsv，1,292 道原题、共 4,876 个版本，模型卡所用的版本）。
+    提示按 VLMEvalKit 的 build_prompt，最后一行用 Qwen3-VL 的 "Answer with the option letter only."。CircularEval：每题的
+    各个版本（原题与数据集自带的选项轮换，见 mm_prepare.prepare_mmbench）各一条请求，全部答对才算对；抽取用 VLMEvalKit
+    的 can_infer，没有语言模型评判，抽不出的算错。"""
+
+    version = "v1.1 dev（MMBench_DEV_EN_V11.tsv）"
 
     def requests(self, items):
         out = []
         for item in items:
-            keys = list(item["q"]["options"])
-            for shift in range(len(keys)):
-                rotated = {keys[index]: item["q"]["options"][keys[(index + shift) % len(keys)]] for index in range(len(keys))}
-                answer = keys[(keys.index(item["answer"]) - shift) % len(keys)]
+            for shift, variant in enumerate(item["q"]["circular"]):
                 out.append({
                     "rid": f"{item['id']}@{shift}",
                     "item": item,
                     "shift": shift,
-                    "options": rotated,
-                    "gold": answer,
-                    "content": self.content(item = item, options = rotated),
+                    "options": variant["options"],
+                    "gold": variant["answer"],
+                    "content": self.content(item = item, variant = variant),
                 })
         return out
 
-    def content(self, item, options = None):
-        q = item["q"]
-        options = options or q["options"]
+    def content(self, item, variant = None):
+        variant = variant or item["q"]["circular"][0]
         prompt = ""
-        if q["hint"] is not None:
-            prompt += f"Hint: {q['hint']}\n"
-        prompt += f"Question: {q['question']}\n"
-        prompt += "Options:\n" + "".join(f"{key}. {value}\n" for key, value in options.items())
+        if variant["hint"] is not None:
+            prompt += f"Hint: {variant['hint']}\n"
+        prompt += f"Question: {variant['question']}\n"
+        prompt += "Options:\n" + "".join(f"{key}. {value}\n" for key, value in variant["options"].items())
         prompt += "Answer with the option letter only."
         return image_parts(item = item) + [text_part(text = prompt)]
 
@@ -185,6 +184,7 @@ class MMBench(Bench):
         return {
             "score": accuracy(records = hits),
             "n": len(hits),
+            "version": self.version,
             "requests": len(records),
             "vanilla_acc": accuracy(records = vanilla),
             "unparsed": sum(record["pred"] is None for record in records),
@@ -517,6 +517,7 @@ BENCHES = {
 }
 # 评测集名称与准备目录（mm_prepare）的对应：VoiceBench 的三个子集共用一个准备目录，Video-MME 两种模式共用一个
 PREP_NAME = {
+    "mmbench": "mmbench_v11",
     "vb_openbookqa": "voicebench",
     "vb_mmsu": "voicebench",
     "vb_ifeval": "voicebench",

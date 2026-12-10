@@ -4,18 +4,23 @@
 
 - ScoreTest：各评测集的答案抽取与判定（MMMU 选择题与开放题、can_infer、OCRBench、MathVista、Video-MME、MMAU / MMAR 的
   string_match、MMSU 的两种分母、VoiceBench 模板、Belebele、Daily-Omni、WorldSense）。
-- BenchTest：提示的写法（音频、图片、视频、音视频各部分的顺序）、MMBench 的 CircularEval 展开与汇总、Belebele 按语言平均、
-  OCRBench 的 /10 尺度、Video-MME 的两种分母。
+- BenchTest：提示的写法（音频、图片、视频、音视频各部分的顺序）、MMBench v1.1 的 CircularEval 展开与汇总、Belebele 按语言
+  平均、OCRBench 的 /10 尺度、Video-MME 的两种分母。
+- PrepareTest：MMBench v1.1 的 TSV（轮换版本按 index % 1,000,000 归到原题、image 为 index 时取原题的图片、只把空字符串
+  当作缺失的选项、md5 核对）。
 - LocalTest：每类评测的多模态数量上限、请求种子与题目顺序无关、首步 logits 的比较、汇总表与模型卡列、模型标签的检查点路径、
   准备状态的判断与演习计划的顺序（评测集在外层）、
   vLLM 插件的入口点文件与容器的 PYTHONPATH。
 """
 
+import base64
+import io
 import json
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 from pipeline.eval import mm_bench, mm_local, mm_prepare, mm_score, mm_vllm
 
@@ -103,7 +108,13 @@ def image_item(item_id = "1", **q):
 class BenchTest(unittest.TestCase):
     def test_mmbench_circular(self):
         bench = mm_bench.BENCHES["mmbench"]
-        item = image_item(question = "Which?", hint = None, options = {"A": "x", "B": "y", "C": "z"})
+        self.assertEqual(mm_bench.prep_name(bench = "mmbench"), "mmbench_v11")
+        circular = [
+            {"index": "7", "question": "Which?", "hint": None, "options": {"A": "x", "B": "y", "C": "z"}, "answer": "B"},
+            {"index": "1000007", "question": "Which?", "hint": None, "options": {"A": "y", "B": "z", "C": "x"}, "answer": "A"},
+            {"index": "2000007", "question": "Which?", "hint": "H", "options": {"A": "z", "B": "x", "C": "y"}, "answer": "C"},
+        ]
+        item = image_item(item_id = "7", question = "Which?", circular = circular)
         item["answer"] = "B"
         requests = bench.requests(items = [item])
         self.assertEqual(len(requests), 3)
@@ -111,6 +122,7 @@ class BenchTest(unittest.TestCase):
         text = requests[1]["content"][-1]["text"]
         self.assertTrue(text.startswith("Question: Which?\nOptions:\nA. y\nB. z\nC. x\n"))
         self.assertTrue(text.endswith("Answer with the option letter only."))
+        self.assertTrue(requests[2]["content"][-1]["text"].startswith("Hint: H\nQuestion: Which?\n"))
         records = []
         for request, reply in zip(requests, ["B", request_letter(requests[1]), "A"]):
             record = mm_bench.record_of(bench = bench, request = request, text = reply, raw = reply)
@@ -119,6 +131,7 @@ class BenchTest(unittest.TestCase):
         self.assertEqual(summary["n"], 1)
         self.assertEqual(summary["score"], 0.0)
         self.assertEqual(summary["vanilla_acc"], 100.0)
+        self.assertIn("v1.1", summary["version"])
 
     def test_ocrbench_scale(self):
         bench = mm_bench.BENCHES["ocrbench"]
@@ -170,6 +183,46 @@ class BenchTest(unittest.TestCase):
 
 def request_letter(request):
     return request["gold"]
+
+
+def png_base64() -> str:
+    from PIL import Image
+
+    buffer = io.BytesIO()
+    Image.new(mode = "RGB", size = (40, 30), color = (200, 10, 10)).save(fp = buffer, format = "PNG")
+    return base64.b64encode(s = buffer.getvalue()).decode()
+
+
+class PrepareTest(unittest.TestCase):
+    def test_mmbench_tsv(self):
+        header = ["index", "question", "hint", "A", "B", "C", "D", "answer", "category", "image", "l2-category", "split"]
+        rows = [
+            ["1000003", "Q?", "", "None", "x", "", "", "A", "cat", "3", "l2", "dev"],
+            ["3", "Q?", "", "x", "None", "", "", "B", "cat", png_base64(), "l2", "dev"],
+            ["4", "R?", "a hint", "p", "q", "r", "s", "D", "cat", png_base64(), "l2", "dev"],
+        ]
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            source = root / "src"
+            source.mkdir()
+            tsv = source / mm_prepare.MMBENCH_TSV
+            tsv.write_text("\n".join("\t".join(row) for row in [header] + rows) + "\n", encoding = "utf-8")
+            with self.assertRaises(ValueError):
+                mm_prepare.prepare_mmbench(source = source, out_dir = root / "out")
+            import hashlib
+
+            digest = hashlib.md5(data = tsv.read_bytes(), usedforsecurity = False).hexdigest()
+            with mock.patch.object(target = mm_prepare, attribute = "MMBENCH_MD5", new = digest):
+                items = mm_prepare.prepare_mmbench(source = source, out_dir = root / "out")
+            self.assertEqual([item["id"] for item in items], ["3", "4"])
+            first = items[0]
+            self.assertEqual([variant["index"] for variant in first["q"]["circular"]], ["3", "1000003"])
+            self.assertEqual(first["q"]["circular"][0]["options"], {"A": "x", "B": "None"})
+            self.assertEqual(first["q"]["circular"][1]["answer"], "A")
+            self.assertIsNone(first["q"]["circular"][0]["hint"])
+            self.assertEqual(items[1]["q"]["circular"][0]["hint"], "a hint")
+            self.assertEqual(first["meta"], {"category": "cat", "l2_category": "l2", "versions": 2})
+            self.assertTrue(Path(first["media"]["images"][0]["path"]).exists())
 
 
 class LocalTest(unittest.TestCase):
