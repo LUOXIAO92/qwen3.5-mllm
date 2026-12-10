@@ -13,12 +13,15 @@ bench/summary.json（选择题与 IFEval）、sysprompt/summary.json（系统提
 
 - <前缀>-checkpoints.png：十幅，横轴为训练步数，每幅一个指标；参考模型（原始语言模型）画成水平虚线。
 - <前缀>-tradeoff.png：三幅，横轴为 FLEURS test 错误率，纵轴为与参考模型之差（百分点），各检查点按步数连线。
+- <前缀>-fleurs-test-by-lang.png：FLEURS test 各语言的错误率（字错误率或词错误率，基础规范化）随步数的变化，18 种语言各一幅。
+- <前缀>-ppl-by-lang.png：各语言 FLEURS 参考文本的每字困惑度（eval/<标签>/lm_ppl.json）随步数的变化，参考模型画成虚线。
 """
 
 import argparse
 import json
 from pathlib import Path
 
+from pipeline.eval.plot_error_bars import LANG_NAMES
 from pipeline.train.plot_curves import GRID, SERIES, SURFACE, TEXT_PRIMARY, TEXT_SECONDARY, style
 from pipeline.train.plot_replay_runs import step_axis
 
@@ -69,6 +72,7 @@ def load(eval_root: Path) -> dict:
     fleurs = read_json(path = eval_root / "summary" / "tables.json").get("fleurs_mean") or {}
     bench = read_json(path = eval_root / "bench" / "summary.json").get("results", {})
     sysprompt = read_json(path = eval_root / "sysprompt" / "summary.json").get("text", {})
+    by_lang = read_json(path = eval_root / "summary" / "tables.json").get("fleurs") or {}
     result = {}
     for label in set(runs) | set(fleurs) | set(bench) | set(sysprompt):
         run = runs.get(label, {})
@@ -85,20 +89,36 @@ def load(eval_root: Path) -> dict:
             "kl_replay": dig(run, "lm_kl", "replay", "ALL", "kl_mean_unweighted"),
             "kl_fleurs": dig(run, "lm_kl", "fleurs", "ALL", "kl_mean_unweighted"),
         }
+        values["fleurs_lang"] = {lang: percent(dig(by_lang, lang, label, "basic")) for lang in LANG_NAMES}
+        ppl = read_json(path = eval_root / "eval" / label / "lm_ppl.json")
+        values["ppl_lang"] = {lang: dig(ppl, lang, "char_ppl") for lang in LANG_NAMES}
         parts = [values[key] for key in ("mmlu_redux", "ceval", "mmmlu")]
         values["mcq_mean"] = None if None in parts else sum(parts) / len(parts)
         result[label] = values
     return result
 
 
-def series(data: dict, prefix: str, key: str) -> list:
-    """一个运行各步数检查点的 [(步数, 数值)]，按步数排序，没有这个指标的检查点不计。"""
+def series(data: dict, prefix: str, key: str, lang: str = None) -> list:
+    """一个运行各步数检查点的 [(步数, 数值)]，按步数排序，没有这个指标的检查点不计。给 lang 时取 key 下这种语言的值。"""
     points = []
     for label, values in data.items():
         name, _, step = label.partition("@")
-        if name == prefix and step.isdigit() and values.get(key) is not None:
-            points.append((int(step), values[key]))
+        value = values.get(key)
+        if lang is not None:
+            value = (value or {}).get(lang)
+        if name == prefix and step.isdigit() and value is not None:
+            points.append((int(step), value))
     return sorted(points)
+
+
+def lang_metrics(eval_root: Path) -> dict:
+    """{语言: "CER" 或 "WER"}：取任一个有 FLEURS 结果的检查点中记下的指标。"""
+    for path in sorted((eval_root / "eval").glob("*/fleurs/summary.json")):
+        summary = read_json(path = path)
+        found = {lang: dig(summary, lang, "basic", "metric") for lang in LANG_NAMES}
+        if all(found.values()):
+            return {lang: metric.upper() for lang, metric in found.items()}
+    return {}
 
 
 def label_ends(axis, ends: list, fmt: str) -> None:
@@ -260,6 +280,77 @@ def plot_tradeoff(data: dict, runs: list, out: Path) -> None:
     plt.close(figure)
 
 
+def plot_by_lang(data: dict, runs: list, key: str, title: str, ylabel: str, fmt: str, metrics: dict, out: Path) -> None:
+    """key 为 fleurs_lang（各语言错误率）或 ppl_lang（各语言每字困惑度）：18 种语言各一幅，纵轴各自缩放。"""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    langs = [lang for lang in LANG_NAMES if any(series(data = data, prefix = prefix, key = key, lang = lang) for _, prefix in runs)]
+    columns = 6
+    rows = (len(langs) + columns - 1) // columns
+    figure, axes = plt.subplots(nrows = rows, ncols = columns, figsize = (21, 3.2 * rows + 0.9), sharex = True, facecolor = SURFACE)
+    last = max(step for _, prefix in runs for lang in langs for step, _ in series(data = data, prefix = prefix, key = key, lang = lang))
+    for axis, lang in zip(axes.flat, langs):
+        style(axis = axis, ylabel = "")
+        suffix = f", {metrics[lang]}" if key == "fleurs_lang" and lang in metrics else ""
+        axis.set_title(f"{LANG_NAMES[lang]} ({lang}){suffix}", loc = "left", color = TEXT_PRIMARY, fontsize = 10)
+        reference = dig(data, REF, key, lang)
+        if reference is not None:
+            axis.axhline(y = reference, color = TEXT_SECONDARY, linewidth = 1.1, linestyle = (0, (4, 3)), label = "Reference model (original LM)")
+        ends = []
+        for index, (name, prefix) in enumerate(runs):
+            points = series(data = data, prefix = prefix, key = key, lang = lang)
+            if not points:
+                continue
+            axis.plot(
+                [step for step, _ in points],
+                [value for _, value in points],
+                color = SERIES[index],
+                linewidth = 1.7,
+                marker = "o",
+                markersize = 3.5,
+                markeredgecolor = SURFACE,
+                markeredgewidth = 0.8,
+                label = name,
+            )
+            ends.append((points[-1][0], points[-1][1], name.split(" (")[0].replace("LM peak LR ", "")))
+        axis.set_xlim(left = 0, right = last * 1.5)
+        axis.tick_params(labelsize = 8)
+        step_axis(axis = axis, bins = 4)
+        low, high = axis.get_ylim()
+        axis.set_ylim(bottom = low - 0.06 * (high - low), top = high + 0.06 * (high - low))
+        label_ends(axis = axis, ends = ends, fmt = fmt)
+    for axis in list(axes.flat)[len(langs):]:
+        axis.set_visible(False)
+    for axis in axes[-1]:
+        axis.set_xlabel("Training step", color = TEXT_SECONDARY, fontsize = 9)
+    for row in axes:
+        row[0].set_ylabel(ylabel, color = TEXT_SECONDARY, fontsize = 9)
+    figure.suptitle(title, x = 0.01, ha = "left", color = TEXT_PRIMARY, fontsize = 13)
+    handles, labels = [], []
+    for axis in axes.flat:
+        for handle, label in zip(*axis.get_legend_handles_labels()):
+            if label not in labels:
+                handles.append(handle)
+                labels.append(label)
+    order = sorted(range(len(labels)), key = lambda index: labels[index].startswith("Reference"))
+    figure.legend(
+        [handles[index] for index in order],
+        [labels[index] for index in order],
+        loc = "upper right",
+        ncols = len(labels),
+        frameon = False,
+        fontsize = 10,
+        labelcolor = TEXT_PRIMARY,
+    )
+    figure.tight_layout(rect = (0, 0, 1, 0.94))
+    out.parent.mkdir(parents = True, exist_ok = True)
+    figure.savefig(out, dpi = 120, facecolor = SURFACE)
+    plt.close(figure)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description = "画各步数检查点的评测指标随步数的变化与错误率、遗忘的取舍")
     parser.add_argument("--eval-root", required = True, type = Path, help = "c71_local 的输出目录（含 summary/、bench/、sysprompt/）")
@@ -271,6 +362,26 @@ def main() -> None:
     prefix = args.out_prefix
     plot_checkpoints(data = data, runs = runs, out = prefix.with_name(prefix.name + "-checkpoints.png"))
     plot_tradeoff(data = data, runs = runs, out = prefix.with_name(prefix.name + "-tradeoff.png"))
+    plot_by_lang(
+        data = data,
+        runs = runs,
+        key = "fleurs_lang",
+        title = "FLEURS test error rate by language (CER for zh, ja, ko, th; WER for the others; basic normalization)",
+        ylabel = "Error rate, %",
+        fmt = ".1f",
+        metrics = lang_metrics(eval_root = args.eval_root),
+        out = prefix.with_name(prefix.name + "-fleurs-test-by-lang.png"),
+    )
+    plot_by_lang(
+        data = data,
+        runs = runs,
+        key = "ppl_lang",
+        title = "Character perplexity of FLEURS test text by language (text only; dashed line: reference model)",
+        ylabel = "Perplexity",
+        fmt = ".2f",
+        metrics = {},
+        out = prefix.with_name(prefix.name + "-ppl-by-lang.png"),
+    )
     for name, run in runs:
         steps = series(data = data, prefix = run, key = "kl_replay")
         print(f"{name}：{len(steps)} 个检查点有 KL散度，{len(series(data = data, prefix = run, key = 'fleurs'))} 个有 FLEURS test")
