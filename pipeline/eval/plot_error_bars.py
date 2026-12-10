@@ -1,7 +1,7 @@
 """把 FLEURS test 各语言的错误率画成分组柱状图（需要 matplotlib；在单独的画图环境 envs/plot 中运行）。
 
 读取 pipeline.eval.report 写出的 tables.json（fleurs 下按「语言 → 模型 → 指标」存每种语言的错误率，fleurs_mean 下是 18 种语言的
-平均）。每种语言一组柱子，每个模型一根，颜色按 --model 的顺序固定；最后一组是平均，平均值写在图例里。
+平均）。每种语言一组柱子，每个模型一根，颜色按 --model 的顺序固定；最后一组是平均，平均值写在图例里。图中文字（标题、坐标轴、图例、语言名）都用英语。
 
 用法::
 
@@ -30,31 +30,31 @@ MODEL_COLORS = {
 FALLBACK = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948"]
 
 LANG_NAMES = {
-    "zh": "中文",
-    "en": "英语",
-    "ja": "日语",
-    "ko": "韩语",
-    "de": "德语",
-    "fr": "法语",
-    "ru": "俄语",
-    "pt": "葡萄牙语",
-    "es": "西班牙语",
-    "it": "意大利语",
-    "id": "印尼语",
-    "ms": "马来语",
-    "th": "泰语",
-    "vi": "越南语",
-    "fil": "菲律宾语",
-    "ar": "阿拉伯语",
-    "tr": "土耳其语",
-    "fa": "波斯语",
+    "zh": "Chinese",
+    "en": "English",
+    "ja": "Japanese",
+    "ko": "Korean",
+    "de": "German",
+    "fr": "French",
+    "ru": "Russian",
+    "pt": "Portuguese",
+    "es": "Spanish",
+    "it": "Italian",
+    "id": "Indonesian",
+    "ms": "Malay",
+    "th": "Thai",
+    "vi": "Vietnamese",
+    "fil": "Filipino",
+    "ar": "Arabic",
+    "tr": "Turkish",
+    "fa": "Persian",
 }
 
 METRIC_LABELS = {
-    "numeric": "错误率（%，数词统一）",
-    "basic": "错误率（%，基础规范化）",
-    "stripped": "错误率（%，去括注）",
-    "numeric_no_runaway": "错误率（%，数词统一，去掉解码失控的句子）",
+    "numeric": "Error rate (%, numbers normalized)",
+    "basic": "Error rate (%, basic normalization)",
+    "stripped": "Error rate (%, bracketed notes removed)",
+    "numeric_no_runaway": "Error rate (%, numbers normalized, runaway outputs removed)",
 }
 
 
@@ -67,7 +67,7 @@ def plot(tables: dict, models: list, metric: str, out: Path, title: str) -> None
     plt.rcParams["font.family"] = ["Noto Sans CJK SC", "DejaVu Sans"]
     langs = list(tables["fleurs"])
     groups = langs + ["mean"]
-    labels = [f"{LANG_NAMES.get(lang, lang)}\n{lang}" for lang in langs] + ["平均"]
+    labels = [f"{LANG_NAMES.get(lang, lang)}\n{lang}" for lang in langs] + ["Mean"]
     width = 0.8 / len(models)
     figure, axis = plt.subplots(figsize = (15, 6.2), facecolor = SURFACE)
     axis.set_facecolor(SURFACE)
@@ -85,7 +85,7 @@ def plot(tables: dict, models: list, metric: str, out: Path, title: str) -> None
             color = color,
             edgecolor = SURFACE,
             linewidth = 1.0,
-            label = f"{label}（平均 {values[-1]:.1f}%）",
+            label = f"{label} (mean {values[-1]:.1f}%)",
             zorder = 2,
         )
     # 平均一组与各语言之间画一条分隔线
@@ -116,7 +116,7 @@ def main() -> None:
     parser.add_argument("--model", action = "append", required = True, help = "图例名=tables.json 中的模型键，可重复，按柱子顺序")
     parser.add_argument("--metric", default = "numeric", choices = sorted(METRIC_LABELS))
     parser.add_argument("--out", required = True, type = Path)
-    parser.add_argument("--title", default = "FLEURS test 各语言错误率")
+    parser.add_argument("--title", default = "FLEURS test error rate by language")
     args = parser.parse_args()
     tables = json.loads(s = args.tables.read_text(encoding = "utf-8"))
     models = [tuple(item.split(sep = "=", maxsplit = 1)) for item in args.model]

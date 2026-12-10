@@ -19,6 +19,8 @@ eval_log.jsonl（每 --eval-every 步一行：FLEURS dev 上的总体损失与�
 --dev-metric 选验证损失的算法：loss（默认）是把 FLEURS dev 所有 token 放在一起的平均交叉熵；lang_mean_loss 先在每种语言内平均、
 再对 18 种语言取平均，与结果文件（results/）中的验证损失相同。--train-window N 把训练损失按每 N 步一段取平均后再画，
 曲线更平滑（训练日志本身每 --log-every 步一行）。
+
+图中文字（标题、坐标轴、图例、注释）都用英语。
 """
 
 import argparse
@@ -41,8 +43,8 @@ def read_jsonl(path: Path) -> list:
 
 
 DEV_LABELS = {
-    "loss": "验证损失（FLEURS dev）",
-    "lang_mean_loss": "验证损失（FLEURS dev，各语言平均）",
+    "loss": "Validation loss (FLEURS dev)",
+    "lang_mean_loss": "Validation loss\n(FLEURS dev, mean over languages)",
 }
 
 
@@ -106,14 +108,14 @@ def loss_top(series: list, start: float = None) -> float:
     return max(values) * 1.15
 
 
-def clip_note(axis, series: list, top: float, what: str = "训练损失") -> None:
+def clip_note(axis, series: list, top: float, what: str = "training loss") -> None:
     """损失有超出纵轴的部分时，在左上角注明被截掉的步数范围和起始值。"""
     above = [(step, value) for points in series for step, value in points if value > top]
     if above:
         axis.text(
             x = 0.01,
             y = 0.98,
-            s = f"纵轴截至 {top:.2f}：前 {max(step for step, _ in above):,} 步的{what}（最高 {max(value for _, value in above):.2f}）超出范围",
+            s = f"y-axis capped at {top:.2f}: {what} up to step {max(step for step, _ in above):,} (max {max(value for _, value in above):.2f}) is off the chart",
             transform = axis.transAxes,
             va = "top",
             fontsize = 8.5,
@@ -126,7 +128,7 @@ def plot(
     out: Path,
     title: str,
     ylim_from_step: int = None,
-    train_label: str = "训练损失（每 100 步平均）",
+    train_label: str = "Training loss (mean per 100 steps)",
     dev_label: str = DEV_LABELS["loss"],
 ) -> None:
     import matplotlib
@@ -152,15 +154,15 @@ def plot(
         loss_axis, lr_axis = axes
         loss_axis.plot(*zip(*data["train"]), color = SERIES[0], linewidth = 1.2, label = train_label)
         loss_axis.plot(*zip(*data["dev"]), color = SERIES[1], linewidth = 2, marker = "o", markersize = 4.5, label = dev_label)
-        end_label(axis = loss_axis, points = data["train"], text = "训练", color = SERIES[0], offset = -8)
-        end_label(axis = loss_axis, points = data["dev"], text = "验证", color = SERIES[1], offset = 8)
-        style(axis = loss_axis, ylabel = "每 token 交叉熵")
+        end_label(axis = loss_axis, points = data["train"], text = "train", color = SERIES[0], offset = -8)
+        end_label(axis = loss_axis, points = data["dev"], text = "dev", color = SERIES[1], offset = 8)
+        style(axis = loss_axis, ylabel = "Cross-entropy per token")
         top = loss_top(series = [data["train"], data["dev"]], start = ylim_from_step)
         loss_axis.set_ylim(bottom = min(value for _, value in data["train"] + data["dev"]) * 0.9, top = top)
         clip_note(axis = loss_axis, series = [data["train"]], top = top)
         loss_axis.legend(loc = "upper right", frameon = False, fontsize = 9, labelcolor = TEXT_PRIMARY)
         lr_axis.plot(*zip(*data["lr"]), color = TEXT_SECONDARY, linewidth = 1.5)
-        style(axis = lr_axis, ylabel = "学习率")
+        style(axis = lr_axis, ylabel = "Learning rate")
     else:
         train_axis, dev_axis, lr_axis = axes
         for index, (name, data) in enumerate(runs.items()):
@@ -185,12 +187,12 @@ def plot(
             # 只在有验证损失超出上限时才截纵轴，其余情况沿用自动范围
             if max(value for points in devs for _, value in points) > top:
                 dev_axis.set_ylim(bottom = min(value for points in devs for _, value in points) * 0.95, top = top)
-                clip_note(axis = dev_axis, series = devs, top = top, what = "验证损失")
+                clip_note(axis = dev_axis, series = devs, top = top, what = "validation loss")
         style(axis = dev_axis, ylabel = dev_label)
-        style(axis = lr_axis, ylabel = "学习率")
+        style(axis = lr_axis, ylabel = "Learning rate")
         train_axis.legend(loc = "upper right", frameon = False, fontsize = 9, labelcolor = TEXT_PRIMARY)
     lr_axis.xaxis.set_major_formatter(steps_fmt)
-    lr_axis.set_xlabel("训练步数", color = TEXT_SECONDARY, fontsize = 10)
+    lr_axis.set_xlabel("Training step", color = TEXT_SECONDARY, fontsize = 10)
     figure.suptitle(title, x = 0.06, ha = "left", color = TEXT_PRIMARY, fontsize = 13)
     figure.tight_layout()
     out.parent.mkdir(parents = True, exist_ok = True)
@@ -201,7 +203,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description = "画训练损失与验证损失曲线")
     parser.add_argument("--run", action = "append", required = True, help = "名称=训练输出目录，可重复")
     parser.add_argument("--out", required = True, type = Path)
-    parser.add_argument("--title", default = "训练损失与验证损失")
+    parser.add_argument("--title", default = "Training and validation loss")
     parser.add_argument("--min-step", type = int, default = None, help = "从这一步开始画")
     parser.add_argument("--max-step", type = int, default = None, help = "只画到这一步")
     parser.add_argument("--ylim-from-step", type = int, default = None, help = "计算损失纵轴上限时忽略这一步之前的点")
@@ -219,9 +221,9 @@ def main() -> None:
             data["train"] = window_mean(points = data["train"], window = args.train_window)
         runs[name] = data
     if args.train_window:
-        train_label = f"训练损失（每 {args.train_window:,} 步平均）"
+        train_label = f"Training loss\n(mean per {args.train_window:,} steps)"
     else:
-        train_label = "训练损失（每 100 步平均）" if len(runs) == 1 else "训练损失"
+        train_label = "Training loss (mean per 100 steps)" if len(runs) == 1 else "Training loss"
     plot(
         runs = runs,
         out = args.out,
