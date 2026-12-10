@@ -169,6 +169,13 @@ class PlanTest(unittest.TestCase):
                 self.assertEqual(command[command.index("--attn-implementation") + 1], "flash_attention_2")
         self.assertIn("ref", {entry["label"] for entry in plan if entry["item"] == "think"})
 
+    def test_items_filter(self):
+        # --items lm_kl：每个运行只有 lm_kl 一项，参考模型没有 lm_kl，计划中不出现
+        paths = dict(self.paths, items = {"lm_kl"})
+        plan = c71_local.build_plan(runs = self.runs, keys = list(c_runs.RUNS), paths = paths)
+        self.assertEqual([(entry["label"], entry["item"]) for entry in plan], [("c0", "lm_kl"), ("c-mix", "lm_kl")])
+        self.assertEqual(plan[0]["command"][2], "pipeline.eval.lm_kl")
+
     def test_think_attention_and_estimates(self):
         fa2 = c71_local.build_plan(runs = self.runs, keys = list(c_runs.RUNS), paths = self.paths)
         self.paths["think_attention"] = "sdpa"
@@ -505,6 +512,31 @@ class MainTest(unittest.TestCase):
             summary = (Path(tmp) / "out" / "summary" / "summary.md").read_text(encoding = "utf-8")
             self.assertIn("| c-cont_chat |", summary)
             self.assertIn("## 与 C0 的比较", summary)
+
+    def test_summary_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            argv = write_inputs(root = tmp)
+            runs_root = Path(tmp) / "runs-on-f"
+            argv += ["--runs-root", str(runs_root)]
+            write_run(root = runs_root, key = "c0")
+            write_run(root = runs_root, key = "c-mix")
+            calls_path = Path(tmp) / "bin" / "calls.txt"
+            self.assertEqual(c71_local.main(argv = argv + ["--items", "lm_ppl"]), 3)
+            self.assertEqual([module for module, _ in read_calls(path = calls_path)], ["pipeline.eval.lm_ppl"] * 3)
+            # --summary-only：不调用任何评测，不改 status.json，只重写 summary/
+            calls_path.write_text("")
+            status = (Path(tmp) / "out" / "status.json").read_text(encoding = "utf-8")
+            (Path(tmp) / "out" / "summary" / "summary.md").unlink()
+            self.assertEqual(c71_local.main(argv = argv + ["--summary-only"]), 0)
+            self.assertEqual(read_calls(path = calls_path), [])
+            self.assertEqual((Path(tmp) / "out" / "status.json").read_text(encoding = "utf-8"), status)
+            self.assertIn("| c-mix |", (Path(tmp) / "out" / "summary" / "summary.md").read_text(encoding = "utf-8"))
+
+    def test_unknown_item_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            argv = write_inputs(root = tmp)
+            with self.assertRaises(SystemExit):
+                c71_local.parse_args(argv = argv + ["--items", "lm_kl,bogus"])
 
     def test_smoke_decides_sdpa(self):
         """冒烟比较的结论是 sdpa、或比较本身失败时，全部思考检查都用 sdpa；失败的比较下次重新做。"""

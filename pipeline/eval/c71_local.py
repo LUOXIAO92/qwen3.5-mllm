@@ -51,6 +51,8 @@ C71_RUNS_ROOT，再没有时为 <工作目录>/data/T71c/runs）。用户把运�
 status.json 的 results 中，接着做下一项；重新运行驱动程序只重做缺少结果的项目。单项超过估计时间的 --timeout-factor 倍
 （至少 30 分钟）视为超时，结束它的进程组。
 
+只做部分项目与只重写汇总（#80）：--items 只做列出的几种项目（例如 --items lm_kl 给已有其他结果的检查点补 KL散度），汇总仍按 --runs 的全部运行写，所以 --runs 只列这次要做的运行时，summary/ 只含这些运行；之后用 --summary-only 按完整的 --runs 重写一遍 summary/（不做评测、不占用 GPU）。
+
 GPU：每一项开始前持有 <工作目录>/gpu.lock（与 flock 命令同一种锁，fcntl.flock），子进程结束后释放；拿锁之前和之后都看
 nvidia-smi 的已用显存，超过 --busy-mib（默认 3,000 MiB，例如 Windows 上的 ComfyUI 还开着）就等 5 分钟再看，不结束别人的
 进程。子进程在单独的进程组中运行，结束后（包括超时、驱动程序收到 SIGTERM 或 SIGINT 时）整组结束，不留 GPU 进程。
@@ -530,9 +532,13 @@ def label_items(label, run, paths):
         load_minutes = 0.0 if run is None else LM_LOAD_MINUTES,
         vllm_args = vllm_args if engine == "vllm" else None,
     )
-    if engine == "vllm" and run is not None and localized:
-        # 运行的语言模型在第一项评测时导出，后面的项目共用
-        localized[0]["minutes"] += VLLM_EXPORT_MINUTES + LM_LOAD_MINUTES
+    if paths.get("items"):
+        # --items：只做这几种项目（例如只给已有其他结果的检查点补 lm_kl）
+        localized = [entry for entry in localized if entry["item"] in paths["items"]]
+    exported = [entry for entry in localized if entry["item"] not in HF_ONLY_ITEMS]
+    if engine == "vllm" and run is not None and exported:
+        # 运行的语言模型在第一项用 vLLM 的评测时导出，后面的项目共用
+        exported[0]["minutes"] += VLLM_EXPORT_MINUTES + LM_LOAD_MINUTES
     for entry in localized:
         entry["label"] = label
         entry["log"] = out / f"{entry['item']}.log"
@@ -1312,6 +1318,7 @@ def resolve_paths(args):
         # 思考检查的注意力实现，main 或 dry_run 按冒烟比较或 --think-attention 填入
         "think_attention": None,
         "engine": args.engine,
+        "items": set(args.items.split(",")) if args.items else None,
         "ref_lm": Path(args.ref_lm) if args.ref_lm else work / "data" / "T70" / "ref-lm",
         "vllm_image": args.vllm_image,
         "vllm_export_root": Path(args.vllm_export_root) if args.vllm_export_root else work / "tmp" / "T71c" / "vllm-lm",
@@ -1381,6 +1388,16 @@ def parse_args(argv = None):
         default = 3.0,
         help = "单项超过估计用时的这么多倍（至少 30 分钟）时结束它",
     )
+    parser.add_argument(
+        "--items",
+        default = None,
+        help = f"逗号分隔，只做这几种评测项目（{'、'.join(ITEM_ORDER)}），默认全部；汇总仍按 --runs 的全部运行写",
+    )
+    parser.add_argument(
+        "--summary-only",
+        action = "store_true",
+        help = "不做任何评测，只按 --runs 重写 summary/（含 report 的 FLEURS 表格），不占用 GPU",
+    )
     parser.add_argument("--dry-run", action = "store_true", help = "只检查输入、列出计划与时间估计")
     args = parser.parse_args(args = argv)
     keys, problems = check_keys(keys = [key for key in args.runs.split(",") if key])
@@ -1388,6 +1405,10 @@ def parse_args(argv = None):
         parser.error("；".join(problems))
     if not args.dataset and not args.replay_dir:
         parser.error("需要 --dataset（或环境变量 DATASET）或 --replay-dir")
+    if args.items:
+        unknown = sorted(set(args.items.split(",")) - set(ITEM_ORDER))
+        if unknown:
+            parser.error(f"--items 中有未知的项目：{unknown}（可用：{', '.join(ITEM_ORDER)}）")
     if args.order is None:
         args.order = "run" if args.engine == "vllm" else "item"
     args.keys = keys
@@ -1410,6 +1431,17 @@ def main(argv = None):
             notes = notes,
         )
     paths["out_dir"].mkdir(parents = True, exist_ok = True)
+    if args.summary_only:
+        # 只重写汇总：不拿 GPU 锁、不改 status.json（另一个驱动程序可能正在用同一个输出目录评测）
+        write_summary(
+            paths = paths,
+            runs = discover_runs(runs_root = paths["runs_root"], keys = keys),
+            keys = keys,
+            with_report = True,
+            log = lambda text: print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {text}", flush = True),
+        )
+        print(f"汇总已写到 {paths['out_dir'] / 'summary'}", flush = True)
+        return 0
     driver = Driver(paths = paths, busy_mib = args.busy_mib, timeout_factor = args.timeout_factor)
 
     def on_signal(signum, frame):
@@ -1494,6 +1526,10 @@ def main(argv = None):
         if paths["engine"] == "vllm":
             paths["think_attention"] = c_runs.THINK_ATTENTION
             driver.set_status(think_attention = {"use": "vllm", "reason": "--engine vllm：注意力由 vLLM 选择"})
+            return
+        if paths.get("items") and "think" not in paths["items"]:
+            # --items 不含思考检查时不需要决定注意力实现，也不做冒烟比较
+            paths["think_attention"] = c_runs.THINK_ATTENTION
             return
         decided = planned_think_attention(requested = args.think_attention, paths = paths)
         if decided is None:
