@@ -837,6 +837,8 @@ def run_all(args, labels: list, benches: list, limit: int | None, process, log) 
         signal.signal(signum, on_signal)
     prompter = Prompter(model_dir = args.model_dir)
     models = {label: resolve_model(label = label, args = args) for label in labels}
+    # 启动时已经存在的导出目录可能是另一个同时运行的驱动程序在用（例如正式评测旁的冒烟测试），结束时只删除本次新导出的
+    existing = {label for label, model in models.items() if Path(model["export"]).exists()}
     failures = []
     # 评测集在外层、模型在内层：每做完一个评测集，两个模型的结果就可以比较
     pending = list(benches)
@@ -870,8 +872,10 @@ def run_all(args, labels: list, benches: list, limit: int | None, process, log) 
     if not args.keep_export:
         from pipeline.eval import mm_vllm
 
-        for model in models.values():
-            if Path(model["export"]).exists():
+        for label, model in models.items():
+            if label in existing:
+                log(f"{model['export']} 在启动时已经存在，保留（可能有其他驱动程序在用）")
+            elif Path(model["export"]).exists():
                 mm_vllm.remove_export(export_dir = model["export"], log = log)
     if process is not None and process.poll() is None:
         log("等后台准备进程结束")
