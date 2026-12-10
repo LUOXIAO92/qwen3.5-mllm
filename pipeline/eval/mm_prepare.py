@@ -2,7 +2,7 @@
 音频整理成推理用的文件（pipeline/eval/mm_media.py），每个评测集写一份 items.jsonl。只用 CPU，两个模型共用。
 
     python -m pipeline.eval.mm_prepare --data-root <评测集镜像目录> --prep-root <准备目录> --raw-root <解压目录> \\
-        --benches mmmu,mmbench,... [--workers 12]
+        --benches mmmu,mmbench_v11,... [--workers 12]
 
 每个评测集的输出在 <准备目录>/<评测集>/：items.jsonl（每行一道题：id、媒体文件、题目字段、答案、分类）、媒体文件、
 done.json（写完的标记，有它时跳过）。压缩包（视频、MMAR 的音频）解压到 <解压目录>/<评测集>/，用完删除。
@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import argparse
 import ast
+import base64
+import csv
 import io
 import json
 import os
@@ -38,7 +40,8 @@ MODEL_DIR = Path(__file__).resolve().parents[2] / "qwen3.5-2b-mllm"
 # 评测集镜像中的目录名（<组织>__<名称>）
 SOURCES = {
     "mmmu": "MMMU__MMMU",
-    "mmbench": "lmms-lab__MMBench_EN",
+    # VLMEvalKit 的 MMBench_DEV_EN_V11.tsv（URL 与 md5 见 prepare_mmbench）
+    "mmbench_v11": "opencompass__MMBench_DEV_EN_V11",
     "ocrbench": "echo840__OCRBench",
     "mathvista": "AI4Math__MathVista",
     "videomme": "lmms-lab__Video-MME",
@@ -143,25 +146,74 @@ def prepare_mmmu(source: Path, out_dir: Path, **_) -> list:
     return items
 
 
+MMBENCH_TSV = "MMBench_DEV_EN_V11.tsv"
+# VLMEvalKit vlmeval/dataset/image_mcq.py 中登记的 MMBench_DEV_EN_V11 的 md5（URL 为
+# https://opencompass.openxlab.space/utils/benchmarks/MMBench/MMBench_DEV_EN_V11.tsv）
+MMBENCH_MD5 = "30c05be8f2f347a50be25aa067248184"
+CIRCULAR_STRIDE = 1_000_000
+
+
+def tsv_rows(path: Path) -> list:
+    """读 VLMEvalKit 的 TSV，每行一个字典（值都是字符串）。VLMEvalKit 用 pandas 读（keep_default_na = False、
+    na_values = [""]），只有空字符串算缺失，这里同样只把空字符串当作缺失。"""
+    csv.field_size_limit(sys.maxsize)
+    with open(file = path, newline = "", encoding = "utf-8") as handle:
+        return list(csv.DictReader(handle, delimiter = "\t"))
+
+
 def prepare_mmbench(source: Path, out_dir: Path, **_) -> list:
-    """MMBench 英文 dev（lmms-lab 的镜像，4,377 题）。选项 A–D 中值为 nan / 空的不算选项。"""
-    path = next((source / "data").glob(pattern = "dev-*.parquet"))
+    """MMBench 英文 dev v1.1（VLMEvalKit 的 MMBench_DEV_EN_V11.tsv，4,876 行，模型卡所用的版本）。
+
+    TSV 已经含有 CircularEval 的各个轮换版本：index 小于 1,000,000 的 1,292 行是原题，index 为「原题 index + k × 1,000,000」
+    的行是同一题选项轮换后的版本（答案字母随之改变），这些行的 image 字段只写原题的 index（VLMEvalKit 载入时按 index 换成
+    那一行的图片）。这里每道原题写一条，它和各个轮换版本按 index 排序放进 q.circular（每个版本的题目、提示、选项与答案），
+    VLMEvalKit 的 CircularEval 同样按 index % 1,000,000 分组。选项 A–D 只把空字符串当作缺失（与 VLMEvalKit 的读法相同）。"""
+    import hashlib
+
+    path = Path(source) / MMBENCH_TSV
+    digest = hashlib.md5(data = path.read_bytes(), usedforsecurity = False).hexdigest()
+    if digest != MMBENCH_MD5:
+        raise ValueError(f"{path} 的 md5 为 {digest}，与 VLMEvalKit 登记的 {MMBENCH_MD5} 不同")
+    rows = tsv_rows(path = path)
+    images = {row["index"]: row["image"] for row in rows}
+    groups = {}
+    for row in rows:
+        groups.setdefault(int(row["index"]) % CIRCULAR_STRIDE, []).append(row)
     items = []
-    for row in parquet_rows(path = path):
-        options = {}
-        for letter in "ABCD":
-            value = row.get(letter)
-            if value is not None and str(value).strip() and str(value) != "nan":
-                options[letter] = str(value)
-        hint = row.get("hint")
-        hint = None if hint is None or str(hint) in ("", "nan") else str(hint)
-        image = mm_media.prepare_image(image = open_image(data = row["image"]), out_path = out_dir / "img" / f"{row['index']}.png")
+    for base in sorted(groups):
+        variants = sorted(groups[base], key = lambda row: int(row["index"]))
+        if int(variants[0]["index"]) != base:
+            raise ValueError(f"MMBench 第 {base} 组没有原题（index < {CIRCULAR_STRIDE}）")
+        encoded = {}
+        for row in variants:
+            image = row["image"]
+            # 与 VLMEvalKit ImageBaseDataset 相同：不超过 64 个字符的 image 是另一行的 index
+            if len(image) <= 64:
+                image = images[image]
+            encoded[image] = row["index"]
+        if len(encoded) != 1:
+            raise ValueError(f"MMBench 第 {base} 组的轮换版本用了不同的图片：{sorted(encoded.values())}")
+        data = {"bytes": base64.b64decode(s = next(iter(encoded)))}
+        image = mm_media.prepare_image(image = open_image(data = data), out_path = out_dir / "img" / f"{base}.png")
+        circular = []
+        for row in variants:
+            options = {letter: row[letter] for letter in "ABCD" if row.get(letter, "") != ""}
+            if row["answer"] not in options:
+                raise ValueError(f"MMBench index {row['index']} 的答案 {row['answer']} 不在选项 {sorted(options)} 中")
+            circular.append({
+                "index": row["index"],
+                "question": row["question"],
+                "hint": row["hint"] if row.get("hint", "") != "" else None,
+                "options": options,
+                "answer": row["answer"],
+            })
+        first = variants[0]
         items.append({
-            "id": str(row["index"]),
+            "id": str(base),
             "media": {"images": [image]},
-            "q": {"question": row["question"], "hint": hint, "options": options},
-            "answer": row["answer"],
-            "meta": {"category": row["category"], "l2_category": row["l2-category"], "source": row["source"]},
+            "q": {"question": first["question"], "circular": circular},
+            "answer": first["answer"],
+            "meta": {"category": first["category"], "l2_category": first["l2-category"], "versions": len(circular)},
         })
     return items
 
@@ -666,7 +718,7 @@ def prepare_worldsense(source: Path, out_dir: Path, raw_dir: Path, workers: int,
 
 PREPARERS = {
     "mmmu": prepare_mmmu,
-    "mmbench": prepare_mmbench,
+    "mmbench_v11": prepare_mmbench,
     "ocrbench": prepare_ocrbench,
     "mathvista": prepare_mathvista,
     "videomme": prepare_videomme,

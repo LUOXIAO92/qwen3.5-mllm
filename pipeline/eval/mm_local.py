@@ -54,14 +54,14 @@ PREP_RANK = {"belebele": -1, "videomme": 1, "dailyomni": 2, "worldsense": 3}
 # 每个模型每个评测集的 GPU 时间估计（分钟，含约 1 分钟的载入）：按 2026-12-11 冒烟测试（每项 6–24 条，RTX 5090）的生成用时
 # 与题数外推，长回答的尾部与视频的中长片段另留余量
 MINUTES = {
-    "mmmu": 15, "mmbench": 12, "ocrbench": 5, "mathvista": 12,
+    "mmmu": 15, "mmbench": 8, "ocrbench": 5, "mathvista": 12,
     "videomme": 210, "videomme_nothink": 60,
     "mmau": 4, "mmar": 4, "mmsu": 6, "vb_openbookqa": 5, "vb_mmsu": 12, "vb_ifeval": 5, "belebele": 15,
     "dailyomni": 40, "worldsense": 120,
 }
 METRIC = {
     "mmmu": "acc（validation）",
-    "mmbench": "CircularEval acc（dev v1.0）",
+    "mmbench": "CircularEval acc（dev v1.1）",
     "ocrbench": "答对题数 / 10",
     "mathvista": "acc（规则抽取）",
     "videomme": "acc（思考，全部题目为分母）",
