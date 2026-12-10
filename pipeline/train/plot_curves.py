@@ -96,6 +96,35 @@ def end_label(axis, points: list, text: str, color: str, offset: float = 0.0) ->
     )
 
 
+def place_end_labels(axis, items: list, gap: float = 11.0) -> None:
+    """在多条曲线的末端标注名称和末值；末值相近时按 gap（单位：点）把标签上下错开，避免重叠。
+
+    items 是 [(points, text), ...]。要在纵轴范围定好之后调用：位置按当前的坐标换算。末值超出纵轴范围的曲线不标注。
+    """
+    low, high = axis.get_ylim()
+    to_points = 72.0 / axis.figure.dpi
+    rows = []
+    for points, text in items:
+        step, value = points[-1]
+        if not low <= value <= high:
+            continue
+        y = axis.transData.transform((step, value))[1] * to_points
+        rows.append([y, y, step, value, text])
+    rows.sort(key = lambda row: row[0])
+    for index in range(1, len(rows)):
+        rows[index][1] = max(rows[index][1], rows[index - 1][1] + gap)
+    for start, placed, step, value, text in rows:
+        axis.annotate(
+            text = f"{text} {value:.3f}",
+            xy = (step, value),
+            xytext = (6, placed - start),
+            textcoords = "offset points",
+            va = "center",
+            fontsize = 9,
+            color = TEXT_PRIMARY,
+        )
+
+
 def loss_top(series: list, start: float = None) -> float:
     """损失纵轴的上限：去掉开头的记录（随机初始化的 projector 起步时损失很高，会把其余部分压扁）后取最大值，再留 15% 余量。
 
@@ -169,10 +198,8 @@ def plot(
             color = SERIES[index]
             if data["train"]:
                 train_axis.plot(*zip(*data["train"]), color = color, linewidth = 1.2, label = name)
-                end_label(axis = train_axis, points = data["train"], text = name, color = color)
             if data["dev"]:
                 dev_axis.plot(*zip(*data["dev"]), color = color, linewidth = 2, marker = "o", markersize = 4.5, label = name)
-                end_label(axis = dev_axis, points = data["dev"], text = name, color = color)
             if data["lr"]:
                 lr_axis.plot(*zip(*data["lr"]), color = color, linewidth = 1.5, label = name)
         style(axis = train_axis, ylabel = train_label)
@@ -195,6 +222,11 @@ def plot(
     lr_axis.set_xlabel("Training step", color = TEXT_SECONDARY, fontsize = 10)
     figure.suptitle(title, x = 0.06, ha = "left", color = TEXT_PRIMARY, fontsize = 13)
     figure.tight_layout()
+    if not single:
+        # 末端标签在版面定好之后再放，按最终的坐标错开；放完再排一次版，给右侧的标签留出位置
+        place_end_labels(axis = train_axis, items = [(data["train"], name) for name, data in runs.items() if data["train"]])
+        place_end_labels(axis = dev_axis, items = [(data["dev"], name) for name, data in runs.items() if data["dev"]])
+        figure.tight_layout()
     out.parent.mkdir(parents = True, exist_ok = True)
     figure.savefig(out, dpi = 150, facecolor = SURFACE)
 
