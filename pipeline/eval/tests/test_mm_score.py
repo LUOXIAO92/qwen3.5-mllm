@@ -1,0 +1,260 @@
+"""多模态评测（任务 #72）的打分规则与评测集定义的单元测试：python -m unittest pipeline.eval.tests.test_mm_score
+
+只在 CPU 上运行，不读评测集文件：
+
+- ScoreTest：各评测集的答案抽取与判定（MMMU 选择题与开放题、can_infer、OCRBench、MathVista、Video-MME、MMAU / MMAR 的
+  string_match、MMSU 的两种分母、VoiceBench 模板、Belebele、Daily-Omni、WorldSense）。
+- BenchTest：提示的写法（音频、图片、视频、音视频各部分的顺序）、MMBench 的 CircularEval 展开与汇总、Belebele 按语言平均、
+  OCRBench 的 /10 尺度、Video-MME 的两种分母。
+- LocalTest：每类评测的多模态数量上限、请求种子与题目顺序无关、首步 logits 的比较、汇总表与模型卡列、模型标签的检查点路径、
+  准备状态的判断与演习计划的顺序（评测集在外层）、
+  vLLM 插件的入口点文件与容器的 PYTHONPATH。
+"""
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+from pipeline.eval import mm_bench, mm_local, mm_prepare, mm_score, mm_vllm
+
+
+class ScoreTest(unittest.TestCase):
+    def test_mmmu_multi_choice(self):
+        choices = ["A", "B", "C", "D"]
+        index2ans = {"A": "cat", "B": "dog", "C": "bird", "D": "fish"}
+        pred, fallback = mm_score.mmmu_parse_multi_choice(response = "The answer is (B).", all_choices = choices, index2ans = index2ans, key = "q1")
+        self.assertEqual(pred, "B")
+        self.assertFalse(fallback)
+        pred, fallback = mm_score.mmmu_parse_multi_choice(response = "I think it is a dog here", all_choices = choices, index2ans = index2ans, key = "q1")
+        self.assertEqual(pred, "B")
+        first, fallback = mm_score.mmmu_parse_multi_choice(response = "no idea", all_choices = choices, index2ans = index2ans, key = "q7")
+        second, _ = mm_score.mmmu_parse_multi_choice(response = "no idea", all_choices = choices, index2ans = index2ans, key = "q7")
+        self.assertTrue(fallback)
+        self.assertEqual(first, second)
+
+    def test_mmmu_open(self):
+        preds = mm_score.mmmu_parse_open_response(response = "The value is 3.5 meters.")
+        self.assertTrue(mm_score.mmmu_eval_open(gold = mm_score.mmmu_gold(answer = "3.5"), pred_list = preds))
+        self.assertFalse(mm_score.mmmu_eval_open(gold = mm_score.mmmu_gold(answer = "4"), pred_list = preds))
+        self.assertEqual(mm_score.mmmu_gold(answer = "['1', '2']"), ["1", "2"])
+
+    def test_can_infer(self):
+        choices = {"A": "red", "B": "blue", "C": "green"}
+        self.assertEqual(mm_score.can_infer(answer = "B", choices = choices), "B")
+        self.assertEqual(mm_score.can_infer(answer = "The answer is green", choices = choices), "C")
+        self.assertFalse(mm_score.can_infer(answer = "A or B", choices = choices))
+
+    def test_ocrbench(self):
+        self.assertTrue(mm_score.ocrbench_correct(prediction = "It says CENTRE here", answers = ["centre"], dataset = "IIIT5K"))
+        self.assertFalse(mm_score.ocrbench_correct(prediction = "center", answers = ["centre"], dataset = "IIIT5K"))
+        self.assertTrue(mm_score.ocrbench_correct(prediction = "x ^ 2", answers = ["x^2"], dataset = "HME100k"))
+        self.assertFalse(mm_score.ocrbench_correct(prediction = "X^2", answers = ["x^2"], dataset = "HME100k"))
+
+    def test_mathvista(self):
+        extraction, rule = mm_score.mathvista_extract(response = "So the answer is 12.", question_type = "free_form", answer_type = "integer", choices = None)
+        value = mm_score.mathvista_normalize(extraction = extraction, choices = None, question_type = "free_form", answer_type = "integer", precision = None)
+        self.assertEqual(value, "12")
+        extraction, _ = mm_score.mathvista_extract(response = "Answer: (B)", question_type = "multi_choice", answer_type = "text", choices = ["3", "5"])
+        value = mm_score.mathvista_normalize(extraction = extraction, choices = ["3", "5"], question_type = "multi_choice", answer_type = "text", precision = None)
+        self.assertEqual(value, "5")
+
+    def test_videomme(self):
+        options = mm_score.option_dict(choices = ["A. a dog", "B. a cat", "C. a bird", "D. a fish"])
+        self.assertEqual(options["B"], "a cat")
+        self.assertEqual(mm_score.videomme_answer(text = "B", options = options)[0], "B")
+        self.assertEqual(mm_score.videomme_answer(text = "The best answer is (C)", options = options)[0], "C")
+        answer, finished = mm_score.strip_think(text = "<think>hmm</think>\n\nD")
+        self.assertEqual((answer, finished), ("D", True))
+        self.assertFalse(mm_score.strip_think(text = "still thinking")[1])
+
+    def test_string_match(self):
+        choices = ["Man", "Woman", "Child", "Robot"]
+        self.assertTrue(mm_score.string_match(answer = "Man", prediction = mm_score.letter_to_choice(response = "A", choices = choices), choices = choices))
+        self.assertFalse(mm_score.string_match(answer = "Man", prediction = "Man or Woman", choices = choices))
+        self.assertEqual(mm_score.letter_to_choice(response = "(B) Woman", choices = choices), "Woman")
+
+    def test_mmsu(self):
+        self.assertEqual(mm_score.mmsu_predict(response = "C"), ("C", True))
+        self.assertEqual(mm_score.mmsu_predict(response = "The answer is B."), ("B", True))
+        # 官方规则只看第一个字符：以 "Answer" 开头的回答取到 A
+        self.assertEqual(mm_score.mmsu_predict(response = "Answer: B."), ("A", True))
+        self.assertEqual(mm_score.mmsu_predict(response = "I am not sure"), (None, False))
+
+    def test_voicebench(self):
+        self.assertEqual(mm_score.voicebench_mcq_extract(response = "The answer is B."), "B")
+        self.assertEqual(mm_score.voicebench_mcq_extract(response = "c"), "C")
+        self.assertIsNone(mm_score.voicebench_mcq_extract(response = "no idea"))
+        self.assertEqual(mm_score.seeded_choice(options = ["A", "B", "C", "D"], key = "x"), mm_score.seeded_choice(options = ["A", "B", "C", "D"], key = "x"))
+
+    def test_letters(self):
+        self.assertEqual(mm_score.belebele_letter(response = "(C)"), "C")
+        self.assertEqual(mm_score.belebele_letter(response = "B is right"), "B")
+        self.assertEqual(mm_score.dailyomni_letter(text = "The answer is D"), "D")
+        self.assertIsNone(mm_score.dailyomni_letter(text = "none"))
+        self.assertEqual(mm_score.worldsense_extract_characters_regex(s = "The best answer is B"), "B")
+
+
+def image_item(item_id = "1", **q):
+    return {"id": item_id, "media": {"images": [{"path": "/x.png", "height": 32, "width": 32, "tokens": 1}]}, "q": q, "answer": "A", "meta": {}}
+
+
+class BenchTest(unittest.TestCase):
+    def test_mmbench_circular(self):
+        bench = mm_bench.BENCHES["mmbench"]
+        item = image_item(question = "Which?", hint = None, options = {"A": "x", "B": "y", "C": "z"})
+        item["answer"] = "B"
+        requests = bench.requests(items = [item])
+        self.assertEqual(len(requests), 3)
+        self.assertEqual([request["options"][request["gold"]] for request in requests], ["y", "y", "y"])
+        text = requests[1]["content"][-1]["text"]
+        self.assertTrue(text.startswith("Question: Which?\nOptions:\nA. y\nB. z\nC. x\n"))
+        self.assertTrue(text.endswith("Answer with the option letter only."))
+        records = []
+        for request, reply in zip(requests, ["B", request_letter(requests[1]), "A"]):
+            record = mm_bench.record_of(bench = bench, request = request, text = reply, raw = reply)
+            records.append(record)
+        summary = bench.summarize(records = records)
+        self.assertEqual(summary["n"], 1)
+        self.assertEqual(summary["score"], 0.0)
+        self.assertEqual(summary["vanilla_acc"], 100.0)
+
+    def test_ocrbench_scale(self):
+        bench = mm_bench.BENCHES["ocrbench"]
+        records = [{"correct": index < 850, "meta": {"question_type": "t"}} for index in range(1000)]
+        self.assertEqual(bench.summarize(records = records)["score"], 85.0)
+
+    def test_content_order(self):
+        audio = {"id": "a", "media": {"audio": {"path": "/a.flac", "duration": 1.0}}, "q": {"question": "Q", "choices": ["(A) x", "(B) y"]}, "answer": "(A) x", "meta": {}}
+        content = mm_bench.BENCHES["mmau"].content(item = audio)
+        self.assertEqual([part["type"] for part in content], ["audio", "text"])
+        self.assertEqual(content[1]["text"], "Q\nA. x\nB. y\nAnswer with the option's letter from the given choices directly.")
+        belebele = {"id": "b", "media": {"audio": {"path": "/b.flac", "duration": 1.0}}, "q": {"question": "Q", "choices": ["1", "2", "3", "4"]}, "answer": "2", "meta": {"lang": "en"}}
+        content = mm_bench.BENCHES["belebele"].content(item = belebele)
+        self.assertEqual([part["type"] for part in content], ["text", "audio", "text"])
+        av = {
+            "id": "c",
+            "media": {"av": "/v.mkv", "av_prep": {"frames": "f", "audio": "a", "meta": "m"}, "av_tokens": 100},
+            "q": {"question": "Q", "choices": ["A. x", "B. y"]},
+            "answer": "A",
+            "meta": {},
+        }
+        part = mm_bench.BENCHES["worldsense"].content(item = av)[0]
+        self.assertEqual((part["type"], part["path"], part["tokens"]), ("av", "/v.mkv", 100))
+
+    def test_belebele_mean(self):
+        bench = mm_bench.BENCHES["belebele"]
+        records = [
+            {"correct": True, "meta": {"lang": "en"}},
+            {"correct": False, "meta": {"lang": "en"}},
+            {"correct": True, "meta": {"lang": "ja"}},
+        ]
+        summary = bench.summarize(records = records)
+        self.assertEqual(summary["score"], 75.0)
+        self.assertAlmostEqual(summary["pooled_acc"], 66.67)
+
+    def test_videomme_denominators(self):
+        bench = mm_bench.BENCHES["videomme"]
+        item = {"id": "v", "media": {"video": {"frames": "f", "meta": {}}}, "q": {"question": "Q", "options": ["A. a", "B. b", "C. c", "D. d"]}, "answer": "B", "meta": {"duration": "short"}}
+        request = bench.requests(items = [item])[0]
+        records = [
+            mm_bench.record_of(bench = bench, request = request, text = "<think>x</think>B", raw = ""),
+            mm_bench.record_of(bench = bench, request = request, text = "<think>never finished", raw = ""),
+        ]
+        summary = bench.summarize(records = records)
+        self.assertEqual(summary["score"], 50.0)
+        self.assertEqual(summary["official_answered_acc"], 100.0)
+        self.assertEqual(summary["unfinished_thinking"], 1)
+
+
+def request_letter(request):
+    return request["gold"]
+
+
+class LocalTest(unittest.TestCase):
+    def test_limits(self):
+        self.assertEqual(mm_local.mm_limits(bench = mm_bench.BENCHES["mmmu"])["image"], 7)
+        self.assertEqual(mm_local.mm_limits(bench = mm_bench.BENCHES["mmau"]), {"image": 0, "video": 0, "audio": 1, "av": 0})
+        self.assertEqual(mm_local.mm_limits(bench = mm_bench.BENCHES["dailyomni"]), {"image": 0, "video": 1, "audio": 0, "av": 1})
+
+    def test_seed(self):
+        self.assertEqual(mm_local.request_seed(rid = "q1"), mm_local.request_seed(rid = "q1"))
+        self.assertNotEqual(mm_local.request_seed(rid = "q1"), mm_local.request_seed(rid = "q2"))
+
+    def test_compare_logits(self):
+        a = [[1, 5.0], [2, 4.0], [3, 1.0]]
+        b = [[2, 4.1], [1, 5.05], [3, 0.9]]
+        result = mm_local.compare_logits(a = a, b = b)
+        self.assertTrue(result["top1_same"])
+        self.assertTrue(result["top5_same_set"])
+        self.assertAlmostEqual(result["max_abs_diff"], 0.1, places = 4)
+        self.assertEqual(mm_local.vllm_first_logits(row = {"logprobs": [[[1, 5.0], [2, 4.0]]]}), [[1, 5.0], [2, 4.0]])
+        self.assertIsNone(mm_local.vllm_first_logits(row = {}))
+
+    def test_summary_table(self):
+        with tempfile.TemporaryDirectory() as root:
+            out = Path(root)
+            (out / "ref" / "mmmu").mkdir(parents = True)
+            (out / "ref" / "mmmu" / "summary.json").write_text(json.dumps({"score": 60.1}))
+            table, data = mm_local.summary_table(out_root = out, labels = ["ref", "run@1"], benches = ["mmmu", "mmau"])
+            self.assertIn("| mmmu | acc（validation） | 60.1 | — | 64.2 / 64.2 |", table)
+            self.assertIn("| mmau | acc（string_match） | — | — |  |", table)
+            self.assertEqual(data, {"mmmu": {"ref": 60.1}})
+
+    def test_resolve_model(self):
+        args = SimpleNamespace(tmp_root = Path("/t"), ref_projector = Path("/p.safetensors"), runs_root = Path("/runs"))
+        ref = mm_local.resolve_model(label = "ref", args = args)
+        self.assertIsNone(ref["language_model"])
+        run = mm_local.resolve_model(label = "c-frmix-kl32tail-lr1e-6-full@317483", args = args)
+        self.assertEqual(run["language_model"], Path("/runs/v2b-2b-cpt77-c-frmix-kl32tail-lr1e-6-full/checkpoint-0317483/language_model.safetensors"))
+        self.assertEqual(run["export"], Path("/t/vllm-full/c-frmix-kl32tail-lr1e-6-full-317483"))
+        with self.assertRaises(ValueError):
+            mm_local.resolve_model(label = "bad", args = args)
+
+    def test_plan_and_prepared(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            args = SimpleNamespace(out_root = root / "out", prep_root = root / "prep")
+            (root / "prep" / "mmau").mkdir(parents = True)
+            (root / "prep" / "mmau" / mm_prepare.DONE).write_text(json.dumps({"limit": 12}))
+            (root / "prep" / "mmau" / "items.jsonl").write_text("")
+            self.assertTrue(mm_local.prepared(args = args, prep = "mmau", limit = 10))
+            self.assertFalse(mm_local.prepared(args = args, prep = "mmau", limit = None))
+            self.assertFalse(mm_local.prepared(args = args, prep = "mmar", limit = None))
+            (root / "out" / "ref" / "mmau").mkdir(parents = True)
+            (root / "out" / "ref" / "mmau" / "summary.json").write_text("{}")
+            text = mm_local.plan_text(args = args, labels = ["ref", "run@1"], benches = ["mmau", "mmar"])
+            rows = [line.split() for line in text.splitlines()[1:5]]
+            self.assertEqual([(row[0], row[1]) for row in rows], [("ref", "mmau"), ("run@1", "mmau"), ("ref", "mmar"), ("run@1", "mmar")])
+            self.assertIn("已完成", text.splitlines()[1])
+            self.assertIn("只准备了前 12 题", text)
+            args.skip_prepare = False
+            running = SimpleNamespace(poll = lambda: None)
+            name = mm_local.next_bench(args = args, pending = ["videomme", "mmau"], limit = 10, process = running, log = print)
+            self.assertEqual(name, "mmau")
+            finished = SimpleNamespace(poll = lambda: 0)
+            name = mm_local.next_bench(args = args, pending = ["videomme", "mmar"], limit = None, process = finished, log = print)
+            self.assertEqual(name, "videomme")
+
+    def test_plugin_dist(self):
+        with tempfile.TemporaryDirectory() as root:
+            plugin = mm_vllm.write_plugin_dist(job_dir = Path(root))
+            entry = (plugin / f"{mm_vllm.PLUGIN_NAME}-0.1.dist-info" / "entry_points.txt").read_text()
+            self.assertIn("[vllm.general_plugins]", entry)
+            self.assertIn("pipeline.eval.vllm_mllm:register", entry)
+            command = mm_vllm.docker_command(
+                image = "img",
+                model_path = Path(root),
+                job_dir = Path(root),
+                home = Path(root),
+                name = "vllm-t72-x",
+                library_path = "",
+                mounts = [],
+            )
+            env = [value for value in command if value.startswith("PYTHONPATH=")][0]
+            self.assertIn(str(Path(root).resolve() / "plugin"), env)
+
+
+if __name__ == "__main__":
+    unittest.main()

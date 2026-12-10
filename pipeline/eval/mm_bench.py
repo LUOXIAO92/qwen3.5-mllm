@@ -1,0 +1,553 @@
+"""多模态评测（任务 #72）的各评测集：提示、生成设置、打分与汇总。题目与媒体文件由 pipeline/eval/mm_prepare.py 准备。
+
+每个评测集给出：
+- kind：image / video / audio / av（决定推理路径，见 mm_local.py）；
+- thinking：是否思考模式（chat template 的 enable_thinking）；
+- sampling：生成设置。识图用 Qwen3.5-2B 模型卡非思考模式的设置（温度 0.7、top_p 0.8、top_k 20、
+  presence_penalty 1.5），视频用模型卡视频评测的设置（思考模式，温度 1.0、top_p 0.95、top_k 20、presence_penalty
+  1.5），每题一个固定种子；音频与音视频没有模型卡数值，贪心解码；
+- max_tokens：每题最多生成的 token 数；
+- requests(items)：每题的请求（content 为用户消息的内容列表：text / image / video / audio / av），MMBench 每题按选项
+  轮换展开成几条（CircularEval）；
+- score(request, text)：一条请求的判定；summarize(records)：汇总（score 为主指标，百分数）。
+
+提示的写法与打分规则的出处见 pipeline/eval/mm_score.py 开头与各评测集的说明。
+"""
+
+from __future__ import annotations
+
+import collections
+import json
+import statistics
+from dataclasses import dataclass, field
+
+from pipeline.eval import mm_score
+
+SAMPLING = {
+    # 模型卡：Under the no-thinking mode, top_p=0.8, top_k=20, presence_penalty=1.5, temperature=0.7
+    "card_nothink": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5, "repetition_penalty": 1.0},
+    # 模型卡：For the Video benchmarks, top_p=0.95, top_k=20, presence_penalty=1.5, temperature=1.0
+    "card_video": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5, "repetition_penalty": 1.0},
+    "greedy": {"temperature": 0.0, "top_p": 1.0, "top_k": 0, "min_p": 0.0, "presence_penalty": 0.0, "repetition_penalty": 1.0},
+}
+SEED = 1234
+# Qwen3.5-2B 模型卡（Hugging Face Qwen/Qwen3.5-2B）的数值：思考 / 非思考
+CARD = {
+    "mmmu": {"thinking": 64.2, "nothink": 64.2, "note": "MMMU"},
+    "mmbench": {"thinking": 83.3, "nothink": 81.3, "note": "MMBenchEN-DEV-v1.1"},
+    "ocrbench": {"thinking": 84.5, "nothink": 85.4, "note": "OCRBench"},
+    "mathvista": {"thinking": 76.7, "nothink": 73.9, "note": "MathVista (mini)"},
+    "videomme": {"thinking": 69.0, "nothink": None, "note": "VideoMME (w/o sub.)"},
+}
+
+
+def accuracy(records: list, key: str = "correct") -> float | None:
+    values = [bool(record[key]) for record in records if record.get(key) is not None]
+    return round(number = 100 * sum(values) / len(values), ndigits = 2) if values else None
+
+
+def by_group(records: list, group: str, key: str = "correct") -> dict:
+    groups = collections.defaultdict(list)
+    for record in records:
+        groups[str(record["meta"].get(group))].append(record)
+    return {name: {"n": len(rows), "acc": accuracy(records = rows, key = key)} for name, rows in sorted(groups.items())}
+
+
+def text_part(text: str) -> dict:
+    return {"type": "text", "text": text}
+
+
+def image_parts(item: dict) -> list:
+    return [{"type": "image", **image} for image in item["media"]["images"]]
+
+
+def audio_part(item: dict) -> dict:
+    return {"type": "audio", **item["media"]["audio"]}
+
+
+def av_part(item: dict) -> dict:
+    """音视频：原视频文件（transformers 核对时由融合 processor 自己解码）、mm_media.prepare_av 写出的文件与交错后的 token 数。"""
+    media = item["media"]
+    return {"type": "av", "path": media["av"], "prep": media["av_prep"], "tokens": media["av_tokens"]}
+
+
+@dataclass
+class Bench:
+    name: str
+    kind: str
+    thinking: bool = False
+    sampling: str = "greedy"
+    max_tokens: int = 512
+    limit_mm: dict = field(default_factory = dict)
+    description: str = ""
+
+    def requests(self, items: list) -> list:
+        return [{"rid": item["id"], "item": item, "content": self.content(item = item)} for item in items]
+
+    def content(self, item: dict) -> list:
+        raise NotImplementedError
+
+    def score(self, request: dict, text: str) -> dict:
+        raise NotImplementedError
+
+    def summarize(self, records: list) -> dict:
+        return {"score": accuracy(records = records), "n": len(records)}
+
+
+# ---------------------------------------------------------------- 识图
+
+
+class MMMU(Bench):
+    """MMMU validation（900 题）。提示按 VLMEvalKit 中 Qwen3-VL 的写法与 Qwen3-VL 技术报告（图片在前，题目中保留
+    <image n>）：选择题为 "Question: …\\nOptions:\\nA. …\\nPlease select the correct answer from the options above."，开放题
+    在题目后加官方的 "Answer the question using a single word or phrase."。打分用官方的 parse_multi_choice_response /
+    parse_open_response。"""
+
+    def content(self, item):
+        images = item["media"]["images_by_number"]
+        parts = [{"type": "image", **images[key]} for key in sorted(images, key = int)]
+        q = item["q"]
+        if q["question_type"] == "multiple-choice" and q["options"]:
+            options = "\n".join(f"{letter}. {option}" for letter, option in zip(mm_score.letters(count = len(q["options"])), q["options"]))
+            text = f"Question: {q['question']}\nOptions:\n{options}\nPlease select the correct answer from the options above."
+        else:
+            text = f"Question: {q['question']}\nAnswer the question using a single word or phrase."
+        return parts + [text_part(text = text)]
+
+    def score(self, request, text):
+        item = request["item"]
+        q = item["q"]
+        if q["question_type"] == "multiple-choice" and q["options"]:
+            choices = mm_score.letters(count = len(q["options"]))
+            index2ans = dict(zip(choices, q["options"]))
+            pred, fallback = mm_score.mmmu_parse_multi_choice(response = text, all_choices = choices, index2ans = index2ans, key = item["id"])
+            correct = pred == item["answer"]
+            return {"pred": pred, "fallback": fallback, "correct": correct}
+        pred_list = mm_score.mmmu_parse_open_response(response = text)
+        return {"pred": [str(pred) for pred in pred_list][:5], "fallback": False, "correct": mm_score.mmmu_eval_open(gold = mm_score.mmmu_gold(answer = item["answer"]), pred_list = pred_list)}
+
+    def summarize(self, records):
+        return {
+            "score": accuracy(records = records),
+            "n": len(records),
+            "random_fallback": sum(bool(record.get("fallback")) for record in records),
+            "by_subject": by_group(records = records, group = "subject"),
+            "by_difficulty": by_group(records = records, group = "difficulty"),
+        }
+
+
+class MMBench(Bench):
+    """MMBench 英文 dev（lmms-lab 的镜像，v1.0 的 4,377 题；模型卡为 v1.1 dev）。提示按 VLMEvalKit 的 build_prompt，
+    最后一行用 Qwen3-VL 的 "Answer with the option letter only."。CircularEval：每题按选项轮换 n 次（n 为选项数），
+    全部答对才算对；抽取用 VLMEvalKit 的 can_infer，没有语言模型评判，抽不出的算错。"""
+
+    def requests(self, items):
+        out = []
+        for item in items:
+            keys = list(item["q"]["options"])
+            for shift in range(len(keys)):
+                rotated = {keys[index]: item["q"]["options"][keys[(index + shift) % len(keys)]] for index in range(len(keys))}
+                answer = keys[(keys.index(item["answer"]) - shift) % len(keys)]
+                out.append({
+                    "rid": f"{item['id']}@{shift}",
+                    "item": item,
+                    "shift": shift,
+                    "options": rotated,
+                    "gold": answer,
+                    "content": self.content(item = item, options = rotated),
+                })
+        return out
+
+    def content(self, item, options = None):
+        q = item["q"]
+        options = options or q["options"]
+        prompt = ""
+        if q["hint"] is not None:
+            prompt += f"Hint: {q['hint']}\n"
+        prompt += f"Question: {q['question']}\n"
+        prompt += "Options:\n" + "".join(f"{key}. {value}\n" for key, value in options.items())
+        prompt += "Answer with the option letter only."
+        return image_parts(item = item) + [text_part(text = prompt)]
+
+    def score(self, request, text):
+        pred = mm_score.can_infer(answer = text, choices = dict(request["options"]))
+        return {"pred": pred or None, "gold": request["gold"], "shift": request["shift"], "correct": pred == request["gold"]}
+
+    def summarize(self, records):
+        groups = collections.defaultdict(list)
+        for record in records:
+            groups[record["item_id"]].append(record)
+        hits = []
+        vanilla = []
+        for rows in groups.values():
+            hits.append({"correct": all(row["correct"] for row in rows), "meta": rows[0]["meta"]})
+            vanilla.extend(row for row in rows if row["shift"] == 0)
+        return {
+            "score": accuracy(records = hits),
+            "n": len(hits),
+            "requests": len(records),
+            "vanilla_acc": accuracy(records = vanilla),
+            "unparsed": sum(record["pred"] is None for record in records),
+            "by_l2_category": by_group(records = hits, group = "l2_category"),
+        }
+
+
+class OCRBench(Bench):
+    """OCRBench（1,000 题）。提示只有题目（VLMEvalKit、Qwen3-VL 技术报告 "<image> {question}"）；官方子串打分，
+    主指标为答对题数 / 10（与模型卡同一尺度）。"""
+
+    def content(self, item):
+        return image_parts(item = item) + [text_part(text = item["q"]["question"])]
+
+    def score(self, request, text):
+        item = request["item"]
+        return {"correct": mm_score.ocrbench_correct(prediction = text, answers = item["answer"], dataset = item["meta"]["dataset"])}
+
+    def summarize(self, records):
+        correct = sum(bool(record["correct"]) for record in records)
+        return {
+            "score": round(number = correct / 10, ndigits = 1) if len(records) == 1000 else accuracy(records = records),
+            "n": len(records),
+            "correct": correct,
+            "by_type": {name: value["acc"] for name, value in by_group(records = records, group = "question_type").items()},
+        }
+
+
+class MathVista(Bench):
+    """MathVista testmini（1,000 题）。提示为数据集的 query 字段（官方提示，要求在最后给出答案）；官方用 GPT 抽取答案，
+    这里只用规则（mm_score.mathvista_extract），再按官方 normalize_extracted_answer 与 safe_equal 判定。"""
+
+    def content(self, item):
+        return image_parts(item = item) + [text_part(text = item["q"]["query"])]
+
+    def score(self, request, text):
+        item = request["item"]
+        q = item["q"]
+        extraction, rule = mm_score.mathvista_extract(
+            response = text,
+            question_type = q["question_type"],
+            answer_type = q["answer_type"],
+            choices = q["choices"],
+        )
+        normalized = mm_score.mathvista_normalize(
+            extraction = extraction,
+            choices = q["choices"],
+            question_type = q["question_type"],
+            answer_type = q["answer_type"],
+            precision = q["precision"],
+        )
+        return {"extraction": extraction, "rule": rule, "pred": normalized, "correct": normalized == item["answer"]}
+
+    def summarize(self, records):
+        rules = collections.Counter(record["rule"].split(":")[0] for record in records)
+        return {
+            "score": accuracy(records = records),
+            "n": len(records),
+            "extraction_rules": dict(rules),
+            "by_task": by_group(records = records, group = "task"),
+        }
+
+
+# ---------------------------------------------------------------- 视频
+
+
+class VideoMME(Bench):
+    """Video-MME（2,700 题，不带字幕）。思考模式，模型卡的视频采样设置。提示为 Qwen3-VL 技术报告附录中思考模型的
+    写法；答案只看 </think> 之后，先用 can_infer，再用官方 extract_characters_regex。主指标的分母为全部题目（没写完
+    思考或抽不出答案的算错）；另给出官方只计有答案的题目的准确率。"""
+
+    def content(self, item):
+        q = item["q"]
+        text = (
+            "Select the best answer to the following multiple-choice question based on the video. "
+            "Respond with only the letter (A, B, C, or D) of the correct option.\n"
+            f"Question: {q['question']}\n" + "\n".join(q["options"]) + "\n"
+            "Please reason step-by-step, identify relevant visual content, analyze key timestamps and clues, "
+            "and then provide the final answer."
+        )
+        if not self.thinking:
+            text = (
+                "Select the best answer to the following multiple-choice question based on the video. "
+                "Respond with only the letter (A, B, C, or D) of the correct option.\n"
+                f"Question: {q['question']} Possible answer choices:\n" + "\n".join(q["options"]) + "\nThe best answer is:"
+            )
+        return [{"type": "video", **item["media"]["video"]}, text_part(text = text)]
+
+    def score(self, request, text):
+        item = request["item"]
+        answer, finished = mm_score.strip_think(text = text) if self.thinking else (text.strip(), True)
+        options = mm_score.option_dict(choices = item["q"]["options"])
+        pred, method = mm_score.videomme_answer(text = answer, options = options) if answer else ("", "none")
+        return {"pred": pred, "method": method, "finished_thinking": finished, "correct": pred == item["answer"], "answered": pred != ""}
+
+    def summarize(self, records):
+        answered = [record for record in records if record["answered"]]
+        return {
+            "score": accuracy(records = records),
+            "n": len(records),
+            "official_answered_acc": accuracy(records = answered),
+            "answered": len(answered),
+            "unfinished_thinking": sum(not record["finished_thinking"] for record in records),
+            "by_duration": by_group(records = records, group = "duration"),
+        }
+
+
+# ---------------------------------------------------------------- 音频
+
+
+def lettered(choices: list) -> list:
+    """选项去掉已有的 "(A) " 前缀（MMAU），返回纯文字。"""
+    out = []
+    for letter, choice in zip(mm_score.letters(count = len(choices)), choices):
+        text = str(choice)
+        for prefix in (f"({letter}) ", f"{letter}. "):
+            if text.startswith(prefix):
+                text = text[len(prefix):]
+        out.append(text)
+    return out
+
+
+class AudioChoice(Bench):
+    """MMAU test-mini 与 MMAR（各 1,000 题）。官方没有统一的提示，用 lmms-eval MMAU 的写法：
+    "{question}\\nA. …\\nB. …\\nAnswer with the option's letter from the given choices directly."（音频在前）。
+    打分为官方 string_match：回答以选项字母开头时先换成该选项的原文（官方的选项与答案写法），再做 string_match。"""
+
+    def content(self, item):
+        choices = lettered(choices = item["q"]["choices"])
+        options = "\n".join(f"{letter}. {choice}" for letter, choice in zip(mm_score.letters(count = len(choices)), choices))
+        text = f"{item['q']['question']}\n{options}\nAnswer with the option's letter from the given choices directly."
+        return [audio_part(item = item), text_part(text = text)]
+
+    def score(self, request, text):
+        item = request["item"]
+        choices = list(item["q"]["choices"])
+        prediction = mm_score.letter_to_choice(response = text, choices = choices)
+        return {"pred": prediction[:200], "correct": mm_score.string_match(answer = item["answer"], prediction = prediction, choices = choices)}
+
+    def summarize(self, records):
+        group = "modality" if self.name == "mmar" else "task"
+        return {
+            "score": accuracy(records = records),
+            "n": len(records),
+            f"by_{group}": by_group(records = records, group = group),
+            "by_category": by_group(records = records, group = "category"),
+        }
+
+
+class MMSU(Bench):
+    """MMSU（5,000 题，47 个任务）。官方提示与打分（mmsu_inference.py、mmsu_evaluation.py）。主指标按官方：格式错误的
+    回答不计入分母；另给出分母为全部题目的准确率。"""
+
+    def content(self, item):
+        q = item["q"]
+        choices = "\n".join(f"{letter}. {choice}" for letter, choice in zip("ABCD", q["choices"]))
+        text = (
+            "Choose the most suitable answer from options A, B, C, and D. You must respond with only A, B, C, or D."
+            f"\n\nQuestion: {q['question']}\n\n{choices}"
+        )
+        return [audio_part(item = item), text_part(text = text)]
+
+    def score(self, request, text):
+        item = request["item"]
+        pred, well_formed = mm_score.mmsu_predict(response = text)
+        correct = pred is not None and item["q"]["choices"]["ABCD".index(pred)] == item["answer"]
+        return {"pred": pred, "well_formed": well_formed, "correct": correct, "official": correct if well_formed else None}
+
+    def summarize(self, records):
+        return {
+            "score": accuracy(records = records, key = "official"),
+            "n": len(records),
+            "acc_all": accuracy(records = records),
+            "wrong_format": sum(not record["well_formed"] for record in records),
+            "by_category": by_group(records = records, group = "category", key = "official"),
+            "by_sub_category": by_group(records = records, group = "sub_category", key = "official"),
+        }
+
+
+class VoiceBenchMCQ(Bench):
+    """VoiceBench 的 openbookqa（455 题）与 mmsu（3,074 题）：用户消息只有语音（题目、选项与指令都在语音里），
+    官方 mcq 模板抽取，抽不出的按题号固定随机给一个字母（官方随机、不固定种子）。"""
+
+    subset: str = ""
+
+    def requests(self, items):
+        subset = self.name.split("_", 1)[1]
+        return [
+            {"rid": item["id"], "item": item, "content": [audio_part(item = item)]}
+            for item in items if item["meta"]["subset"] == subset
+        ]
+
+    def score(self, request, text):
+        item = request["item"]
+        pred = mm_score.voicebench_mcq_extract(response = text)
+        failed = pred is None
+        if failed:
+            pred = mm_score.seeded_choice(options = ["A", "B", "C", "D"], key = item["id"])
+        return {"pred": pred, "failed": failed, "correct": pred == item["answer"]}
+
+    def summarize(self, records):
+        out = {"score": accuracy(records = records), "n": len(records), "fail": sum(record["failed"] for record in records)}
+        if self.name == "vb_mmsu":
+            out["by_category"] = by_group(records = records, group = "category")
+        return out
+
+
+class VoiceBenchIFEval(Bench):
+    """VoiceBench 的 ifeval（345 题）：只有语音，回答由 IFEval 官方规则判定（pipeline/eval/ifeval，在另一个装有
+    langdetect、nltk 的 python 中运行，见 mm_local.score_ifeval）。主指标为 strict / loose 的 prompt 级、instruction 级
+    四个比例的平均（VoiceBench 的 final，百分数）。"""
+
+    def requests(self, items):
+        return [{"rid": item["id"], "item": item, "content": [audio_part(item = item)]} for item in items if item["meta"]["subset"] == "ifeval"]
+
+    def score(self, request, text):
+        return {"response": text, "correct": None}
+
+    def summarize(self, records):
+        return {"score": None, "n": len(records)}
+
+
+class Belebele(Bench):
+    """2M-Belebele 的 16 种项目语言（文章为语音，题目和选项为文字）。提示为 2M-Belebele 论文的零样本指令与原 Belebele
+    的模板，文章的位置放语音；打分为 Belebele 的后处理。主指标为各语言准确率的平均。"""
+
+    def content(self, item):
+        q = item["q"]
+        head = (
+            "Given the following passage, query, and answer choices, output the letter corresponding to the correct answer. "
+            "Do not write any explanation. Only output the letter within A, B, C, or D that corresponds to the correct answer."
+            "\n###\nPassage:\n"
+        )
+        tail = "\n###\nQuery:\n" + q["question"] + "\n###\nChoices:\n" + "\n".join(
+            f"({letter}) {choice}" for letter, choice in zip("ABCD", q["choices"])
+        ) + "\n###\nAnswer:"
+        return [text_part(text = head), audio_part(item = item), text_part(text = tail)]
+
+    def score(self, request, text):
+        item = request["item"]
+        pred = mm_score.belebele_letter(response = text)
+        return {"pred": pred, "correct": pred == "ABCD"[int(item["answer"]) - 1]}
+
+    def summarize(self, records):
+        langs = by_group(records = records, group = "lang")
+        values = [value["acc"] for value in langs.values() if value["acc"] is not None]
+        return {
+            "score": round(number = statistics.mean(data = values), ndigits = 2) if values else None,
+            "n": len(records),
+            "pooled_acc": accuracy(records = records),
+            "by_lang": langs,
+        }
+
+
+# ---------------------------------------------------------------- 音视频混合
+
+
+class DailyOmni(Bench):
+    """Daily-Omni（1,197 题）。提示为官方 Qwen3-Omni 测试脚本的写法（选项为列表的 repr）；官方把视频与音频分别输入，
+    这里用融合模型的音视频交错输入（use_audio_in_video）。打分为官方 extract_choice_letter。"""
+
+    def content(self, item):
+        q = item["q"]
+        text = (
+            "Your task is to accurately answer multiple-choice questions based on the given video and audio together.\n"
+            "Select the single most accurate answer from the given choices.\n"
+            f"Question: {q['question']}\nChoices: {q['choices']}\n"
+            "Your answer should be a capital letter representing your choice: A, B, C, or D. Don't generate any other text.\n"
+        )
+        return [av_part(item = item), text_part(text = text)]
+
+    def score(self, request, text):
+        pred = mm_score.dailyomni_letter(text = text)
+        return {"pred": pred, "correct": pred == request["item"]["answer"].strip().upper()}
+
+    def summarize(self, records):
+        return {
+            "score": accuracy(records = records),
+            "n": len(records),
+            "by_type": by_group(records = records, group = "type"),
+            "by_duration": by_group(records = records, group = "duration"),
+        }
+
+
+class WorldSense(Bench):
+    """WorldSense（3,172 题）。提示为 lmms-eval 的默认写法（VLMEvalKit 的 SYS 与音视频模板，再接题目与选项）；打分为
+    VLMEvalKit 的 extract_characters_regex，抽不出的算错。"""
+
+    def content(self, item):
+        q = item["q"]
+        text = (
+            "Carefully watch this video and pay attention to every detail. "
+            "Based on your observations, select the best option that accurately addresses the question."
+            "\nThese are the frames of a video and the corresponding audio. "
+            "Select the best answer to the following multiple-choice question based on the video. "
+            "Respond with only the letter (A, B, C, or D) of the correct option.\n"
+            + q["question"] + "\n" + "".join(option + "\n" for option in q["choices"])
+        )
+        return [av_part(item = item), text_part(text = text)]
+
+    def score(self, request, text):
+        pred = mm_score.worldsense_extract_characters_regex(s = text)
+        return {"pred": pred, "correct": pred == request["item"]["answer"]}
+
+    def summarize(self, records):
+        return {
+            "score": accuracy(records = records),
+            "n": len(records),
+            "by_duration": by_group(records = records, group = "duration"),
+            "by_task_domain": by_group(records = records, group = "task_domain"),
+        }
+
+
+BENCHES = {
+    "mmmu": MMMU(name = "mmmu", kind = "image", sampling = "card_nothink", max_tokens = 16384, limit_mm = {"image": 7, "video": 0}),
+    "mmbench": MMBench(name = "mmbench", kind = "image", sampling = "card_nothink", max_tokens = 1024, limit_mm = {"image": 1, "video": 0}),
+    "ocrbench": OCRBench(name = "ocrbench", kind = "image", sampling = "card_nothink", max_tokens = 1024, limit_mm = {"image": 1, "video": 0}),
+    "mathvista": MathVista(name = "mathvista", kind = "image", sampling = "card_nothink", max_tokens = 16384, limit_mm = {"image": 1, "video": 0}),
+    "videomme": VideoMME(name = "videomme", kind = "video", thinking = True, sampling = "card_video", max_tokens = 32768, limit_mm = {"image": 0, "video": 1}),
+    "videomme_nothink": VideoMME(name = "videomme_nothink", kind = "video", thinking = False, sampling = "greedy", max_tokens = 128, limit_mm = {"image": 0, "video": 1}),
+    "mmau": AudioChoice(name = "mmau", kind = "audio", max_tokens = 256),
+    "mmar": AudioChoice(name = "mmar", kind = "audio", max_tokens = 256),
+    "mmsu": MMSU(name = "mmsu", kind = "audio", max_tokens = 256),
+    "vb_openbookqa": VoiceBenchMCQ(name = "vb_openbookqa", kind = "audio", max_tokens = 2048),
+    "vb_mmsu": VoiceBenchMCQ(name = "vb_mmsu", kind = "audio", max_tokens = 2048),
+    "vb_ifeval": VoiceBenchIFEval(name = "vb_ifeval", kind = "audio", max_tokens = 2048),
+    "belebele": Belebele(name = "belebele", kind = "audio", max_tokens = 64),
+    "dailyomni": DailyOmni(name = "dailyomni", kind = "av", max_tokens = 64),
+    "worldsense": WorldSense(name = "worldsense", kind = "av", max_tokens = 128),
+}
+# 评测集名称与准备目录（mm_prepare）的对应：VoiceBench 的三个子集共用一个准备目录，Video-MME 两种模式共用一个
+PREP_NAME = {
+    "vb_openbookqa": "voicebench",
+    "vb_mmsu": "voicebench",
+    "vb_ifeval": "voicebench",
+    "videomme_nothink": "videomme",
+}
+DEFAULT_ORDER = (
+    "mmmu", "mmbench", "ocrbench", "mathvista",
+    "videomme",
+    "mmau", "mmar", "mmsu", "vb_openbookqa", "vb_mmsu", "vb_ifeval", "belebele",
+    "dailyomni", "worldsense",
+)
+
+
+def prep_name(bench: str) -> str:
+    return PREP_NAME.get(bench, bench)
+
+
+def record_of(bench: Bench, request: dict, text: str, raw: str, extra: dict | None = None) -> dict:
+    """一条请求的预测记录：判定加上题号、分类与回答原文。"""
+    item = request["item"]
+    record = {
+        "rid": request["rid"],
+        "item_id": item["id"],
+        "answer": item.get("answer"),
+        "meta": item.get("meta", {}),
+        "response": raw,
+    }
+    record.update(bench.score(request = request, text = text))
+    record.update(extra or {})
+    return record
+
+
+def dumps(record: dict) -> str:
+    return json.dumps(obj = record, ensure_ascii = False, default = str)
