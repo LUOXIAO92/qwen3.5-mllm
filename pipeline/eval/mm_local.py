@@ -453,6 +453,16 @@ def response_text(bench, raw: str) -> str:
     return clean_output(text = answer) if finished else ""
 
 
+def unfinished_wrong(record: dict) -> dict:
+    """思考模式下没写完思考的回答按答错算：打分用的回答为空时，有的官方规则会随机选一个选项（MMMU），这里把各个 correct
+    字段改为 False。MMSU 的官方指标本来就不计格式错误的回答，不改。"""
+    if record.get("finished_thinking") is False:
+        for key in list(record):
+            if key.startswith("correct"):
+                record[key] = False
+    return record
+
+
 def item_dir(out_root: Path, label: str, name: str, mode: str) -> Path:
     """一项（模型，评测集，模式）的结果目录 <out-root>/<标签>/<评测集>@<模式>。"""
     return Path(out_root) / label / f"{name}@{mode}"
@@ -490,13 +500,13 @@ def evaluate(args, model: dict, name: str, mode: str, prompter: Prompter, log) -
         extra = {"new_tokens": len(row.get("token_ids") or []), "finish_reason": row.get("finish_reason")}
         if bench.thinking and not bench.RAW_THINKING:
             extra["finished_thinking"] = "</think>" in raw
-        records.append(mm_bench.record_of(
+        records.append(unfinished_wrong(record = mm_bench.record_of(
             bench = bench,
             request = request,
             text = texts[request["rid"]],
             raw = raw,
             extra = extra,
-        ))
+        )))
     with open(file = out_dir / "predictions.jsonl", mode = "w", encoding = "utf-8") as handle:
         for record in records:
             handle.write(mm_bench.dumps(record = record) + "\n")

@@ -425,6 +425,11 @@ class LocalTest(unittest.TestCase):
         self.assertEqual(mm_local.response_text(bench = bench, raw = "推理 A B</think>\n\n(B) Woman"), "(B) Woman")
         self.assertEqual(mm_local.response_text(bench = bench, raw = "推理没有写完 (A)"), "")
         self.assertEqual(mm_local.response_text(bench = mm_bench.variant(name = "mmau", mode = "nothink"), raw = "(A) Man"), "(A) Man")
+        # 没写完思考的回答按答错算（MMMU 的官方规则对空回答会随机选一个选项）
+        record = {"rid": "q", "pred": "C", "correct": True, "correct_final": True, "finished_thinking": False}
+        self.assertEqual(mm_local.unfinished_wrong(record = dict(record))["correct"], False)
+        self.assertEqual(mm_local.unfinished_wrong(record = dict(record))["correct_final"], False)
+        self.assertTrue(mm_local.unfinished_wrong(record = {**record, "finished_thinking": True})["correct"])
         video = mm_bench.variant(name = "videomme", mode = "think")
         self.assertEqual(mm_local.response_text(bench = video, raw = "x</think>B"), "x</think>B")
         self.assertEqual(mm_local.item_dir(out_root = Path("/o"), label = "ref", name = "mmmu", mode = "think"), Path("/o/ref/mmmu@think"))
