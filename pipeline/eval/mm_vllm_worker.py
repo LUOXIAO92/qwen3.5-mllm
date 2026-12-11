@@ -10,15 +10,18 @@ vllm_generate 的函数（sampling_params、generate_all、inflight_limit）。
 任务目录（mm_vllm 写好）：
 - job.json：vllm_generate 的各项设置，另有 limit_mm_per_prompt（每条最多几张图、几段视频 / 音频 / 音视频）、
   mm_processor_kwargs（交给预处理的参数，例如 cap_pixels_per_frame）、skip_mm_profiling（音频与音视频为真）、
-  return_prompt_ids（结果中写出 vLLM 展开后的提示 token id，用来与 transformers 核对）；
+  return_prompt_ids（结果中写出 vLLM 展开后的提示 token id，用来与 transformers 核对）、loop_check_every（大于 0 时生成中
+  检测循环并提前结束，每条每多生成这么多 token 判定一次，见 pipeline/eval/loop_stop.py；不给或为 0 时不检测）、
+  loop_near_wait（检测循环时必须给：近似循环判出后再等的 token 数 N，由用户确定）；
 - requests.jsonl：每行 {"index", "seed", "prompt_token_ids", "max_tokens"，可选 "images"（图片文件路径的列表，按提示中
   <|image_pad|> 的顺序）、"video"（{"frames": .npy 路径, "meta": 元数据}）、"audio"（16 kHz 单声道 FLAC 路径）、
   "av"（{"frames", "audio", "meta"}，mm_media.prepare_av 写出的文件）、"logprobs"}。图片和视频文件已经缩放好
   （pipeline/eval/mm_media.py），预处理不再改变它们的尺寸；视频已经取好帧（do_sample_frames = False）。音频用 torchcodec
   解码（与宿主机上 soundfile 读出的数组逐个相同）。
 
-输出：results.jsonl（每行 {"index", "token_ids", "finish_reason", "prompt_len"，可选 "prompt_token_ids"、"logprobs"}）与
-engine.json（最后写，有它表示全部完成）。
+输出：results.jsonl（每行 {"index", "token_ids", "finish_reason", "prompt_len"，可选 "prompt_token_ids"、"logprobs"、
+"loop_kind"、"loop_onset"、"loop_armed_at"}；检测循环时 finish_reason 可以是 "loop"）与 engine.json（最后写，有它表示
+全部完成；检测循环时另有 loop_check：判定间隔、N、判定次数、判定用时、原样循环与近似循环各停了几条）。
 """
 
 from __future__ import annotations
@@ -112,6 +115,7 @@ def run(job_dir: Path, log) -> None:
     if job.get("logprobs_mode"):
         options["logprobs_mode"] = job["logprobs_mode"]
     start = time.perf_counter()
+    # 推理精度 bfloat16（用户 12-11 确认）
     llm = LLM(
         model = job["model"],
         dtype = "bfloat16",
@@ -147,11 +151,26 @@ def run(job_dir: Path, log) -> None:
         f"同时放得下 {concurrency:.1f} 条；同时生成最多 {max_inflight} 条，共 {len(requests)} 条"
     )
     mm_processor_kwargs = job.get("mm_processor_kwargs") or {}
+    loop_every = int(job.get("loop_check_every") or 0)
+    generator = llm.llm_engine
+    if loop_every > 0:
+        from pipeline.eval.loop_stop import LoopStopEngine
+
+        if job.get("loop_near_wait") is None:
+            raise RuntimeError("job.json 没有 loop_near_wait（近似循环判出后再等的 token 数 N，由用户确定）")
+        generator = LoopStopEngine(
+            engine = llm.llm_engine,
+            every = loop_every,
+            near_wait = int(job["loop_near_wait"]),
+            delta = RequestOutputKind.DELTA,
+        )
+        log(f"生成中检测循环：每多生成 {loop_every} 个 token 判定一次，近似循环判出后再等 {job['loop_near_wait']} 个 token")
+    output_kind = RequestOutputKind.DELTA if loop_every > 0 else RequestOutputKind.FINAL_ONLY
 
     def make_params(request):
         return sampling_params(
             SamplingParams = SamplingParams,
-            final_only = RequestOutputKind.FINAL_ONLY,
+            final_only = output_kind,
             job = job,
             seed = request["seed"],
             request = request,
@@ -171,13 +190,18 @@ def run(job_dir: Path, log) -> None:
         extra = {"prompt_len": len(ids)}
         if return_ids:
             extra["prompt_token_ids"] = ids
+        if getattr(output, "loop_kind", None) is not None:
+            extra["loop_kind"] = output.loop_kind
+            extra["loop_onset"] = int(output.loop_onset)
+            if output.loop_armed_at is not None:
+                extra["loop_armed_at"] = int(output.loop_armed_at)
         if request.get("logprobs") is not None:
             extra["logprobs"] = logprob_rows(entries = output.outputs[0].logprobs, steps = steps)
         extras[index] = extra
 
     start = time.perf_counter()
     results = generate_all(
-        engine = llm.llm_engine,
+        engine = generator,
         requests = requests,
         make_params = make_params,
         max_inflight = max_inflight,
@@ -207,6 +231,8 @@ def run(job_dir: Path, log) -> None:
         "generated_tokens": tokens,
         "tokens_per_second": round(number = tokens / max(seconds, 1e-9), ndigits = 1),
     }
+    if loop_every > 0:
+        engine["loop_check"] = generator.stats()
     write_atomic(path = job_dir / "engine.json", text = json.dumps(obj = engine, indent = 1) + "\n")
     log(f"生成 {len(results)} 条，提示 {prompt_tokens} 个 token，生成 {tokens} 个 token，{seconds} 秒")
 

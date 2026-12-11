@@ -2,11 +2,9 @@
 
 每个评测集给出：
 - kind：image / video / audio / av（决定推理路径，见 mm_local.py）；
-- thinking：是否思考模式（chat template 的 enable_thinking）；
-- sampling：生成设置。识图用 Qwen3.5-2B 模型卡非思考模式的设置（温度 0.7、top_p 0.8、top_k 20、
-  presence_penalty 1.5），视频用模型卡视频评测的设置（思考模式，温度 1.0、top_p 0.95、top_k 20、presence_penalty
-  1.5），每题一个固定种子；音频与音视频没有模型卡数值，贪心解码；
-- max_tokens：每题最多生成的 token 数；
+- thinking、sampling：由模式决定（variant(name, mode)，模式为 nothink 或 think，即 chat template 的 enable_thinking），
+  采样都取自 Qwen3.5-2B 模型卡（见 SAMPLING 前的说明），每题一个固定种子；
+- max_tokens：每题最多生成的 token 数（统一用模型卡建议的 81,920，见 BENCHES 前的说明）；
 - requests(items)：每题的请求（content 为用户消息的内容列表：text / image / video / audio / av），MMBench 每题展开成
   数据集自带的几个选项轮换版本（CircularEval）；
 - score(request, text)：一条请求的判定；summarize(records)：汇总（score 为主指标，百分数）。
@@ -17,20 +15,39 @@
 from __future__ import annotations
 
 import collections
+import dataclasses
 import json
 import statistics
 from dataclasses import dataclass, field
 
 from pipeline.eval import mm_score
 
+# 采样设置，都取自 Qwen3.5-2B 模型卡（Hugging Face Qwen/Qwen3.5-2B）。识图、视频的数值是模型卡识图与视频评测表下的
+# "Experimental settings"："For the Video benchmarks, we used top_p=0.95, top_k=20, presence_penalty=1.5, and temperature=1.0.
+# All other benchmarks adopted the same hyperparameter configuration but with temperature=0.6 under the thinking mode. Under
+# the no-thinking mode, the inference hyperparameters were set to top_p=0.8, top_k=20, presence_penalty=1.5, and
+# temperature=0.7."。语音、音视频（含 Daily-Omni、WorldSense）没有专门的数值，两种模式都用模型卡推荐的「文本任务」设置
+# （用户 12-11 的决定）："Thinking mode for text tasks: temperature=1.0, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=1.5,
+# repetition_penalty=1.0"；"Non-thinking mode for text tasks: temperature=1.0, top_p=1.00, top_k=20, min_p=0.0,
+# presence_penalty=2.0, repetition_penalty=1.0"。每题一个固定种子（mm_local.request_seed）。greedy 只用于 --check。
 SAMPLING = {
-    # 模型卡：Under the no-thinking mode, top_p=0.8, top_k=20, presence_penalty=1.5, temperature=0.7
     "card_nothink": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5, "repetition_penalty": 1.0},
-    # 模型卡：For the Video benchmarks, top_p=0.95, top_k=20, presence_penalty=1.5, temperature=1.0
-    "card_video": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5, "repetition_penalty": 1.0},
+    "card_think_image": {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5, "repetition_penalty": 1.0},
+    "card_think_video": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5, "repetition_penalty": 1.0},
+    "card_text_nothink": {"temperature": 1.0, "top_p": 1.0, "top_k": 20, "min_p": 0.0, "presence_penalty": 2.0, "repetition_penalty": 1.0},
+    "card_text_think": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5, "repetition_penalty": 1.0},
     "greedy": {"temperature": 0.0, "top_p": 1.0, "top_k": 0, "min_p": 0.0, "presence_penalty": 0.0, "repetition_penalty": 1.0},
 }
-SEED = 1234
+# 两种模式：nothink 非思考，think 思考（chat template 的 enable_thinking）。每个（模型，评测集）可以有两种结果
+MODES = ("nothink", "think")
+# 各类输入在两种模式下的采样设置名
+MODE_SAMPLING = {
+    "image": {"nothink": "card_nothink", "think": "card_think_image"},
+    "video": {"nothink": "card_nothink", "think": "card_think_video"},
+    "audio": {"nothink": "card_text_nothink", "think": "card_text_think"},
+    "av": {"nothink": "card_text_nothink", "think": "card_text_think"},
+}
+SEED = 1234  # 每题的种子为 SEED + crc32(请求编号)，每题采样一次（用户 12-11 确认）
 # Qwen3.5-2B 模型卡（Hugging Face Qwen/Qwen3.5-2B）的数值：思考 / 非思考
 CARD = {
     "mmmu": {"thinking": 64.2, "nothink": 64.2, "note": "MMMU"},
@@ -80,6 +97,10 @@ class Bench:
     max_tokens: int = 512
     limit_mm: dict = field(default_factory = dict)
     description: str = ""
+    # max_tokens 的来源（见 BENCHES 前的说明），写进汇总表的设置说明
+    max_tokens_source: str = ""
+    # 打分时自己处理思考块的评测集（Video-MME）为真；其余评测集在思考模式下只拿 </think> 之后的回答打分
+    RAW_THINKING = False
 
     def requests(self, items: list) -> list:
         return [{"rid": item["id"], "item": item, "content": self.content(item = item)} for item in items]
@@ -122,14 +143,30 @@ class MMMU(Bench):
             index2ans = dict(zip(choices, q["options"]))
             pred, fallback = mm_score.mmmu_parse_multi_choice(response = text, all_choices = choices, index2ans = index2ans, key = item["id"])
             correct = pred == item["answer"]
-            return {"pred": pred, "fallback": fallback, "correct": correct}
+            # 第二种抽取：回答结尾明确写出的答案优先（final_answer_letter），找不到时用官方抽取的结果
+            final = mm_score.final_answer_letter(response = text, all_choices = choices)
+            pred_final = final if final is not None else pred
+            return {
+                "pred": pred,
+                "fallback": fallback,
+                "correct": correct,
+                "final": final,
+                "correct_final": pred_final == item["answer"],
+            }
         pred_list = mm_score.mmmu_parse_open_response(response = text)
-        return {"pred": [str(pred) for pred in pred_list][:5], "fallback": False, "correct": mm_score.mmmu_eval_open(gold = mm_score.mmmu_gold(answer = item["answer"]), pred_list = pred_list)}
+        correct = mm_score.mmmu_eval_open(gold = mm_score.mmmu_gold(answer = item["answer"]), pred_list = pred_list)
+        return {"pred": [str(pred) for pred in pred_list][:5], "fallback": False, "correct": correct, "final": None, "correct_final": correct}
 
     def summarize(self, records):
+        # final 只有选择题才可能有值
+        found = [record for record in records if record.get("final") is not None]
         return {
             "score": accuracy(records = records),
             "n": len(records),
+            # 主指标为官方抽取；另列「结尾答案优先，找不到时用官方规则」的准确率（开放题两种相同）
+            "final_first_acc": accuracy(records = records, key = "correct_final"),
+            "final_found": len(found),
+            "final_differs": sum(1 for record in found if record["final"] != record.get("pred")),
             "random_fallback": sum(bool(record.get("fallback")) for record in records),
             "by_subject": by_group(records = records, group = "subject"),
             "by_difficulty": by_group(records = records, group = "difficulty"),
@@ -252,9 +289,11 @@ class MathVista(Bench):
 
 
 class VideoMME(Bench):
-    """Video-MME（2,700 题，不带字幕）。思考模式，模型卡的视频采样设置。提示为 Qwen3-VL 技术报告附录中思考模型的
-    写法；答案只看 </think> 之后，先用 can_infer，再用官方 extract_characters_regex。主指标的分母为全部题目（没写完
-    思考或抽不出答案的算错）；另给出官方只计有答案的题目的准确率。"""
+    """Video-MME（2,700 题，不带字幕），思考与非思考两种模式。提示为 Qwen3-VL 技术报告附录中思考模型与非思考模型的
+    写法；思考模式的答案只看 </think> 之后，先用 can_infer，再用官方 extract_characters_regex。主指标的分母为全部题目
+    （没写完思考或抽不出答案的算错）；另给出官方只计有答案的题目的准确率。"""
+
+    RAW_THINKING = True
 
     def content(self, item):
         q = item["q"]
@@ -498,22 +537,72 @@ class WorldSense(Bench):
         }
 
 
+# 生成上限（max_tokens）：所有评测集统一用 Qwen3.5-2B 模型卡对复杂基准建议的最大输出长度 81,920（"For benchmarking on
+# highly complex problems, such as those found in math and programming competitions, we suggest setting the max output
+# length to 81,920 tokens."）。各评测集官方脚本中的上限是按 2023–2024 年没有长链思考的模型定的，不再沿用（用户
+# 2026-12-11 的决定）；下面保留核对过的官方原值，作为出处记录（2026-12-11，括号内为当时各仓库 HEAD 的 commit）。
+# max_tokens_source 写明来源，汇总表的说明用它。
+# - MMMU：MMMU-Benchmark/MMMU（b26bdef）只有 LLaVA-1.5 的推理示例（mmmu/utils/model_utils.py 的 max_new_tokens=128，并用
+#   beam search），没有 Qwen 的设置，按官方没有设处理。
+# - MMBench：open-compass/MMBench（8eaac9a）只发布数据，评测指定用 VLMEvalKit，其数据集类不设上限（模型类另设）。
+# - OCRBench：Yuliang-Liu/MultimodalOCR（c843032）OCRBench/scripts/qwenvl.py 的 max_new_tokens=100。
+# - MathVista：lupantech/MathVista（6d11ee1）generate_response.py 声明了 --max_new_tokens 512 但没有使用，本地模型不支持，只有
+#   GPT、Claude 的 API 包装设了 1,024，按官方没有设处理。
+# - Video-MME：MME-Benchmarks/Video-MME（06c2315）没有推理代码。
+# - MMAU（Sakshi113/MMAU，110127f）、MMAR（ddlBoJack/MMAR，3bce090）：只有打分脚本。
+# - MMSU：dingdongwang/MMSU（217d1d3）mmsu_inference.py 是模板，模型调用被注释掉，没有生成参数。
+# - VoiceBench：MatthewCYM/VoiceBench（b561541）src/models/qwen2.py 的 max_new_tokens=2048（Qwen2.5-Omni 的类同为 2,048）。
+# - 2M-Belebele：facebookresearch/belebele（918890b）2M-belebele/ 只有下载与对齐脚本。
+# - Daily-Omni：Lliar-liar/Daily-Omni（c60a4a1）test_model/testmodel.py 中 Qwen3-Omni 的 --max_new_tokens 默认 2,560
+#   （thinker_max_new_tokens；Qwen2.5-Omni 为 10，Qwen3-VL 为 512）。
+# - WorldSense：JaaackHongggg/WorldSense（569a60d）没有推理代码，README 指向 VLMEvalKit，其数据集类不设上限。
+CARD_MAX_TOKENS = 81920
+CARD_SOURCE = "模型卡建议"
 BENCHES = {
-    "mmmu": MMMU(name = "mmmu", kind = "image", sampling = "card_nothink", max_tokens = 16384, limit_mm = {"image": 7, "video": 0}),
-    "mmbench": MMBench(name = "mmbench", kind = "image", sampling = "card_nothink", max_tokens = 1024, limit_mm = {"image": 1, "video": 0}),
-    "ocrbench": OCRBench(name = "ocrbench", kind = "image", sampling = "card_nothink", max_tokens = 1024, limit_mm = {"image": 1, "video": 0}),
-    "mathvista": MathVista(name = "mathvista", kind = "image", sampling = "card_nothink", max_tokens = 16384, limit_mm = {"image": 1, "video": 0}),
-    "videomme": VideoMME(name = "videomme", kind = "video", thinking = True, sampling = "card_video", max_tokens = 32768, limit_mm = {"image": 0, "video": 1}),
-    "videomme_nothink": VideoMME(name = "videomme_nothink", kind = "video", thinking = False, sampling = "greedy", max_tokens = 128, limit_mm = {"image": 0, "video": 1}),
-    "mmau": AudioChoice(name = "mmau", kind = "audio", max_tokens = 256),
-    "mmar": AudioChoice(name = "mmar", kind = "audio", max_tokens = 256),
-    "mmsu": MMSU(name = "mmsu", kind = "audio", max_tokens = 256),
-    "vb_openbookqa": VoiceBenchMCQ(name = "vb_openbookqa", kind = "audio", max_tokens = 2048),
-    "vb_mmsu": VoiceBenchMCQ(name = "vb_mmsu", kind = "audio", max_tokens = 2048),
-    "vb_ifeval": VoiceBenchIFEval(name = "vb_ifeval", kind = "audio", max_tokens = 2048),
-    "belebele": Belebele(name = "belebele", kind = "audio", max_tokens = 64),
-    "dailyomni": DailyOmni(name = "dailyomni", kind = "av", max_tokens = 64),
-    "worldsense": WorldSense(name = "worldsense", kind = "av", max_tokens = 128),
+    "mmmu": MMMU(
+        name = "mmmu",
+        kind = "image",
+        max_tokens = CARD_MAX_TOKENS,
+        max_tokens_source = CARD_SOURCE,
+        limit_mm = {"image": 7, "video": 0},
+    ),
+    "mmbench": MMBench(
+        name = "mmbench",
+        kind = "image",
+        max_tokens = CARD_MAX_TOKENS,
+        max_tokens_source = CARD_SOURCE,
+        limit_mm = {"image": 1, "video": 0},
+    ),
+    "ocrbench": OCRBench(
+        name = "ocrbench",
+        kind = "image",
+        max_tokens = CARD_MAX_TOKENS,
+        max_tokens_source = CARD_SOURCE,
+        limit_mm = {"image": 1, "video": 0},
+    ),
+    "mathvista": MathVista(
+        name = "mathvista",
+        kind = "image",
+        max_tokens = CARD_MAX_TOKENS,
+        max_tokens_source = CARD_SOURCE,
+        limit_mm = {"image": 1, "video": 0},
+    ),
+    "videomme": VideoMME(
+        name = "videomme",
+        kind = "video",
+        max_tokens = CARD_MAX_TOKENS,
+        max_tokens_source = CARD_SOURCE,
+        limit_mm = {"image": 0, "video": 1},
+    ),
+    "mmau": AudioChoice(name = "mmau", kind = "audio", max_tokens = CARD_MAX_TOKENS, max_tokens_source = CARD_SOURCE),
+    "mmar": AudioChoice(name = "mmar", kind = "audio", max_tokens = CARD_MAX_TOKENS, max_tokens_source = CARD_SOURCE),
+    "mmsu": MMSU(name = "mmsu", kind = "audio", max_tokens = CARD_MAX_TOKENS, max_tokens_source = CARD_SOURCE),
+    "vb_openbookqa": VoiceBenchMCQ(name = "vb_openbookqa", kind = "audio", max_tokens = CARD_MAX_TOKENS, max_tokens_source = CARD_SOURCE),
+    "vb_mmsu": VoiceBenchMCQ(name = "vb_mmsu", kind = "audio", max_tokens = CARD_MAX_TOKENS, max_tokens_source = CARD_SOURCE),
+    "vb_ifeval": VoiceBenchIFEval(name = "vb_ifeval", kind = "audio", max_tokens = CARD_MAX_TOKENS, max_tokens_source = CARD_SOURCE),
+    "belebele": Belebele(name = "belebele", kind = "audio", max_tokens = CARD_MAX_TOKENS, max_tokens_source = CARD_SOURCE),
+    "dailyomni": DailyOmni(name = "dailyomni", kind = "av", max_tokens = CARD_MAX_TOKENS, max_tokens_source = CARD_SOURCE),
+    "worldsense": WorldSense(name = "worldsense", kind = "av", max_tokens = CARD_MAX_TOKENS, max_tokens_source = CARD_SOURCE),
 }
 # 评测集名称与准备目录（mm_prepare）的对应：VoiceBench 的三个子集共用一个准备目录，Video-MME 两种模式共用一个
 PREP_NAME = {
@@ -521,14 +610,27 @@ PREP_NAME = {
     "vb_openbookqa": "voicebench",
     "vb_mmsu": "voicebench",
     "vb_ifeval": "voicebench",
-    "videomme_nothink": "videomme",
 }
+# 执行与汇总的顺序：识图四项，语音中较快的几项，Video-MME 与 Belebele，最后音视频两项（每做完一个评测集就能比较）
 DEFAULT_ORDER = (
     "mmmu", "mmbench", "ocrbench", "mathvista",
-    "videomme",
-    "mmau", "mmar", "mmsu", "vb_openbookqa", "vb_mmsu", "vb_ifeval", "belebele",
+    "mmau", "mmar", "mmsu", "vb_openbookqa", "vb_mmsu", "vb_ifeval",
+    "videomme", "belebele",
     "dailyomni", "worldsense",
 )
+
+
+def sampling_for(kind: str, mode: str) -> str:
+    """一类输入在一种模式下的采样设置名（SAMPLING 的键）。"""
+    return MODE_SAMPLING[kind][mode]
+
+
+def variant(name: str, mode: str) -> Bench:
+    """评测集在一种模式下的设置：thinking 与 sampling 按模式取，其余与 BENCHES 中的相同（名称不变）。"""
+    if mode not in MODES:
+        raise ValueError(f"未知的模式：{mode}，可选 {MODES}")
+    bench = BENCHES[name]
+    return dataclasses.replace(bench, thinking = mode == "think", sampling = sampling_for(kind = bench.kind, mode = mode))
 
 
 def prep_name(bench: str) -> str:
