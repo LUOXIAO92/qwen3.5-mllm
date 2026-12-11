@@ -26,6 +26,16 @@ predictions.jsonl（逐条：题号、答案、回答原文、抽出的答案、
 forward / generate，pipeline/eval/mm_hf.py，贪心、首步 logits）生成，比较展开后的提示 token、首步 logits 最大的 5 个 token
 与生成结果，写 <out-root>/<模型标签>/<评测集>/check.json。transformers 一侧：纯音频用 --py-audio（有 soundfile），其余用
 --py-hf（有 flash-linear-attention，长序列的线性注意力层需要它）；音视频直接读视频文件（融合 processor 自己解码）。
+
+--rerun-capped：对已有结果补跑写到生成上限（finish_reason 为 length）的请求，不改其他请求。评测集的官方代码设了生成
+上限的（mm_bench 中 Bench.official_max_tokens），补跑用官方的值；没有设的不设人为上限，每条最多写到上下文上限
+（--context-limit，默认取融合模型 config 的 text_config.max_position_embeddings，即 262,144）。采样设置与每题的种子不变。
+补跑结果并回原来的记录，全部记录按现在的打分代码重新打分；原来的文件另存为 predictions.cap<原上限>.jsonl、
+summary.cap<原上限>.json、summary.cap<原上限>.md，summary 的 rerun 字段记下补跑条数、补跑后仍写到上限的条数与上限，
+汇总表的指标说明注明「不设人为上限」。summary 已有 rerun 的项目跳过；有要补跑的请求时才在 gpu.lock 上排队。
+--rerun-limit、--rerun-max-tokens 只用于冒烟测试。
+
+    python -m pipeline.eval.mm_local --models ref,c-frmix-kl32tail-lr1e-6-full@317483 --rerun-capped
 """
 
 from __future__ import annotations
@@ -279,8 +289,22 @@ def worker_request(request: dict, index: int, prompter: Prompter, bench, max_tok
     return row, prompter.expected_len(ids = ids, content = content)
 
 
-def run_vllm(args, model: dict, bench, requests: list, prompter: Prompter, job_dir: Path, log, check: bool = False) -> tuple:
-    """返回 ({rid: 结果行}, engine 记录, 提示长度与准备时不一致的条数)。"""
+def run_vllm(
+    args,
+    model: dict,
+    bench,
+    requests: list,
+    prompter: Prompter,
+    job_dir: Path,
+    log,
+    check: bool = False,
+    request_max_tokens = None,
+    max_model_len: int | None = None,
+) -> tuple:
+    """返回 ({rid: 结果行}, engine 记录, 提示长度与准备时不一致的条数)。
+
+    request_max_tokens（补跑用）：由一条请求展开后的提示长度算出它的生成上限；max_model_len 给出时用它作为 vLLM 的上下文
+    长度（写到这个长度时 vLLM 以 length 结束）。两者都不给时与正式评测相同：每条的上限为 bench.max_tokens。"""
     from pipeline.eval import mm_vllm
     from pipeline.eval.vllm_host import stop_ids_of
 
@@ -305,12 +329,18 @@ def run_vllm(args, model: dict, bench, requests: list, prompter: Prompter, job_d
             check = check,
         )
         job_requests.append(row)
+    if request_max_tokens is not None:
+        for row in job_requests:
+            row["max_tokens"] = int(request_max_tokens(expected[row["index"]]))
+        max_tokens = max(row["max_tokens"] for row in job_requests)
+    if max_model_len is None:
+        max_model_len = max(expected[row["index"]] + row["max_tokens"] for row in job_requests) + 16
     profiled = bench.kind in ("image", "video")
     settings = {
         "max_tokens": max_tokens,
         "stop_token_ids": stop_ids_of(tokenizer = prompter.tokenizer),
         "gpu_memory_utilization": args.gpu_memory_utilization if profiled else args.gpu_memory_utilization_unprofiled,
-        "max_model_len": max(expected.values()) + max_tokens + 16,
+        "max_model_len": max_model_len,
         "max_num_seqs": 256,
         "max_num_batched_tokens": args.max_num_batched_tokens,
         "inflight_factor": 1.25,
@@ -488,6 +518,176 @@ def evaluate(args, model: dict, name: str, prompter: Prompter, log) -> dict:
     return summary
 
 
+# ---------------------------------------------------------------- 补跑写到生成上限的题
+
+
+def context_limit(model_dir: Path) -> int:
+    """语言模型的上下文上限：融合模型 config.json 中 text_config.max_position_embeddings（Qwen3.5-2B 为 262,144）。"""
+    config = json.loads(s = (Path(model_dir) / "config.json").read_text(encoding = "utf-8"))
+    return int(config.get("text_config", config)["max_position_embeddings"])
+
+
+def read_predictions(path: Path) -> list:
+    with open(file = path, encoding = "utf-8") as handle:
+        return [json.loads(s = line) for line in handle if line.strip()]
+
+
+def capped_rids(records: list) -> list:
+    """写到生成上限（finish_reason 为 length）的请求编号，按原来的顺序。"""
+    return [record["rid"] for record in records if record.get("finish_reason") == "length"]
+
+
+def backup_paths(out_dir: Path, cap: int) -> dict:
+    """补跑前的结果另存的文件名：predictions.cap<上限>.jsonl、summary.cap<上限>.json、summary.cap<上限>.md（VoiceBench ifeval
+    另有 ifeval.cap<上限>.json）。"""
+    return {
+        "predictions.jsonl": Path(out_dir) / f"predictions.cap{cap}.jsonl",
+        "summary.json": Path(out_dir) / f"summary.cap{cap}.json",
+        "summary.md": Path(out_dir) / f"summary.cap{cap}.md",
+        "ifeval.json": Path(out_dir) / f"ifeval.cap{cap}.json",
+    }
+
+
+def write_text_atomic(path: Path, text: str) -> None:
+    temporary = Path(path).with_name(Path(path).name + ".tmp")
+    temporary.write_text(data = text, encoding = "utf-8")
+    temporary.replace(target = path)
+
+
+def same_start(old: str, new: str, chars: int = 200) -> bool:
+    """补跑的回答与原来的回答开头 chars 个字符相同（同一个种子在不同批次组成下不一定逐位复现）。"""
+    return old[:chars] == new[:chars]
+
+
+def rerun_capped(args, model: dict, name: str, prompter: Prompter, log) -> dict:
+    """补跑一项（模型，评测集）中写到生成上限的请求，并回原来的记录、重新打分。
+
+    评测集的官方代码设了生成上限的（bench.official_max_tokens），补跑的上限用官方的值；没有设的，补跑时不设人为上限，
+    每条的上限为「上下文上限 − 展开后的提示长度」（vLLM 的上下文长度设为上下文上限，写到它时仍以 length 结束，多半是
+    循环）。采样设置与每题的种子不变。原来的 predictions.jsonl、summary.json、summary.md 先另存为
+    *.cap<原上限>.*（已有的不覆盖），再用补跑的结果替换这些请求的记录，全部记录按现在的打分代码重新打分，写回
+    predictions.jsonl、summary.json、summary.md；summary 的 rerun 字段记下补跑的条数、补跑后仍写到上限的条数和上限。"""
+    bench = BENCHES[name]
+    out_dir = Path(args.out_root) / model["label"] / name
+    old_summary = json.loads(s = (out_dir / "summary.json").read_text(encoding = "utf-8"))
+    records = read_predictions(path = out_dir / "predictions.jsonl")
+    capped = capped_rids(records = records)
+    context = args.context_limit or context_limit(model_dir = args.model_dir)
+    official = bench.official_max_tokens
+    old_cap = int(old_summary.get("max_tokens", bench.max_tokens))
+    todo = list(capped)
+    if official is not None and official <= old_cap:
+        log(f"{model['label']} {name}：官方生成上限 {official}，原上限 {old_cap} 已不低于它，不补跑（写到上限 {len(capped)} 条）")
+        todo = []
+    if args.rerun_limit is not None:
+        todo = todo[:args.rerun_limit]
+    requests = bench_requests(args = args, name = name, limit = old_summary.get("limit"))
+    by_rid = {request["rid"]: request for request in requests}
+    missing = [rid for rid in todo if rid not in by_rid]
+    if missing:
+        raise RuntimeError(f"{name} 的准备目录中找不到 {len(missing)} 条要补跑的请求：{missing[:5]}")
+
+    def limit_of(prompt_len: int) -> int:
+        value = official if official is not None else context - prompt_len
+        if args.rerun_max_tokens is not None:
+            value = min(value, args.rerun_max_tokens)
+        return value
+
+    start = time.perf_counter()
+    outputs = {}
+    engine = None
+    mismatch = 0
+    if todo:
+        log(f"{model['label']} {name}：补跑写到上限 {old_cap} 的 {len(todo)} 条（共 {len(capped)} 条），上限为 "
+            + (f"官方的 {official}" if official is not None else f"上下文上限 {context} − 提示长度"))
+        with GpuLock(path = args.gpu_lock, busy_mib = args.busy_mib, log = log):
+            outputs, engine, mismatch = run_vllm(
+                args = args,
+                model = model,
+                bench = bench,
+                requests = [by_rid[rid] for rid in todo],
+                prompter = prompter,
+                job_dir = Path(args.job_root) / f"{model['label']}-{name}-rerun".replace("@", "-"),
+                log = log,
+                request_max_tokens = limit_of,
+                max_model_len = context if official is None and args.rerun_max_tokens is None else None,
+            )
+    # 先另存原来的结果（已有的另存文件不覆盖：重复补跑时保留最初的版本）
+    backups = backup_paths(out_dir = out_dir, cap = old_cap)
+    for source, target in backups.items():
+        if (out_dir / source).exists() and not target.exists():
+            write_text_atomic(path = target, text = (out_dir / source).read_text(encoding = "utf-8"))
+    # 全部记录按现在的打分代码重新打分：补跑的用新回答，其余用原来的回答原文（predictions.jsonl 的 response）
+    new_records = []
+    texts = {}
+    reran = []
+    for record in records:
+        rid = record["rid"]
+        request = by_rid[rid]
+        extra = {key: record[key] for key in ("new_tokens", "finish_reason") if key in record}
+        raw = record["response"]
+        if rid in outputs:
+            row = outputs[rid]
+            raw = decode(prompter = prompter, ids = row["token_ids"])
+            extra = {
+                "new_tokens": len(row.get("token_ids") or []),
+                "finish_reason": row.get("finish_reason"),
+                "rerun": {
+                    "max_tokens": limit_of(int(row["prompt_len"])) if row.get("prompt_len") else None,
+                    "prompt_len": row.get("prompt_len"),
+                    "old_new_tokens": record.get("new_tokens"),
+                    "same_start": same_start(old = record["response"], new = raw),
+                },
+            }
+            reran.append(rid)
+        texts[rid] = response_text(bench = bench, raw = raw)
+        new_records.append(mm_bench.record_of(bench = bench, request = request, text = texts[rid], raw = raw, extra = extra))
+    summary = dict(old_summary)
+    summary.update({"bench": name, "model": model["label"], **bench.summarize(records = new_records)})
+    if name == "vb_ifeval":
+        summary.update(score_ifeval(
+            args = args,
+            requests = [by_rid[record["rid"]] for record in new_records],
+            records = new_records,
+            texts = texts,
+            out_dir = out_dir,
+        ))
+    tokens = [record.get("new_tokens", 0) for record in new_records]
+    still = [record["rid"] for record in new_records if record["rid"] in reran and record.get("finish_reason") == "length"]
+    rerun = {
+        "capped_before": len(capped),
+        "rerun": len(reran),
+        "still_capped": len(still),
+        "same_start": sum(1 for record in new_records if (record.get("rerun") or {}).get("same_start")),
+        "max_tokens": (
+            f"官方上限 {official}" if official is not None
+            else f"不设人为上限：上下文上限 {context} − 提示长度"
+        ) + (f"（冒烟测试另限 {args.rerun_max_tokens}）" if args.rerun_max_tokens is not None else ""),
+        "context_limit": context,
+        "official_max_tokens": official,
+        "first_pass_max_tokens": old_cap,
+        "rerun_limit": args.rerun_limit,
+        "prompt_len_mismatch": mismatch,
+        "engine": engine,
+        "minutes": round(number = (time.perf_counter() - start) / 60, ndigits = 1),
+        "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    summary.update({
+        "capped": sum(1 for record in new_records if record.get("finish_reason") == "length"),
+        "mean_new_tokens": round(number = sum(tokens) / max(len(tokens), 1), ndigits = 1),
+        "max_new_tokens": max(tokens, default = 0),
+        "rerun": rerun,
+    })
+    write_text_atomic(path = out_dir / "predictions.jsonl", text = "".join(mm_bench.dumps(record = record) + "\n" for record in new_records))
+    write_text_atomic(path = out_dir / "summary.md", text = bench_markdown(summary = summary))
+    write_json(path = out_dir / "summary.json", data = summary)
+    log(
+        f"{model['label']} {name}：补跑 {len(reran)} 条（写到上限的共 {len(capped)} 条），仍写到上限 {len(still)} 条；"
+        f"score {old_summary.get('score')} → {summary['score']}，{rerun['minutes']} 分钟"
+    )
+    return summary
+
+
 def score_ifeval(args, requests: list, records: list, texts: dict, out_dir: Path) -> dict:
     """VoiceBench ifeval：用 pipeline.eval.ifeval.score（--py-ifeval，装有 langdetect、nltk）判定，主指标为 strict / loose 的
     prompt 级、instruction 级四个比例的平均（VoiceBench 的 final）。kwargs 去掉取值为假的项（与 VoiceBench 相同）。"""
@@ -649,23 +849,54 @@ def check(args, model: dict, name: str, prompter: Prompter, log) -> dict:
 # ---------------------------------------------------------------- 汇总表
 
 
+def cap_note(rerun: dict) -> str:
+    """补跑后汇总表中的生成上限说明。"""
+    official = rerun.get("official_max_tokens")
+    if official is None:
+        return "不设人为上限"
+    first = rerun.get("first_pass_max_tokens")
+    if first is not None and first >= official:
+        return f"生成上限 {first:,}（官方 {official:,}）"
+    return f"生成上限为官方的 {official:,}"
+
+
+# 汇总表中另列的分项（summary.json 有这个字段时才列）：评测集 → [(字段, 行名, 指标说明)]
+EXTRA_ROWS = {
+    "mmmu": [("final_first_acc", "mmmu（结尾答案）", "acc（选择题先取回答结尾明确写出的答案，找不到时用官方规则；开放题同官方）")],
+}
+
+
 def summary_table(out_root: Path, labels: list, benches: list) -> tuple:
     header = "| 评测集 | 主指标 | " + " | ".join(labels) + " | 模型卡（思考 / 非思考） |"
     lines = [header, "|" + " --- |" * (len(labels) + 3)]
     data = {}
     for name in benches:
-        cells = []
+        summaries = {}
         for label in labels:
             path = Path(out_root) / label / name / "summary.json"
             if path.exists():
-                summary = json.loads(s = path.read_text(encoding = "utf-8"))
+                summaries[label] = json.loads(s = path.read_text(encoding = "utf-8"))
+        cells = []
+        for label in labels:
+            if label in summaries:
+                summary = summaries[label]
                 data.setdefault(name, {})[label] = summary["score"]
                 cells.append("" if summary["score"] is None else f"{summary['score']}")
             else:
                 cells.append("—")
         card = CARD.get(name)
         card_text = "" if card is None else f"{card['thinking']} / {card['nothink'] if card['nothink'] is not None else '--'}"
-        lines.append(f"| {name} | {METRIC.get(name, 'acc')} | " + " | ".join(cells) + f" | {card_text} |")
+        metric = METRIC.get(name, "acc")
+        if summaries and all("rerun" in summary for summary in summaries.values()):
+            metric += "，" + cap_note(rerun = next(iter(summaries.values()))["rerun"])
+        lines.append(f"| {name} | {metric} | " + " | ".join(cells) + f" | {card_text} |")
+        for key, row_name, row_metric in EXTRA_ROWS.get(name, []):
+            if any(key in summary for summary in summaries.values()):
+                values = [summaries[label].get(key) if label in summaries else None for label in labels]
+                for label, value in zip(labels, values):
+                    if value is not None:
+                        data.setdefault(f"{name}:{key}", {})[label] = value
+                lines.append(f"| {row_name} | {row_metric} | " + " | ".join("—" if value is None else f"{value}" for value in values) + " |  |")
     return "\n".join(lines) + "\n", data
 
 
@@ -716,6 +947,14 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
     parser.add_argument("--skip-prepare", action = "store_true")
     parser.add_argument("--summary-only", action = "store_true")
     parser.add_argument("--dry-run", action = "store_true")
+    parser.add_argument(
+        "--rerun-capped",
+        action = "store_true",
+        help = "补跑已有结果中写到生成上限（finish_reason 为 length）的请求，官方没有设上限的评测集不设人为上限，并回后重新打分（见 rerun_capped）",
+    )
+    parser.add_argument("--context-limit", default = None, type = int, help = "补跑时的上下文上限，默认取融合模型 config 的 text_config.max_position_embeddings")
+    parser.add_argument("--rerun-max-tokens", default = None, type = int, help = "冒烟测试用：补跑的生成上限再取不超过这个值")
+    parser.add_argument("--rerun-limit", default = None, type = int, help = "冒烟测试用：每项只补跑前这么多条")
     return parser.parse_args(args = argv)
 
 
@@ -815,6 +1054,9 @@ def main(argv: list | None = None) -> int:
     if args.summary_only:
         write_summary(args = args, labels = labels, benches = benches)
         return 0
+    if args.rerun_capped:
+        # 补跑只用已经准备好的数据（正式评测用过的），不启动准备
+        args.skip_prepare = True
     limit = args.check or args.limit
     preps = list(dict.fromkeys(mm_bench.prep_name(bench = name) for name in benches))
     process = None if args.skip_prepare else start_prepare(args = args, preps = preps, limit = limit, log = log)
@@ -848,20 +1090,33 @@ def run_all(args, labels: list, benches: list, limit: int | None, process, log) 
         for label in labels:
             model = models[label]
             out_dir = Path(args.out_root) / label / name
-            marker = out_dir / ("check.json" if args.check else "summary.json")
-            if marker.exists():
-                log(f"{label} {name}：已有 {marker.name}，跳过")
-                continue
+            if args.rerun_capped:
+                summary_path = out_dir / "summary.json"
+                if not summary_path.exists():
+                    log(f"{label} {name}：没有 summary.json（还没有正式结果），不补跑")
+                    continue
+                if "rerun" in json.loads(s = summary_path.read_text(encoding = "utf-8")):
+                    log(f"{label} {name}：已经补跑过，跳过")
+                    continue
+            else:
+                marker = out_dir / ("check.json" if args.check else "summary.json")
+                if marker.exists():
+                    log(f"{label} {name}：已有 {marker.name}，跳过")
+                    continue
             out_dir.mkdir(parents = True, exist_ok = True)
             item_log = log_to(path = out_dir / "run.log")
             try:
                 if not args.skip_prepare:
                     wait_prepared(args = args, prep = mm_bench.prep_name(bench = name), limit = limit, process = process, log = item_log)
-                with GpuLock(path = args.gpu_lock, busy_mib = args.busy_mib, log = item_log):
-                    if args.check:
-                        check(args = args, model = model, name = name, prompter = prompter, log = item_log)
-                    else:
-                        evaluate(args = args, model = model, name = name, prompter = prompter, log = item_log)
+                if args.rerun_capped:
+                    # 有要补跑的请求时才在 gpu.lock 上排队（见 rerun_capped）
+                    rerun_capped(args = args, model = model, name = name, prompter = prompter, log = item_log)
+                else:
+                    with GpuLock(path = args.gpu_lock, busy_mib = args.busy_mib, log = item_log):
+                        if args.check:
+                            check(args = args, model = model, name = name, prompter = prompter, log = item_log)
+                        else:
+                            evaluate(args = args, model = model, name = name, prompter = prompter, log = item_log)
             except Stop:
                 raise
             except Exception as error:  # 单项失败不影响其他项

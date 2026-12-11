@@ -6,6 +6,8 @@
   string_match、MMSU 的两种分母、VoiceBench 模板、Belebele、Daily-Omni、WorldSense）。
 - BenchTest：提示的写法（音频、图片、视频、音视频各部分的顺序）、MMBench v1.1 的 CircularEval 展开与汇总、Belebele 按语言
   平均、OCRBench 的 /10 尺度、Video-MME 的两种分母。
+- RerunTest：--rerun-capped 找写到上限的记录、并回、另存原结果、summary 的 rerun 字段、官方上限时不补跑、汇总表的说明。
+- MMMUFinalTest：MMMU 的「结尾答案优先」准确率。
 - PrepareTest：MMBench v1.1 的 TSV（轮换版本按 index % 1,000,000 归到原题、image 为 index 时取原题的图片、只把空字符串
   当作缺失的选项、md5 核对）。
 - LocalTest：每类评测的多模态数量上限、请求种子与题目顺序无关、首步 logits 的比较、汇总表与模型卡列、模型标签的检查点路径、
@@ -325,6 +327,151 @@ class LocalTest(unittest.TestCase):
             )
             env = [value for value in command if value.startswith("PYTHONPATH=")][0]
             self.assertIn(str(Path(root).resolve() / "plugin"), env)
+
+
+class FakeLock:
+    def __init__(self, **_):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def audio_item(item_id: str) -> dict:
+    return {
+        "id": item_id,
+        "media": {"audio": {"path": f"/{item_id}.flac", "duration": 1.0}},
+        "q": {"question": "Who speaks?", "choices": ["(A) Man", "(B) Woman"]},
+        "answer": "(A) Man",
+        "meta": {"task": "t", "category": "c"},
+    }
+
+
+class RerunTest(unittest.TestCase):
+    """mm_local --rerun-capped：找写到上限的记录、补跑（vLLM 用假的代替）、并回、另存原结果、summary 的 rerun 字段。"""
+
+    def setUp(self):
+        self.root = tempfile.TemporaryDirectory()
+        root = Path(self.root.name)
+        prep = root / "prep" / "mmau"
+        prep.mkdir(parents = True)
+        (prep / "items.jsonl").write_text("".join(json.dumps(audio_item(item_id = name)) + "\n" for name in ("q1", "q2", "q3")))
+        (prep / mm_prepare.DONE).write_text("{}")
+        self.out = root / "out" / "ref" / "mmau"
+        self.out.mkdir(parents = True)
+        records = [
+            {"rid": "q1", "response": "A", "new_tokens": 1, "finish_reason": "stop"},
+            {"rid": "q2", "response": "Let me think " * 50, "new_tokens": 256, "finish_reason": "length"},
+            {"rid": "q3", "response": "B", "new_tokens": 1, "finish_reason": "stop"},
+        ]
+        (self.out / "predictions.jsonl").write_text("".join(json.dumps(record) + "\n" for record in records))
+        self.old_summary = {"bench": "mmau", "model": "ref", "score": 33.33, "n": 3, "max_tokens": 256, "limit": None, "capped": 1}
+        (self.out / "summary.json").write_text(json.dumps(self.old_summary))
+        (self.out / "summary.md").write_text("old")
+        self.args = SimpleNamespace(
+            out_root = root / "out",
+            prep_root = root / "prep",
+            job_root = root / "jobs",
+            gpu_lock = root / "gpu.lock",
+            busy_mib = 3000,
+            model_dir = root,
+            context_limit = 1000,
+            rerun_max_tokens = None,
+            rerun_limit = None,
+            limit = None,
+        )
+        self.model = {"label": "ref", "export": root / "export", "projector": None, "language_model": None}
+        self.prompter = SimpleNamespace(tokenizer = SimpleNamespace(decode = lambda token_ids, skip_special_tokens: "A"))
+        self.calls = []
+
+    def tearDown(self):
+        self.root.cleanup()
+
+    def fake_run_vllm(self, **kwargs):
+        self.calls.append(kwargs)
+        outputs = {request["rid"]: {"token_ids": [1, 2, 3], "finish_reason": "stop", "prompt_len": 100} for request in kwargs["requests"]}
+        return outputs, {"engine": "fake"}, 0
+
+    def run_rerun(self):
+        with mock.patch.object(target = mm_local, attribute = "run_vllm", new = self.fake_run_vllm), \
+                mock.patch.object(target = mm_local, attribute = "GpuLock", new = FakeLock):
+            return mm_local.rerun_capped(args = self.args, model = self.model, name = "mmau", prompter = self.prompter, log = lambda message: None)
+
+    def test_capped_rids(self):
+        records = [{"rid": "a", "finish_reason": "length"}, {"rid": "b", "finish_reason": "stop"}, {"rid": "c"}]
+        self.assertEqual(mm_local.capped_rids(records = records), ["a"])
+        self.assertEqual(mm_local.backup_paths(out_dir = Path("/o"), cap = 16384)["predictions.jsonl"], Path("/o/predictions.cap16384.jsonl"))
+
+    def test_rerun_merges_and_backs_up(self):
+        summary = self.run_rerun()
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual([request["rid"] for request in self.calls[0]["requests"]], ["q2"])
+        self.assertEqual(self.calls[0]["request_max_tokens"](100), 900)
+        self.assertEqual(self.calls[0]["max_model_len"], 1000)
+        self.assertEqual(json.loads((self.out / "summary.cap256.json").read_text()), self.old_summary)
+        self.assertEqual((self.out / "summary.cap256.md").read_text(), "old")
+        self.assertEqual(len((self.out / "predictions.cap256.jsonl").read_text().splitlines()), 3)
+        records = mm_local.read_predictions(path = self.out / "predictions.jsonl")
+        self.assertEqual([record["rid"] for record in records], ["q1", "q2", "q3"])
+        self.assertEqual(records[1]["finish_reason"], "stop")
+        self.assertEqual(records[1]["rerun"]["max_tokens"], 900)
+        self.assertEqual(records[1]["rerun"]["old_new_tokens"], 256)
+        self.assertTrue(records[1]["correct"])
+        self.assertEqual(summary["score"], 66.67)
+        self.assertEqual(summary["capped"], 0)
+        self.assertEqual(summary["max_tokens"], 256)
+        rerun = summary["rerun"]
+        self.assertEqual((rerun["capped_before"], rerun["rerun"], rerun["still_capped"]), (1, 1, 0))
+        self.assertIn("不设人为上限", rerun["max_tokens"])
+        self.assertEqual(json.loads((self.out / "summary.json").read_text())["rerun"]["rerun"], 1)
+        # 再补跑一次时不覆盖最初另存的文件
+        self.run_rerun()
+        self.assertEqual(json.loads((self.out / "summary.cap256.json").read_text()), self.old_summary)
+
+    def test_official_cap_keeps_first_pass(self):
+        with mock.patch.object(target = mm_bench.BENCHES["mmau"], attribute = "official_max_tokens", new = 256):
+            summary = self.run_rerun()
+        self.assertEqual(self.calls, [])
+        self.assertEqual((summary["rerun"]["capped_before"], summary["rerun"]["rerun"]), (1, 0))
+        self.assertEqual(summary["capped"], 1)
+        self.assertEqual(mm_local.cap_note(rerun = summary["rerun"]), "生成上限 256（官方 256）")
+
+    def test_official_cap_above_first_pass(self):
+        with mock.patch.object(target = mm_bench.BENCHES["mmau"], attribute = "official_max_tokens", new = 2560):
+            summary = self.run_rerun()
+        self.assertEqual(self.calls[0]["request_max_tokens"](100), 2560)
+        self.assertIsNone(self.calls[0]["max_model_len"])
+        self.assertEqual(summary["rerun"]["rerun"], 1)
+        self.assertEqual(mm_local.cap_note(rerun = summary["rerun"]), "生成上限为官方的 2,560")
+
+    def test_summary_table_marks_uncapped(self):
+        self.run_rerun()
+        table, _ = mm_local.summary_table(out_root = self.args.out_root, labels = ["ref"], benches = ["mmau"])
+        self.assertIn("acc（string_match），不设人为上限", table)
+
+
+class MMMUFinalTest(unittest.TestCase):
+    def test_final_first_acc(self):
+        bench = mm_bench.BENCHES["mmmu"]
+        item = {
+            "id": "validation_X_1",
+            "media": {"images_by_number": {}},
+            "q": {"question": "Q", "options": ["1", "2", "3"], "question_type": "multiple-choice"},
+            "answer": "B",
+            "meta": {},
+        }
+        request = {"rid": item["id"], "item": item}
+        text = "Option (A) looks wrong, (C) too.\n\nAnswer: B"
+        record = mm_bench.record_of(bench = bench, request = request, text = text, raw = text)
+        self.assertEqual(record["final"], "B")
+        self.assertTrue(record["correct_final"])
+        summary = bench.summarize(records = [record])
+        self.assertEqual(summary["final_first_acc"], 100.0)
+        self.assertEqual(summary["final_found"], 1)
+        self.assertEqual(summary["final_differs"], int(record["pred"] != "B"))
 
 
 if __name__ == "__main__":

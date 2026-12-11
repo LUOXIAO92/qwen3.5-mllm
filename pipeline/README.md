@@ -205,6 +205,8 @@ WORK_DIR=<工作目录> nohup setsid <工作目录>/envs/mllm-eval/bin/python -m
     --models ref,c-frmix-kl32tail-lr1e-6-full@317483 >> <工作目录>/data/T72/logs/run_mm.log 2>&1 < /dev/null &
 ```
 
+正式评测的生成上限（`mm_bench.py` 中各评测集的 `max_tokens`）是为了控制用时设的。正式评测之后用 `--rerun-capped` 只补跑写到这个上限（finish_reason 为 length）的题：评测集的官方代码自己设了生成上限的，补跑用官方的值；官方没有设的，补跑时不设人为上限，只受模型的上下文长度（262,144 个 token）限制。每题的种子与采样设置不变；vLLM 在不同的批次组成下不能逐位复现同一条回答，补跑得到的是同一题的一次新采样，summary 的 `rerun.same_start` 记下补跑回答与原回答开头 200 个字符相同的条数。补跑结果并回原来的记录并全部重新打分，原来的 `predictions.jsonl`、`summary.json`、`summary.md` 另存为 `*.cap<原上限>.*`；summary 的 `rerun` 字段记下补跑了多少题、补跑后仍写到上下文上限的有多少（多半是循环）。MMMU 另列「结尾答案优先」的准确率：官方的 parse_multi_choice_response 只要在推理中见到带括号的选项字母，就忽略结尾写明的答案，这一项先取回答结尾明确写出的答案（`mm_score.final_answer_letter`），找不到时再用官方规则，主指标仍为官方抽取。
+
 ## 8. 在 Google Colab 上训练
 
 本机的训练可以在 Colab 上续训。训练音频按训练计划打包成约 1 GB 的 tar 分片上传到 Google Drive，Colab 上只在本地保留常驻分片和一段滚动窗口，训练程序按位置读出原始字节再解码（`--audio-shards`）。打包、上传、Colab 单元格和存储桶测试的步骤见 [colab/README.md](colab/README.md)。
