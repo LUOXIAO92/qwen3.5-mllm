@@ -12,7 +12,8 @@ vllm_generate 的函数（sampling_params、generate_all、inflight_limit）。
   mm_processor_kwargs（交给预处理的参数，例如 cap_pixels_per_frame）、skip_mm_profiling（音频与音视频为真）、
   return_prompt_ids（结果中写出 vLLM 展开后的提示 token id，用来与 transformers 核对）、loop_check_every（大于 0 时生成中
   检测循环并提前结束，每条每多生成这么多 token 判定一次，见 pipeline/eval/loop_stop.py；不给或为 0 时不检测）、
-  loop_near_wait（检测循环时必须给：近似循环判出后再等的 token 数 N，由用户确定）；
+  loop_near_wait（检测循环时必须给：近似循环判出后再等的 token 数 N，由用户确定）、llm_repeat（可选，{"start", "every"}：
+  检测循环时另加 LLM 重复判定，请求写到 <任务目录>/llm/requests/，由宿主机转发，见 pipeline/eval/llm_repeat.py）；
 - requests.jsonl：每行 {"index", "seed", "prompt_token_ids", "max_tokens"，可选 "images"（图片文件路径的列表，按提示中
   <|image_pad|> 的顺序）、"video"（{"frames": .npy 路径, "meta": 元数据}）、"audio"（16 kHz 单声道 FLAC 路径）、
   "av"（{"frames", "audio", "meta"}，mm_media.prepare_av 写出的文件）、"logprobs"}。图片和视频文件已经缩放好
@@ -158,11 +159,25 @@ def run(job_dir: Path, log) -> None:
 
         if job.get("loop_near_wait") is None:
             raise RuntimeError("job.json 没有 loop_near_wait（近似循环判出后再等的 token 数 N，由用户确定）")
+        llm_side = None
+        decode = None
+        if job.get("llm_repeat"):
+            from pipeline.eval.llm_repeat import WorkerSide
+
+            llm_side = WorkerSide(llm_dir = job_dir / "llm", start = int(job["llm_repeat"]["start"]), every = int(job["llm_repeat"]["every"]))
+            tokenizer = llm.get_tokenizer()
+
+            def decode(ids):
+                return tokenizer.decode(ids)
+
+            log(f"LLM 重复判定：生成到 {llm_side.start} 个 token 起，每多 {llm_side.every} 个 token 判定一次（宿主机转发）")
         generator = LoopStopEngine(
             engine = llm.llm_engine,
             every = loop_every,
             near_wait = int(job["loop_near_wait"]),
             delta = RequestOutputKind.DELTA,
+            llm = llm_side,
+            decode = decode,
         )
         log(f"生成中检测循环：每多生成 {loop_every} 个 token 判定一次，近似循环判出后再等 {job['loop_near_wait']} 个 token")
     output_kind = RequestOutputKind.DELTA if loop_every > 0 else RequestOutputKind.FINAL_ONLY
@@ -195,6 +210,8 @@ def run(job_dir: Path, log) -> None:
             extra["loop_onset"] = int(output.loop_onset)
             if output.loop_armed_at is not None:
                 extra["loop_armed_at"] = int(output.loop_armed_at)
+        if getattr(output, "llm_checks", None):
+            extra["llm_checks"] = output.llm_checks
         if request.get("logprobs") is not None:
             extra["logprobs"] = logprob_rows(entries = output.outputs[0].logprobs, steps = steps)
         extras[index] = extra

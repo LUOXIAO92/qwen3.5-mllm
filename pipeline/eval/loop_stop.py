@@ -21,6 +21,10 @@ token id 判定，每条请求每多生成 every 个 token 判定一次。用户
 （generate_all 本身不改）。请求要用 RequestOutputKind.DELTA，每一步取到各条新生成的 token 累加起来；step() 只向
 generate_all 交出结束的请求（自己写完的、写到上限的、因循环中止的），token_ids 为这条请求生成的全部 token。不支持逐步的
 对数概率（logprobs）。离线测算（pipeline/eval/loop_sim.py）用同一个 LoopJudge。
+
+另可加 LLM 重复判定（llm 为 pipeline.eval.llm_repeat.WorkerSide，decode 把 token id 解码成文字）：每条请求生成到 llm.start 个
+token 起、每多 llm.every 个 token，把已生成的全部文字交给宿主机转发的判定模型；同一条请求同时只有一个判定在等。判定为 yes 时中止
+这条请求，loop_kind 为 "llm"，loop_onset 为送去判定时的 token 数。各次判定记在结果的 llm_checks 中。
 """
 
 from __future__ import annotations
@@ -94,7 +98,7 @@ class LoopStopEngine:
     token 数（N）；delta：RequestOutputKind.DELTA，add_request 时核对请求的 output_kind。
     """
 
-    def __init__(self, engine, every: int, near_wait: int, delta):
+    def __init__(self, engine, every: int, near_wait: int, delta, llm = None, decode = None):
         if every <= 0:
             raise ValueError(f"every 必须大于 0：{every}")
         if near_wait is None or near_wait < 0:
@@ -109,7 +113,16 @@ class LoopStopEngine:
         self.stopped = set()
         self.checks = 0
         self.check_seconds = 0.0
-        self.loops = {"exact": 0, "near": 0}
+        self.loops = {"exact": 0, "near": 0, "llm": 0}
+        if llm is not None and decode is None:
+            raise ValueError("启用 LLM 重复判定时必须给出 decode")
+        self.llm = llm
+        self.decode = decode
+        self.llm_next = {}
+        self.llm_pending = {}
+        self.llm_checks = {}
+        self.prompt_ids = {}
+        self.llm_totals = {"checks": 0, "yes": 0, "no": 0, "failed": 0, "dropped": 0, "prompt_tokens": 0, "cached_tokens": 0}
 
     def add_request(self, request_id: str, prompt, params) -> None:
         if params.output_kind != self.delta:
@@ -119,6 +132,9 @@ class LoopStopEngine:
         self.tokens[request_id] = []
         self.judges[request_id] = LoopJudge(near_wait = self.near_wait)
         self.next_check[request_id] = self.every
+        if self.llm is not None:
+            self.llm_next[request_id] = self.llm.start
+            self.llm_checks[request_id] = []
         self.engine.add_request(request_id = request_id, prompt = prompt, params = params)
 
     def has_unfinished_requests(self) -> bool:
@@ -144,6 +160,11 @@ class LoopStopEngine:
             armed = self.judges[output.request_id].armed_at
             armed = len(ids) if armed is None else armed
         completion = SimpleNamespace(token_ids = ids, finish_reason = reason, logprobs = None)
+        if self.llm is not None and output.request_id in self.llm_pending:
+            # 结束时还有判定没回来：不再等，记为放弃
+            name, at = self.llm_pending.pop(output.request_id)
+            self.llm_checks[output.request_id].append({"at": at, "verdict": None, "dropped": True})
+            self.llm_totals["dropped"] += 1
         return SimpleNamespace(
             request_id = output.request_id,
             prompt_token_ids = output.prompt_token_ids,
@@ -153,15 +174,65 @@ class LoopStopEngine:
             loop_kind = kind,
             loop_onset = onset,
             loop_armed_at = armed,
+            llm_checks = self.llm_checks.get(output.request_id),
         )
 
-    def step(self) -> list:
+    def poll_llm(self) -> list:
+        """取回已经写好的判定结果；判定为 yes 的请求中止，返回这些请求的结束结果。"""
         done = []
+        for request_id, (name, at) in list(self.llm_pending.items()):
+            if request_id in self.stopped:
+                del self.llm_pending[request_id]
+                continue
+            result = self.llm.result(name = name)
+            if result is None:
+                continue
+            del self.llm_pending[request_id]
+            verdict = result.get("verdict")
+            ids = self.tokens[request_id]
+            self.llm_checks[request_id].append({
+                "at": at,
+                "verdict": verdict,
+                "returned_at": len(ids),
+                "prompt_tokens": result.get("prompt_tokens"),
+                "cached_tokens": result.get("cached_tokens"),
+                "seconds": result.get("seconds"),
+                "error": result.get("error"),
+            })
+            self.llm_totals["checks"] += 1
+            self.llm_totals["prompt_tokens"] += int(result.get("prompt_tokens") or 0)
+            self.llm_totals["cached_tokens"] += int(result.get("cached_tokens") or 0)
+            if verdict not in ("yes", "no"):
+                self.llm_totals["failed"] += 1
+                continue
+            self.llm_totals[verdict] += 1
+            if verdict == "no":
+                continue
+            self.engine.abort_request(request_ids = [request_id])
+            self.stopped.add(request_id)
+            self.loops["llm"] += 1
+            output = SimpleNamespace(request_id = request_id, prompt_token_ids = self.prompt_ids.get(request_id))
+            done.append(self.finished(output = output, ids = ids, reason = "loop", kind = "llm", onset = at))
+        return done
+
+    def submit_llm(self, request_id: str, ids: list) -> None:
+        """到了判定点、且这条请求没有判定在等时，送出已生成的全部文字；下一个判定点在当前长度之后。"""
+        if request_id in self.llm_pending or len(ids) < self.llm_next[request_id]:
+            return
+        name = self.llm.submit(request_id = request_id, at = len(ids), text = self.decode(ids))
+        self.llm_pending[request_id] = (name, len(ids))
+        while self.llm_next[request_id] <= len(ids):
+            self.llm_next[request_id] += self.llm.every
+
+    def step(self) -> list:
+        done = self.poll_llm() if self.llm is not None else []
         for output in self.engine.step():
             request_id = output.request_id
             if request_id in self.stopped:
                 continue
             completion = output.outputs[0]
+            if request_id not in self.prompt_ids:
+                self.prompt_ids[request_id] = output.prompt_token_ids
             ids = self.tokens[request_id]
             ids.extend(int(token) for token in completion.token_ids)
             if output.finished:
@@ -176,6 +247,8 @@ class LoopStopEngine:
                     onset = onset,
                 ))
                 continue
+            if self.llm is not None:
+                self.submit_llm(request_id = request_id, ids = ids)
             if len(ids) < self.next_check[request_id]:
                 continue
             self.next_check[request_id] = (len(ids) // self.every + 1) * self.every
@@ -195,4 +268,5 @@ class LoopStopEngine:
             "check_seconds": round(number = self.check_seconds, ndigits = 2),
             "loops_exact": self.loops["exact"],
             "loops_near": self.loops["near"],
+            **({"llm": {"start": self.llm.start, "every": self.llm.every, "stopped": self.loops["llm"], **self.llm_totals}} if self.llm is not None else {}),
         }

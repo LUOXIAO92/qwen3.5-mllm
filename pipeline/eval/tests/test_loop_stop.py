@@ -270,3 +270,92 @@ class SmokeTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FakeLlmSide:
+    """容器一侧的替身：送出的判定在 delay 次查询之后有结果；verdict(请求编号, 判定点) 给出判定。"""
+
+    def __init__(self, start: int, every: int, verdict, delay: int = 2):
+        self.start = start
+        self.every = every
+        self.verdict = verdict
+        self.delay = delay
+        self.sent = []
+        self.polls = {}
+
+    def submit(self, request_id, at, text):
+        name = f"{request_id}-{at}"
+        self.sent.append((request_id, at, text))
+        self.polls[name] = 0
+        return name
+
+    def result(self, name):
+        self.polls[name] += 1
+        if self.polls[name] <= self.delay:
+            return None
+        request_id, at = name.rsplit("-", 1)
+        return {"verdict": self.verdict(request_id, int(at)), "prompt_tokens": int(at), "cached_tokens": 0, "seconds": 0.1, "error": None}
+
+
+class LlmCheckTest(unittest.TestCase):
+    def run_llm(self, plans: dict, side: FakeLlmSide):
+        engine = FakeStreamingEngine(plans = plans, seed = 7)
+        wrapped = LoopStopEngine(engine = engine, every = 64, near_wait = 1024, delta = DELTA, llm = side, decode = lambda ids: f"{len(ids)} tokens")
+        outputs = {}
+        requests = [{"index": index, "seed": index, "prompt_token_ids": [index]} for index in range(len(plans))]
+        results = vllm_generate.generate_all(
+            engine = wrapped,
+            requests = requests,
+            make_params = lambda request: SimpleNamespace(output_kind = DELTA, logprobs = None),
+            max_inflight = 4,
+            log = lambda message: None,
+            collect = lambda index, output: outputs.__setitem__(index, output),
+        )
+        return results, outputs, engine, wrapped
+
+    def test_yes_stops_and_no_continues(self):
+        rng = random.Random(11)
+        long_ids = random_ids(rng = rng, count = 900)
+        plans = {"r0": (long_ids, "length"), "r1": (random_ids(rng = rng, count = 900), "length")}
+        side = FakeLlmSide(start = 300, every = 200, verdict = lambda request_id, at: "yes" if request_id == "r0" and at >= 500 else "no")
+        results, outputs, engine, wrapped = self.run_llm(plans = plans, side = side)
+        ids, reason = results[0]
+        self.assertEqual(reason, "loop")
+        self.assertEqual(outputs[0].loop_kind, "llm")
+        checks = outputs[0].llm_checks
+        self.assertEqual([check["verdict"] for check in checks], ["no", "yes"])
+        self.assertEqual(outputs[0].loop_onset, checks[-1]["at"])
+        self.assertGreaterEqual(checks[0]["at"], 300)
+        self.assertGreaterEqual(checks[1]["at"], 500)
+        # 判定结果回来之前生成还在继续：停下的长度不小于送出时的长度
+        self.assertGreaterEqual(len(ids), checks[-1]["at"])
+        self.assertEqual(ids, long_ids[: len(ids)])
+        self.assertIn("r0", engine.aborted)
+        # 判定一直为 no 的请求写到底，各次判定都记下
+        self.assertEqual(results[1][1], "length")
+        self.assertTrue(all(check["verdict"] == "no" for check in outputs[1].llm_checks if not check.get("dropped")))
+        stats = wrapped.stats()["llm"]
+        self.assertEqual(stats["stopped"], 1)
+        self.assertEqual(stats["yes"], 1)
+
+    def test_failed_verdict_continues_and_pending_dropped(self):
+        rng = random.Random(12)
+        plans = {"r0": (random_ids(rng = rng, count = 700), "length"), "r1": (random_ids(rng = rng, count = 330) + [248046], "stop")}
+        side = FakeLlmSide(start = 300, every = 200, verdict = lambda request_id, at: None, delay = 60)
+        results, outputs, engine, wrapped = self.run_llm(plans = plans, side = side)
+        self.assertEqual(results[0][1], "length")
+        self.assertEqual(results[1][1], "stop")
+        stats = wrapped.stats()["llm"]
+        self.assertGreaterEqual(stats["failed"], 1)
+        self.assertEqual(stats["stopped"], 0)
+        # 短的请求在判定回来前就写完了：判定记为放弃
+        self.assertTrue(any(check.get("dropped") for check in outputs[1].llm_checks))
+        self.assertEqual(engine.aborted, [])
+
+    def test_thresholds(self):
+        from pipeline.eval.llm_repeat import parse_verdict, thresholds
+
+        self.assertEqual(thresholds(max_tokens = 81920), [32768, 49152, 65536])
+        self.assertEqual(parse_verdict(content = "is_repeating: yes"), "yes")
+        self.assertEqual(parse_verdict(content = "**is_repeating:** No"), "no")
+        self.assertIsNone(parse_verdict(content = ""))

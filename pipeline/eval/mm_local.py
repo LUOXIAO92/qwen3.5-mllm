@@ -368,6 +368,17 @@ def run_vllm(args, model: dict, bench, requests: list, prompter: Prompter, job_d
         "loop_near_wait": None if check else args.loop_near_wait,
         **sampling,
     }
+    llm_bridge = None
+    if args.llm_repeat_detection and not check:
+        # 任务目录里只写判定点；连接设置（地址、模型、key）只交给宿主机上的转发线程
+        settings["llm_repeat"] = {"start": args.llm_start, "every": args.llm_every}
+        llm_bridge = {
+            "base_url": args.llm_base_url,
+            "model": args.llm_model,
+            "api_key": args.llm_api_key,
+            "reasoning_effort": args.llm_reasoning_effort,
+            "workers": args.llm_workers,
+        }
     if check:
         settings.update(max_logprobs = 5, logprobs_mode = "raw_logits", logprob_steps = 1)
     results, engine = mm_vllm.run_mm_job(
@@ -382,6 +393,7 @@ def run_vllm(args, model: dict, bench, requests: list, prompter: Prompter, job_d
         log = log,
         image = args.image,
         keep_job = args.keep_job,
+        llm_bridge = llm_bridge,
     )
     engine.update({key: settings[key] for key in ("gpu_memory_utilization", "max_model_len", "max_num_batched_tokens", "max_inflight", "skip_mm_profiling")})
     outputs = {}
@@ -524,6 +536,8 @@ def evaluate(args, model: dict, name: str, mode: str, prompter: Prompter, log) -
             extra["loop_onset"] = row["loop_onset"]
             if row.get("loop_armed_at") is not None:
                 extra["loop_armed_at"] = row["loop_armed_at"]
+        if row.get("llm_checks"):
+            extra["llm_checks"] = row["llm_checks"]
         if bench.thinking and not bench.RAW_THINKING:
             extra["finished_thinking"] = "</think>" in raw
         records.append(unfinished_wrong(record = mm_bench.record_of(
@@ -555,6 +569,11 @@ def evaluate(args, model: dict, name: str, mode: str, prompter: Prompter, log) -
         "loop_stopped": sum(1 for record in records if record.get("finish_reason") == "loop"),
         "loop_stopped_exact": sum(1 for record in records if record.get("loop_kind") == "exact"),
         "loop_stopped_near": sum(1 for record in records if record.get("loop_kind") == "near"),
+        "loop_stopped_llm": sum(1 for record in records if record.get("loop_kind") == "llm"),
+        "llm_repeat": (
+            {"start": args.llm_start, "every": args.llm_every, **((engine.get("loop_check") or {}).get("llm") or {})}
+            if args.llm_repeat_detection else None
+        ),
         "mean_new_tokens": round(number = sum(tokens) / max(len(tokens), 1), ndigits = 1),
         "max_new_tokens": max(tokens, default = 0),
         "prompt_len_mismatch": mismatch,
@@ -779,6 +798,19 @@ def settings_text(results: dict | None = None) -> str:
         f"再生成 N 个 token，到那时最新的窗口仍达 0.75 才停（{near_wait_text(results = results)}）。写到上限的回答结束时按同样的规则再判定一次。"
         "停下的回答照常打分：思考模式没写完思考的按答错，非思考模式从截断处之前的文字中抽答案；是否本可以在之后答完无法判断。各表下"
         "列出原样循环、近似循环各停了多少条。以上设置用户 12-11 确认。\n"
+        + llm_repeat_text(results = results)
+    )
+
+
+def llm_repeat_text(results: dict | None) -> str:
+    """用了 LLM 重复判定的项目：判定点与停下的条数说明（不写判定模型与服务的名字）。"""
+    used = [summary for summary in (results or {}).values() if summary.get("llm_repeat")]
+    if not used:
+        return ""
+    first = used[0]["llm_repeat"]
+    return (
+        f"\n另加 LLM 重复判定（{len(used)} 项启用；之前做完的项目没有）：回答生成到 {first['start']:,} 个 token 起，每多 {first['every']:,} 个 token "
+        "把已生成的全文交给一个外部 LLM，只回答 is_repeating: yes / no，yes 时中止（记为循环，表下的「LLM」）；判定失败时继续生成。\n"
     )
 
 
@@ -877,8 +909,9 @@ def loop_table(results: dict, rows: list, labels: list, names: list) -> str:
             else:
                 total = summary.get("responses", summary.get("n"))
                 if "loop_stopped_exact" in summary:
+                    llm_part = f"，LLM {summary['loop_stopped_llm']}" if summary.get("llm_repeat") else ""
                     cells.append(
-                        f"{summary['loop_stopped']}（原样 {summary['loop_stopped_exact']}，近似 {summary['loop_stopped_near']}）/ {total}"
+                        f"{summary['loop_stopped']}（原样 {summary['loop_stopped_exact']}，近似 {summary['loop_stopped_near']}{llm_part}）/ {total}"
                     )
                 else:
                     cells.append(f"{summary['loop_stopped']} / {total}")
@@ -1036,6 +1069,19 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
         type = int,
         help = "近似循环判出后再生成这么多 token（N），到那时最新的窗口仍达阈值才停（0 为判出即停）；默认为用户 12-11 确定的 1024",
     )
+    parser.add_argument(
+        "--llm-repeat-detection",
+        action = "store_true",
+        help = "另加 LLM 重复判定（显式给出才启用）：生成到 --llm-start 个 token 起、每多 --llm-every 个 token 由判定模型回答 "
+        "is_repeating: yes / no，yes 时中止（见 pipeline/eval/llm_repeat.py）；要同时开着循环检测（--loop-check-every 大于 0）",
+    )
+    parser.add_argument("--llm-base-url", default = None, help = "判定模型的 OpenAI 兼容地址（到 /v1 为止）")
+    parser.add_argument("--llm-api-key", default = None, help = "判定模型的 API key（可选，本地模型可以不给）")
+    parser.add_argument("--llm-model", default = None, help = "判定模型名")
+    parser.add_argument("--llm-reasoning-effort", default = None, help = "给判定模型的 reasoning_effort（可选，不给就不传）")
+    parser.add_argument("--llm-start", default = 32768, type = int, help = "第一次判定时已生成的 token 数")
+    parser.add_argument("--llm-every", default = 16384, type = int, help = "之后每多生成这么多 token 再判定一次")
+    parser.add_argument("--llm-workers", default = 8, type = int, help = "宿主机上同时进行的判定请求数")
     parser.add_argument("--workers", default = 12, type = int, help = "准备数据的进程数")
     parser.add_argument("--limit", default = None, type = int, help = "每个评测集只做前这么多条请求（冒烟测试）")
     parser.add_argument("--check", default = 0, type = int, help = "大于 0 时只做 vLLM 与 transformers 的核对（每个评测集前这么多条）")
@@ -1185,6 +1231,8 @@ def main(argv: list | None = None) -> int:
     if args.summary_only:
         write_summary(args = args, plan = plan)
         return 0
+    if args.llm_repeat_detection and (not args.llm_base_url or not args.llm_model or args.loop_check_every <= 0):
+        raise SystemExit("--llm-repeat-detection 需要 --llm-base-url、--llm-model，并且 --loop-check-every 大于 0")
     if args.loop_check_every > 0 and (args.loop_near_wait is None or args.loop_near_wait < 0):
         raise SystemExit(f"--loop-near-wait 必须是不小于 0 的整数（现在为 {args.loop_near_wait}）")
     limit = args.check or args.limit
