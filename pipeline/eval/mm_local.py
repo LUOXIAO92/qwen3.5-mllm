@@ -30,11 +30,13 @@ forward / generate，pipeline/eval/mm_hf.py，贪心、首步 logits）生成，
 与生成结果，写 <out-root>/<模型标签>/<评测集>/check.json。transformers 一侧：纯音频用 --py-audio（有 soundfile），其余用
 --py-hf（有 flash-linear-attention，长序列的线性注意力层需要它）；音视频直接读视频文件（融合 processor 自己解码）。
 
---redo：整项重跑指定的（模型，评测集）。已有结果的 summary.json 中生成上限（max_tokens）或题数范围（limit）与现在的设置
-不同时，先把整个结果目录改名另存为 <评测集>.cap<旧上限>（例如 mmmu.cap16384），再照常评测；另存的目录汇总时不读。另存
-目录已经存在时报错退出，不覆盖。已是现在设置的结果照常跳过，所以重跑中断后再运行同一条命令只做剩下的项目。
+--redo：整项重跑。按评测集判断：指定的模型中只要有一个的结果有回答写到了旧的生成上限（summary.json 的 capped 大于 0，
+且 max_tokens 与现在的设置不同），或题数范围（limit）与现在的不同，这个评测集各模型还不是现在设置的结果都先把整个结果
+目录改名另存为 <评测集>.cap<旧上限>（例如 mmmu.cap16384），再照常评测，模型之间设置相同；另存的目录汇总时不读。另存目录
+已经存在时报错退出，不覆盖。各模型都没有回答写到旧上限的评测集与按现在的上限运行在统计上相同，不重跑；已是现在设置的
+结果照常跳过，所以重跑中断后再运行同一条命令只做剩下的项目。
 
-    python -m pipeline.eval.mm_local --models ref,c-frmix-kl32tail-lr1e-6-full@317483 --benches mmmu,mathvista,videomme --redo
+    python -m pipeline.eval.mm_local --models ref,c-frmix-kl32tail-lr1e-6-full@317483 --redo
 """
 
 from __future__ import annotations
@@ -672,23 +674,24 @@ EXTRA_ROWS = {
 
 
 def cap_note(name: str, summaries: dict) -> str:
-    """汇总表的生成上限说明：各模型结果所用的 max_tokens 与来源（与现在的设置不同时注明为旧上限）；还没有结果时写现在的
-    设置。"""
+    """汇总表的生成上限说明。各模型的结果都用现在的上限时写「生成上限 81,920（模型卡建议）」；有结果按旧上限运行时注明：
+    没有回答写到旧上限的，与按现在的上限运行在统计上相同；有回答写到旧上限的，注明条数（要用 --redo 整项重跑）。"""
     bench = BENCHES[name]
-
-    def text(value) -> str:
+    current = f"生成上限 {bench.max_tokens:,}（{bench.max_tokens_source}）" if bench.max_tokens_source else f"生成上限 {bench.max_tokens:,}"
+    old = []
+    for label, summary in summaries.items():
+        value = summary.get("max_tokens")
+        if value == bench.max_tokens:
+            continue
+        capped = summary.get("capped")
         if value is None:
-            return "未记录"
-        source = bench.max_tokens_source if value == bench.max_tokens else "旧上限"
-        return f"{value:,}（{source}）" if source else f"{value:,}"
-
-    caps = {label: summary.get("max_tokens") for label, summary in summaries.items()}
-    values = set(caps.values())
-    if not values:
-        return f"生成上限 {text(value = bench.max_tokens)}"
-    if len(values) == 1:
-        return f"生成上限 {text(value = next(iter(values)))}"
-    return "生成上限 " + "，".join(f"{label} {text(value = value)}" for label, value in caps.items())
+            old.append(f"{label} 未记录上限")
+        elif capped == 0:
+            old.append(f"{label} 按旧上限 {value:,} 运行，没有回答写到上限")
+        else:
+            count = "写到上限的条数未记录" if capped is None else f"{capped} 条写到上限"
+            old.append(f"{label} 按旧上限 {value:,} 运行，{count}，待重跑")
+    return current + (f"（{'；'.join(old)}）" if old else "")
 
 
 # 汇总表分两张：识图与视频（输入不经过 projector）、语音与音视频。原版 Qwen3.5-2B 不能接收音频，ref 在两张表中是不同的
@@ -727,8 +730,8 @@ def model_name(label: str, group: str) -> tuple:
             f"原始 Qwen3.5-2B 的语言模型（冻结，不换），projector 为 #61 用 v2b 训练清单只训练 projector 一整轮的第 {int(step):,} 步"
             "（对话格式：用户回合为音频加指令 \"Transcribe the audio.\"，助手回合为转写）",
         )
-    name, description = KNOWN_RUNS.get(run, (run, f"--runs-root 下 v2b-2b-cpt77-{run} 的检查点"))
-    name = f"{name}第 {int(step):,} 步"
+    name, description = KNOWN_RUNS.get(run, (run, f"--runs-root 下 v2b-2b-cpt77-{run} 的运行"))
+    name = f"{name}第 {int(step):,} 步" if name.endswith("）") else f"{name} 第 {int(step):,} 步"
     if group == "vision":
         return name, f"{description}，取第 {int(step):,} 步的检查点；语言模型换成该检查点（识图、视频的输入不经过 projector）"
     return name, f"{description}，取第 {int(step):,} 步的检查点；语言模型与 projector 都换成该检查点"
@@ -875,7 +878,7 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--redo",
         action = "store_true",
-        help = "整项重跑：已有结果的生成上限或题数范围与现在的设置不同时，先把结果目录另存为 <评测集>.cap<旧上限> 再评测",
+        help = "整项重跑：已有结果中有回答写到旧的生成上限，或题数范围与现在的不同时，先把结果目录另存为 <评测集>.cap<旧上限> 再评测",
     )
     return parser.parse_args(args = argv)
 
@@ -883,48 +886,80 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
 # ---------------------------------------------------------------- 整项重跑（--redo）
 
 
-def redo_backup(out_dir: Path, name: str, limit: int | None) -> Path | None:
-    """已有结果要整项重跑时返回另存的目录 <评测集>.cap<旧上限>：summary.json 中的生成上限（max_tokens）或题数范围（limit）
-    与现在的设置不同。没有结果，或已是现在设置的结果时返回 None（重跑中断后再运行同一条命令，已经重跑完的项目跳过）。"""
-    summary_path = Path(out_dir) / "summary.json"
-    if not summary_path.exists():
+def read_summary(out_dir: Path) -> dict | None:
+    path = Path(out_dir) / "summary.json"
+    return json.loads(s = path.read_text(encoding = "utf-8")) if path.exists() else None
+
+
+def needs_redo(summary: dict, name: str, limit: int | None) -> bool:
+    """一项结果要不要整项重跑：题数范围（limit）与现在的不同，或者生成上限（max_tokens）与现在的不同、且有回答写到了旧上限
+    （capped 大于 0）。没有回答写到旧上限的结果与按现在的上限运行在统计上相同。"""
+    if summary.get("limit") != limit:
+        return True
+    return summary.get("max_tokens") != BENCHES[name].max_tokens and summary.get("capped") != 0
+
+
+def bench_needs_redo(out_root: Path, labels: list, name: str, limit: int | None) -> bool:
+    """按评测集判断：本次指定的模型中只要有一个的结果要重跑，这个评测集的各模型都按现在的上限重跑，模型之间设置相同。"""
+    for label in labels:
+        summary = read_summary(out_dir = Path(out_root) / label / name)
+        if summary is not None and needs_redo(summary = summary, name = name, limit = limit):
+            return True
+    return False
+
+
+def redo_backup(out_dir: Path, name: str, limit: int | None, bench_wide: bool) -> Path | None:
+    """已有结果要整项重跑时返回另存的目录 <评测集>.cap<旧上限>，否则返回 None。bench_wide 为 bench_needs_redo 的结果：为真
+    时这一项只要还不是现在的设置就重跑。没有结果、已是现在设置的结果都返回 None（重跑中断后再运行同一条命令，已经重跑完的
+    项目跳过）。"""
+    summary = read_summary(out_dir = out_dir)
+    if summary is None:
         return None
-    summary = json.loads(s = summary_path.read_text(encoding = "utf-8"))
     old = summary.get("max_tokens")
     if old == BENCHES[name].max_tokens and summary.get("limit") == limit:
+        return None
+    if not (bench_wide or needs_redo(summary = summary, name = name, limit = limit)):
         return None
     return Path(out_dir).with_name(f"{name}.cap{old if old is not None else 'unknown'}")
 
 
+def redo_targets(args, labels: list, benches: list) -> dict:
+    """{(模型, 评测集): 另存目录}：--redo 要另存后重跑的项目。"""
+    limit = args.check or args.limit
+    targets = {}
+    for name in benches:
+        bench_wide = bench_needs_redo(out_root = args.out_root, labels = labels, name = name, limit = limit)
+        for label in labels:
+            target = redo_backup(out_dir = Path(args.out_root) / label / name, name = name, limit = limit, bench_wide = bench_wide)
+            if target is not None:
+                targets[(label, name)] = target
+    return targets
+
+
 def redo_conflicts(args, labels: list, benches: list) -> list:
     """要另存的目录已经存在的项目（开始前检查，有就报错退出，不覆盖）。"""
-    conflicts = []
-    for label in labels:
-        for name in benches:
-            target = redo_backup(out_dir = Path(args.out_root) / label / name, name = name, limit = args.check or args.limit)
-            if target is not None and target.exists():
-                conflicts.append(str(target))
-    return conflicts
+    return [str(target) for target in redo_targets(args = args, labels = labels, benches = benches).values() if target.exists()]
 
 
-def move_for_redo(out_dir: Path, name: str, limit: int | None, log) -> None:
-    """把要整项重跑的结果目录整个改名另存（不复制、不删除）。"""
-    target = redo_backup(out_dir = out_dir, name = name, limit = limit)
+def move_for_redo(out_dir: Path, target: Path | None, log) -> None:
+    """把要整项重跑的结果目录整个改名另存为 target（不复制、不删除）；target 为 None 时不动。"""
     if target is None:
         return
     if target.exists():
         raise RuntimeError(f"另存目录 {target} 已经存在，不覆盖")
     Path(out_dir).rename(target = target)
+    name = Path(out_dir).name
     log(f"{Path(out_dir).parent.name} {name}：原结果另存为 {target}，按生成上限 {BENCHES[name].max_tokens:,} 整项重跑")
 
 
 def plan_text(args, labels: list, benches: list) -> str:
     skip = (
-        "上限或题数范围与现在的设置不同的结果另存后重跑，其余已有 summary.json 的跳过"
+        "有模型的回答写到旧上限（或题数范围不同）的评测集，各模型的结果另存后重跑，其余已有 summary.json 的跳过"
         if getattr(args, "redo", False)
         else "已有 summary.json 的跳过"
     )
     lines = [f"计划（评测集 × 模型，按此顺序，还在准备的评测集往后排；{skip}；四类都用 vLLM 树外模型）："]
+    redo = redo_targets(args = args, labels = labels, benches = benches) if getattr(args, "redo", False) else {}
     total = 0
     for name in benches:
         for label in labels:
@@ -933,8 +968,8 @@ def plan_text(args, labels: list, benches: list) -> str:
                 continue
             out_dir = Path(args.out_root) / label / name
             done = (out_dir / "summary.json").exists()
-            if done and getattr(args, "redo", False):
-                done = redo_backup(out_dir = out_dir, name = name, limit = args.check or args.limit) is None
+            if done and (label, name) in redo:
+                done = False
             minutes = 0 if done else MINUTES.get(name, 30)
             total += minutes
             lines.append(f"  {label:<40} {name:<16} {BENCHES[name].kind:<6} {'已完成' if done else f'约 {minutes} 分钟'}")
@@ -1056,6 +1091,8 @@ def run_all(args, labels: list, benches: list, limit: int | None, process, log) 
     # 启动时已经存在的导出目录可能是另一个同时运行的驱动程序在用（例如正式评测旁的冒烟测试），结束时只删除本次新导出的
     existing = {label for label, model in models.items() if Path(model["export"]).exists()}
     failures = []
+    # --redo 要另存后重跑的项目，开始时一次定下（某个模型重跑完之后不影响同一评测集其他模型的判断）
+    redo = redo_targets(args = args, labels = labels, benches = benches) if args.redo else {}
     # 评测集在外层、模型在内层：每做完一个评测集，两个模型的结果就可以比较
     pending = list(benches)
     while pending:
@@ -1068,7 +1105,7 @@ def run_all(args, labels: list, benches: list, limit: int | None, process, log) 
                 log(f"{label} {name}：只训练 projector 的模型只评测语音、音视频，跳过")
                 continue
             if args.redo:
-                move_for_redo(out_dir = out_dir, name = name, limit = limit, log = log)
+                move_for_redo(out_dir = out_dir, target = redo.get((label, name)), log = log)
             marker = out_dir / ("check.json" if args.check else "summary.json")
             if marker.exists():
                 log(f"{label} {name}：已有 {marker.name}，跳过")

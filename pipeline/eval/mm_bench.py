@@ -6,7 +6,7 @@
 - sampling：生成设置。识图用 Qwen3.5-2B 模型卡非思考模式的设置（温度 0.7、top_p 0.8、top_k 20、
   presence_penalty 1.5），视频用模型卡视频评测的设置（思考模式，温度 1.0、top_p 0.95、top_k 20、presence_penalty
   1.5），每题一个固定种子；音频与音视频没有模型卡数值，贪心解码；
-- max_tokens：每题最多生成的 token 数（官方设了的用官方的值，没有设的用模型卡建议的 81,920，见 BENCHES 前的说明）；
+- max_tokens：每题最多生成的 token 数（统一用模型卡建议的 81,920，见 BENCHES 前的说明）；
 - requests(items)：每题的请求（content 为用户消息的内容列表：text / image / video / audio / av），MMBench 每题展开成
   数据集自带的几个选项轮换版本（CircularEval）；
 - score(request, text)：一条请求的判定；summarize(records)：汇总（score 为主指标，百分数）。
@@ -516,15 +516,15 @@ class WorldSense(Bench):
         }
 
 
-# 生成上限（max_tokens）的原则：评测集作者自己发布的推理代码设了上限的，用官方的值（取离本模型最近的 Qwen 模型的设置）；
-# 官方没有设的一律用 Qwen3.5-2B 模型卡对复杂基准建议的最大输出长度 81,920（"For benchmarking on highly complex problems,
-# such as those found in math and programming competitions, we suggest setting the max output length to 81,920 tokens."），
-# 不再自定上限。lmms-eval、VLMEvalKit 等评测框架为各模型另设的上限不算官方。max_tokens_source 写明来源，汇总表的说明
-# 用它。各评测集官方代码的核对（2026-12-11，括号内为当时各仓库 HEAD 的 commit）：
+# 生成上限（max_tokens）：所有评测集统一用 Qwen3.5-2B 模型卡对复杂基准建议的最大输出长度 81,920（"For benchmarking on
+# highly complex problems, such as those found in math and programming competitions, we suggest setting the max output
+# length to 81,920 tokens."）。各评测集官方脚本中的上限是按 2023–2024 年没有长链思考的模型定的，不再沿用（用户
+# 2026-12-11 的决定）；下面保留核对过的官方原值，作为出处记录（2026-12-11，括号内为当时各仓库 HEAD 的 commit）。
+# max_tokens_source 写明来源，汇总表的说明用它。
 # - MMMU：MMMU-Benchmark/MMMU（b26bdef）只有 LLaVA-1.5 的推理示例（mmmu/utils/model_utils.py 的 max_new_tokens=128，并用
 #   beam search），没有 Qwen 的设置，按官方没有设处理。
 # - MMBench：open-compass/MMBench（8eaac9a）只发布数据，评测指定用 VLMEvalKit，其数据集类不设上限（模型类另设）。
-# - OCRBench：Yuliang-Liu/MultimodalOCR（c843032）OCRBench/scripts/qwenvl.py 的 max_new_tokens=100；沿用已经更宽的 1,024。
+# - OCRBench：Yuliang-Liu/MultimodalOCR（c843032）OCRBench/scripts/qwenvl.py 的 max_new_tokens=100。
 # - MathVista：lupantech/MathVista（6d11ee1）generate_response.py 声明了 --max_new_tokens 512 但没有使用，本地模型不支持，只有
 #   GPT、Claude 的 API 包装设了 1,024，按官方没有设处理。
 # - Video-MME：MME-Benchmarks/Video-MME（06c2315）没有推理代码。
@@ -533,7 +533,7 @@ class WorldSense(Bench):
 # - VoiceBench：MatthewCYM/VoiceBench（b561541）src/models/qwen2.py 的 max_new_tokens=2048（Qwen2.5-Omni 的类同为 2,048）。
 # - 2M-Belebele：facebookresearch/belebele（918890b）2M-belebele/ 只有下载与对齐脚本。
 # - Daily-Omni：Lliar-liar/Daily-Omni（c60a4a1）test_model/testmodel.py 中 Qwen3-Omni 的 --max_new_tokens 默认 2,560
-#   （thinker_max_new_tokens；Qwen2.5-Omni 为 10，Qwen3-VL 为 512）。本模型的音频塔与音视频输入沿用 Qwen3-Omni，用 2,560。
+#   （thinker_max_new_tokens；Qwen2.5-Omni 为 10，Qwen3-VL 为 512）。
 # - WorldSense：JaaackHongggg/WorldSense（569a60d）没有推理代码，README 指向 VLMEvalKit，其数据集类不设上限。
 CARD_MAX_TOKENS = 81920
 CARD_SOURCE = "模型卡建议"
@@ -558,8 +558,8 @@ BENCHES = {
         name = "ocrbench",
         kind = "image",
         sampling = "card_nothink",
-        max_tokens = 1024,
-        max_tokens_source = "官方 100，沿用更宽的 1,024",
+        max_tokens = CARD_MAX_TOKENS,
+        max_tokens_source = CARD_SOURCE,
         limit_mm = {"image": 1, "video": 0},
     ),
     "mathvista": MathVista(
@@ -591,11 +591,11 @@ BENCHES = {
     "mmau": AudioChoice(name = "mmau", kind = "audio", max_tokens = CARD_MAX_TOKENS, max_tokens_source = CARD_SOURCE),
     "mmar": AudioChoice(name = "mmar", kind = "audio", max_tokens = CARD_MAX_TOKENS, max_tokens_source = CARD_SOURCE),
     "mmsu": MMSU(name = "mmsu", kind = "audio", max_tokens = CARD_MAX_TOKENS, max_tokens_source = CARD_SOURCE),
-    "vb_openbookqa": VoiceBenchMCQ(name = "vb_openbookqa", kind = "audio", max_tokens = 2048, max_tokens_source = "官方"),
-    "vb_mmsu": VoiceBenchMCQ(name = "vb_mmsu", kind = "audio", max_tokens = 2048, max_tokens_source = "官方"),
-    "vb_ifeval": VoiceBenchIFEval(name = "vb_ifeval", kind = "audio", max_tokens = 2048, max_tokens_source = "官方"),
+    "vb_openbookqa": VoiceBenchMCQ(name = "vb_openbookqa", kind = "audio", max_tokens = CARD_MAX_TOKENS, max_tokens_source = CARD_SOURCE),
+    "vb_mmsu": VoiceBenchMCQ(name = "vb_mmsu", kind = "audio", max_tokens = CARD_MAX_TOKENS, max_tokens_source = CARD_SOURCE),
+    "vb_ifeval": VoiceBenchIFEval(name = "vb_ifeval", kind = "audio", max_tokens = CARD_MAX_TOKENS, max_tokens_source = CARD_SOURCE),
     "belebele": Belebele(name = "belebele", kind = "audio", max_tokens = CARD_MAX_TOKENS, max_tokens_source = CARD_SOURCE),
-    "dailyomni": DailyOmni(name = "dailyomni", kind = "av", max_tokens = 2560, max_tokens_source = "官方，Qwen3-Omni 的设置"),
+    "dailyomni": DailyOmni(name = "dailyomni", kind = "av", max_tokens = CARD_MAX_TOKENS, max_tokens_source = CARD_SOURCE),
     "worldsense": WorldSense(name = "worldsense", kind = "av", max_tokens = CARD_MAX_TOKENS, max_tokens_source = CARD_SOURCE),
 }
 # 评测集名称与准备目录（mm_prepare）的对应：VoiceBench 的三个子集共用一个准备目录，Video-MME 两种模式共用一个
