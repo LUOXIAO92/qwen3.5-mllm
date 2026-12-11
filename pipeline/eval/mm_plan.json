@@ -1,9 +1,9 @@
 {
  "_说明": [
   "#72 多模态评测的计划表：{模型标签: {评测集: [模式]}}，nothink 为非思考、think 为思考，由 pipeline/eval/mm_local.py 读取。",
-  "ref：识图、视频中是原始 Qwen3.5-2B（输入不经过 projector），两种模式都做；语音、音视频中是 #80 起点（原始语言模型 + 只训练 2,700 步的 projector），只做非思考。",
-  "c-frmix-kl32tail-lr1e-6-full@317483：#80 最后一步，全部评测集，两种模式都做。",
-  "proj-only-2b@317483：#61 只训练 projector 的整轮 2B（语言模型为原版），语音、音视频各项，只做非思考。"
+  "ref：识图、视频中是原始 Qwen3.5-2B（输入不经过 projector）；语音、音视频中是 #80 起点（原始语言模型 + 只训练 2,700 步的 projector）。全部评测集，两种模式。",
+  "c-frmix-kl32tail-lr1e-6-full@317483：#80 最后一步，全部评测集，两种模式。",
+  "proj-only-2b@317483：#61 只训练 projector 的整轮 2B（语言模型为原版），语音、音视频各项，两种模式。"
  ],
  "ref": {
   "mmmu": [
@@ -27,31 +27,40 @@
    "think"
   ],
   "mmau": [
-   "nothink"
+   "nothink",
+   "think"
   ],
   "mmar": [
-   "nothink"
+   "nothink",
+   "think"
   ],
   "mmsu": [
-   "nothink"
+   "nothink",
+   "think"
   ],
   "vb_openbookqa": [
-   "nothink"
+   "nothink",
+   "think"
   ],
   "vb_mmsu": [
-   "nothink"
+   "nothink",
+   "think"
   ],
   "vb_ifeval": [
-   "nothink"
+   "nothink",
+   "think"
   ],
   "belebele": [
-   "nothink"
+   "nothink",
+   "think"
   ],
   "dailyomni": [
-   "nothink"
+   "nothink",
+   "think"
   ],
   "worldsense": [
-   "nothink"
+   "nothink",
+   "think"
   ]
  },
  "c-frmix-kl32tail-lr1e-6-full@317483": {
@@ -114,31 +123,40 @@
  },
  "proj-only-2b@317483": {
   "mmau": [
-   "nothink"
+   "nothink",
+   "think"
   ],
   "mmar": [
-   "nothink"
+   "nothink",
+   "think"
   ],
   "mmsu": [
-   "nothink"
+   "nothink",
+   "think"
   ],
   "vb_openbookqa": [
-   "nothink"
+   "nothink",
+   "think"
   ],
   "vb_mmsu": [
-   "nothink"
+   "nothink",
+   "think"
   ],
   "vb_ifeval": [
-   "nothink"
+   "nothink",
+   "think"
   ],
   "belebele": [
-   "nothink"
+   "nothink",
+   "think"
   ],
   "dailyomni": [
-   "nothink"
+   "nothink",
+   "think"
   ],
   "worldsense": [
-   "nothink"
+   "nothink",
+   "think"
   ]
  }
 }

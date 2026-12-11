@@ -387,12 +387,11 @@ class LocalTest(unittest.TestCase):
         def modes(label, names):
             return {name: {mode for item_label, item_name, mode in plan if item_label == label and item_name == name} for name in names}
 
-        self.assertEqual(modes(label = "ref", names = vision), {name: both for name in vision})
-        self.assertEqual(modes(label = "ref", names = audio), {name: {"nothink"} for name in audio})
+        self.assertEqual(modes(label = "ref", names = set(mm_bench.BENCHES)), {name: both for name in mm_bench.BENCHES})
         self.assertEqual(modes(label = "c-frmix-kl32tail-lr1e-6-full@317483", names = set(mm_bench.BENCHES)), {name: both for name in mm_bench.BENCHES})
-        self.assertEqual(modes(label = "proj-only-2b@317483", names = audio), {name: {"nothink"} for name in audio})
+        self.assertEqual(modes(label = "proj-only-2b@317483", names = audio), {name: both for name in audio})
         self.assertFalse([item for item in plan if item[0] == "proj-only-2b@317483" and item[1] in vision])
-        self.assertEqual(len(plan), 10 + 9 + 28 + 9)
+        self.assertEqual(len(plan), 28 + 28 + 18)
         with tempfile.TemporaryDirectory() as root:
             bad = Path(root) / "bad.json"
             bad.write_text(json.dumps({"proj-only-2b@317483": {"mmmu": ["nothink"]}}))
