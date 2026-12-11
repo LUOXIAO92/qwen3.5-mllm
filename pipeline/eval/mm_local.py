@@ -593,7 +593,7 @@ def rerun_capped(args, model: dict, name: str, prompter: Prompter, log) -> dict:
             value = min(value, args.rerun_max_tokens)
         return value
 
-    start = time.perf_counter()
+    seconds = 0.0
     outputs = {}
     engine = None
     mismatch = 0
@@ -601,6 +601,7 @@ def rerun_capped(args, model: dict, name: str, prompter: Prompter, log) -> dict:
         log(f"{model['label']} {name}：补跑写到上限 {old_cap} 的 {len(todo)} 条（共 {len(capped)} 条），上限为 "
             + (f"官方的 {official}" if official is not None else f"上下文上限 {context} − 提示长度"))
         with GpuLock(path = args.gpu_lock, busy_mib = args.busy_mib, log = log):
+            start = time.perf_counter()
             outputs, engine, mismatch = run_vllm(
                 args = args,
                 model = model,
@@ -612,6 +613,7 @@ def rerun_capped(args, model: dict, name: str, prompter: Prompter, log) -> dict:
                 request_max_tokens = limit_of,
                 max_model_len = context if official is None and args.rerun_max_tokens is None else None,
             )
+            seconds = time.perf_counter() - start
     # 先另存原来的结果（已有的另存文件不覆盖：重复补跑时保留最初的版本）
     backups = backup_paths(out_dir = out_dir, cap = old_cap)
     for source, target in backups.items():
@@ -659,6 +661,10 @@ def rerun_capped(args, model: dict, name: str, prompter: Prompter, log) -> dict:
         "rerun": len(reran),
         "still_capped": len(still),
         "same_start": sum(1 for record in new_records if (record.get("rerun") or {}).get("same_start")),
+        # vLLM 在不同的批次组成下不能逐位复现同一个种子的回答，补跑的回答可能在原上限之前就结束
+        "ended_below_first_cap": sum(
+            1 for record in new_records if record["rid"] in reran and record.get("finish_reason") != "length" and record.get("new_tokens", 0) < old_cap
+        ),
         "max_tokens": (
             f"官方上限 {official}" if official is not None
             else f"不设人为上限：上下文上限 {context} − 提示长度"
@@ -667,9 +673,10 @@ def rerun_capped(args, model: dict, name: str, prompter: Prompter, log) -> dict:
         "official_max_tokens": official,
         "first_pass_max_tokens": old_cap,
         "rerun_limit": args.rerun_limit,
+        "rerun_max_tokens": args.rerun_max_tokens,
         "prompt_len_mismatch": mismatch,
         "engine": engine,
-        "minutes": round(number = (time.perf_counter() - start) / 60, ndigits = 1),
+        "minutes": round(number = seconds / 60, ndigits = 1),
         "at": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
     summary.update({
@@ -852,6 +859,8 @@ def check(args, model: dict, name: str, prompter: Prompter, log) -> dict:
 def cap_note(rerun: dict) -> str:
     """补跑后汇总表中的生成上限说明。"""
     official = rerun.get("official_max_tokens")
+    if rerun.get("rerun_max_tokens") is not None:
+        return f"冒烟测试：补跑每条最多 {rerun['rerun_max_tokens']:,}"
     if official is None:
         return "不设人为上限"
     first = rerun.get("first_pass_max_tokens")

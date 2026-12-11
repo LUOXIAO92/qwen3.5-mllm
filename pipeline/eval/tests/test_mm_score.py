@@ -425,6 +425,7 @@ class RerunTest(unittest.TestCase):
         self.assertEqual(summary["max_tokens"], 256)
         rerun = summary["rerun"]
         self.assertEqual((rerun["capped_before"], rerun["rerun"], rerun["still_capped"]), (1, 1, 0))
+        self.assertEqual(rerun["ended_below_first_cap"], 1)
         self.assertIn("不设人为上限", rerun["max_tokens"])
         self.assertEqual(json.loads((self.out / "summary.json").read_text())["rerun"]["rerun"], 1)
         # 再补跑一次时不覆盖最初另存的文件
