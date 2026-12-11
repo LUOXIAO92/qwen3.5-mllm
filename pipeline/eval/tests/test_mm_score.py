@@ -6,11 +6,12 @@
   string_match、MMSU 的两种分母、VoiceBench 模板、Belebele、Daily-Omni、WorldSense）。
 - BenchTest：提示的写法（音频、图片、视频、音视频各部分的顺序）、MMBench v1.1 的 CircularEval 展开与汇总、Belebele 按语言
   平均、OCRBench 的 /10 尺度、Video-MME 的两种分母。
-- RerunTest：--rerun-capped 找写到上限的记录、并回、另存原结果、summary 的 rerun 字段、官方上限时不补跑、汇总表的说明。
-- MMMUFinalTest：MMMU 的「结尾答案优先」准确率。
 - PrepareTest：MMBench v1.1 的 TSV（轮换版本按 index % 1,000,000 归到原题、image 为 index 时取原题的图片、只把空字符串
   当作缺失的选项、md5 核对）。
-- LocalTest：每类评测的多模态数量上限、请求种子与题目顺序无关、首步 logits 的比较、汇总表与模型卡列、模型标签的检查点路径、
+- CapTest：各评测集的生成上限（官方的值或模型卡建议的 81,920）。
+- RedoTest：--redo 的另存目录名、整个目录改名、已是现在设置时跳过、另存目录已存在时报错。
+- MMMUFinalTest：MMMU 的「结尾答案优先」准确率。
+- LocalTest：每类评测的多模态数量上限、请求种子与题目顺序无关、首步 logits 的比较、汇总表（生成上限说明、MMMU 第二行）与模型卡列、模型标签的检查点路径、
   准备状态的判断与演习计划的顺序（评测集在外层）、
   vLLM 插件的入口点文件与容器的 PYTHONPATH。
 """
@@ -269,11 +270,20 @@ class LocalTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             out = Path(root)
             (out / "ref" / "mmmu").mkdir(parents = True)
-            (out / "ref" / "mmmu" / "summary.json").write_text(json.dumps({"score": 60.1}))
-            table, data = mm_local.summary_table(out_root = out, labels = ["ref", "run@1"], benches = ["mmmu", "mmau"])
-            self.assertIn("| mmmu | acc（validation） | 60.1 | — | 64.2 / 64.2 |", table)
-            self.assertIn("| mmau | acc（string_match） | — | — |  |", table)
-            self.assertEqual(data, {"mmmu": {"ref": 60.1}})
+            (out / "ref" / "mmmu" / "summary.json").write_text(json.dumps({"score": 60.1, "max_tokens": 81920, "final_first_acc": 66.0}))
+            (out / "ref" / "mmmu.cap16384").mkdir(parents = True)
+            (out / "ref" / "mmmu.cap16384" / "summary.json").write_text(json.dumps({"score": 50.0, "max_tokens": 16384}))
+            table, data = mm_local.summary_table(out_root = out, labels = ["ref", "run@1"], benches = ["mmmu", "mmau", "vb_mmsu"])
+            self.assertIn("| mmmu | acc（validation）；生成上限 81,920（模型卡建议） | 60.1 | — | 64.2 / 64.2 |", table)
+            self.assertIn("| mmmu（结尾答案） | acc（选择题先取回答结尾明确写出的答案，找不到时用官方规则；开放题同官方） | 66.0 | — |  |", table)
+            self.assertIn("| mmau | acc（string_match）；生成上限 81,920（模型卡建议） | — | — |  |", table)
+            self.assertIn("| vb_mmsu | acc；生成上限 2,048（官方） | — | — |  |", table)
+            self.assertEqual(data, {"mmmu": {"ref": 60.1}, "mmmu:final_first_acc": {"ref": 66.0}})
+            # 两个模型的结果所用上限不同时逐个写出，旧的上限注明
+            (out / "run@1" / "mmmu").mkdir(parents = True)
+            (out / "run@1" / "mmmu" / "summary.json").write_text(json.dumps({"score": 40.0, "max_tokens": 16384}))
+            table, _ = mm_local.summary_table(out_root = out, labels = ["ref", "run@1"], benches = ["mmmu"])
+            self.assertIn("生成上限 ref 81,920（模型卡建议），run@1 16,384（旧上限）", table)
 
     def test_resolve_model(self):
         args = SimpleNamespace(tmp_root = Path("/t"), ref_projector = Path("/p.safetensors"), runs_root = Path("/runs"))
@@ -329,129 +339,60 @@ class LocalTest(unittest.TestCase):
             self.assertIn(str(Path(root).resolve() / "plugin"), env)
 
 
-class FakeLock:
-    def __init__(self, **_):
-        pass
+class CapTest(unittest.TestCase):
+    """生成上限：官方设了的用官方的值，没有设的用模型卡建议的 81,920。"""
 
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
-
-
-def audio_item(item_id: str) -> dict:
-    return {
-        "id": item_id,
-        "media": {"audio": {"path": f"/{item_id}.flac", "duration": 1.0}},
-        "q": {"question": "Who speaks?", "choices": ["(A) Man", "(B) Woman"]},
-        "answer": "(A) Man",
-        "meta": {"task": "t", "category": "c"},
-    }
+    def test_caps(self):
+        caps = {name: bench.max_tokens for name, bench in mm_bench.BENCHES.items()}
+        official = {"ocrbench": 1024, "vb_openbookqa": 2048, "vb_mmsu": 2048, "vb_ifeval": 2048, "dailyomni": 2560}
+        for name, value in caps.items():
+            self.assertEqual(value, official.get(name, 81920), name)
+            self.assertTrue(mm_bench.BENCHES[name].max_tokens_source, name)
 
 
-class RerunTest(unittest.TestCase):
-    """mm_local --rerun-capped：找写到上限的记录、补跑（vLLM 用假的代替）、并回、另存原结果、summary 的 rerun 字段。"""
+class RedoTest(unittest.TestCase):
+    """--redo：已有结果的上限或题数范围不同时整个目录另存为 <评测集>.cap<旧上限>，已存在的另存目录报错，不覆盖。"""
 
-    def setUp(self):
-        self.root = tempfile.TemporaryDirectory()
-        root = Path(self.root.name)
-        prep = root / "prep" / "mmau"
-        prep.mkdir(parents = True)
-        (prep / "items.jsonl").write_text("".join(json.dumps(audio_item(item_id = name)) + "\n" for name in ("q1", "q2", "q3")))
-        (prep / mm_prepare.DONE).write_text("{}")
-        self.out = root / "out" / "ref" / "mmau"
-        self.out.mkdir(parents = True)
-        records = [
-            {"rid": "q1", "response": "A", "new_tokens": 1, "finish_reason": "stop"},
-            {"rid": "q2", "response": "Let me think " * 50, "new_tokens": 256, "finish_reason": "length"},
-            {"rid": "q3", "response": "B", "new_tokens": 1, "finish_reason": "stop"},
-        ]
-        (self.out / "predictions.jsonl").write_text("".join(json.dumps(record) + "\n" for record in records))
-        self.old_summary = {"bench": "mmau", "model": "ref", "score": 33.33, "n": 3, "max_tokens": 256, "limit": None, "capped": 1}
-        (self.out / "summary.json").write_text(json.dumps(self.old_summary))
-        (self.out / "summary.md").write_text("old")
-        self.args = SimpleNamespace(
-            out_root = root / "out",
-            prep_root = root / "prep",
-            job_root = root / "jobs",
-            gpu_lock = root / "gpu.lock",
-            busy_mib = 3000,
-            model_dir = root,
-            context_limit = 1000,
-            rerun_max_tokens = None,
-            rerun_limit = None,
-            limit = None,
-        )
-        self.model = {"label": "ref", "export": root / "export", "projector": None, "language_model": None}
-        self.prompter = SimpleNamespace(tokenizer = SimpleNamespace(decode = lambda token_ids, skip_special_tokens: "A"))
-        self.calls = []
+    def write(self, out_dir: Path, summary: dict) -> None:
+        out_dir.mkdir(parents = True, exist_ok = True)
+        (out_dir / "summary.json").write_text(json.dumps(summary))
+        (out_dir / "predictions.jsonl").write_text("{}\n")
 
-    def tearDown(self):
-        self.root.cleanup()
+    def test_backup_and_move(self):
+        with tempfile.TemporaryDirectory() as root:
+            out = Path(root) / "ref" / "mmmu"
+            self.assertIsNone(mm_local.redo_backup(out_dir = out, name = "mmmu", limit = None))
+            self.write(out_dir = out, summary = {"score": 47.2, "max_tokens": 16384, "limit": None})
+            self.assertEqual(mm_local.redo_backup(out_dir = out, name = "mmmu", limit = None), Path(root) / "ref" / "mmmu.cap16384")
+            messages = []
+            mm_local.move_for_redo(out_dir = out, name = "mmmu", limit = None, log = messages.append)
+            self.assertFalse(out.exists())
+            backup = Path(root) / "ref" / "mmmu.cap16384"
+            self.assertEqual(json.loads((backup / "summary.json").read_text())["score"], 47.2)
+            self.assertTrue((backup / "predictions.jsonl").exists())
+            self.assertIn("mmmu.cap16384", messages[0])
+            # 已是现在设置的结果不再另存（重跑中断后再运行同一条命令时跳过）
+            self.write(out_dir = out, summary = {"score": 50.0, "max_tokens": 81920, "limit": None})
+            self.assertIsNone(mm_local.redo_backup(out_dir = out, name = "mmmu", limit = None))
+            # 题数范围不同（例如冒烟测试只做了前几题）也重跑
+            self.assertIsNotNone(mm_local.redo_backup(out_dir = out, name = "mmmu", limit = 4))
 
-    def fake_run_vllm(self, **kwargs):
-        self.calls.append(kwargs)
-        outputs = {request["rid"]: {"token_ids": [1, 2, 3], "finish_reason": "stop", "prompt_len": 100} for request in kwargs["requests"]}
-        return outputs, {"engine": "fake"}, 0
-
-    def run_rerun(self):
-        with mock.patch.object(target = mm_local, attribute = "run_vllm", new = self.fake_run_vllm), \
-                mock.patch.object(target = mm_local, attribute = "GpuLock", new = FakeLock):
-            return mm_local.rerun_capped(args = self.args, model = self.model, name = "mmau", prompter = self.prompter, log = lambda message: None)
-
-    def test_capped_rids(self):
-        records = [{"rid": "a", "finish_reason": "length"}, {"rid": "b", "finish_reason": "stop"}, {"rid": "c"}]
-        self.assertEqual(mm_local.capped_rids(records = records), ["a"])
-        self.assertEqual(mm_local.backup_paths(out_dir = Path("/o"), cap = 16384)["predictions.jsonl"], Path("/o/predictions.cap16384.jsonl"))
-
-    def test_rerun_merges_and_backs_up(self):
-        summary = self.run_rerun()
-        self.assertEqual(len(self.calls), 1)
-        self.assertEqual([request["rid"] for request in self.calls[0]["requests"]], ["q2"])
-        self.assertEqual(self.calls[0]["request_max_tokens"](100), 900)
-        self.assertEqual(self.calls[0]["max_model_len"], 1000)
-        self.assertEqual(json.loads((self.out / "summary.cap256.json").read_text()), self.old_summary)
-        self.assertEqual((self.out / "summary.cap256.md").read_text(), "old")
-        self.assertEqual(len((self.out / "predictions.cap256.jsonl").read_text().splitlines()), 3)
-        records = mm_local.read_predictions(path = self.out / "predictions.jsonl")
-        self.assertEqual([record["rid"] for record in records], ["q1", "q2", "q3"])
-        self.assertEqual(records[1]["finish_reason"], "stop")
-        self.assertEqual(records[1]["rerun"]["max_tokens"], 900)
-        self.assertEqual(records[1]["rerun"]["old_new_tokens"], 256)
-        self.assertTrue(records[1]["correct"])
-        self.assertEqual(summary["score"], 66.67)
-        self.assertEqual(summary["capped"], 0)
-        self.assertEqual(summary["max_tokens"], 256)
-        rerun = summary["rerun"]
-        self.assertEqual((rerun["capped_before"], rerun["rerun"], rerun["still_capped"]), (1, 1, 0))
-        self.assertEqual(rerun["ended_below_first_cap"], 1)
-        self.assertIn("不设人为上限", rerun["max_tokens"])
-        self.assertEqual(json.loads((self.out / "summary.json").read_text())["rerun"]["rerun"], 1)
-        # 再补跑一次时不覆盖最初另存的文件
-        self.run_rerun()
-        self.assertEqual(json.loads((self.out / "summary.cap256.json").read_text()), self.old_summary)
-
-    def test_official_cap_keeps_first_pass(self):
-        with mock.patch.object(target = mm_bench.BENCHES["mmau"], attribute = "official_max_tokens", new = 256):
-            summary = self.run_rerun()
-        self.assertEqual(self.calls, [])
-        self.assertEqual((summary["rerun"]["capped_before"], summary["rerun"]["rerun"]), (1, 0))
-        self.assertEqual(summary["capped"], 1)
-        self.assertEqual(mm_local.cap_note(rerun = summary["rerun"]), "生成上限 256（官方 256）")
-
-    def test_official_cap_above_first_pass(self):
-        with mock.patch.object(target = mm_bench.BENCHES["mmau"], attribute = "official_max_tokens", new = 2560):
-            summary = self.run_rerun()
-        self.assertEqual(self.calls[0]["request_max_tokens"](100), 2560)
-        self.assertIsNone(self.calls[0]["max_model_len"])
-        self.assertEqual(summary["rerun"]["rerun"], 1)
-        self.assertEqual(mm_local.cap_note(rerun = summary["rerun"]), "生成上限为官方的 2,560")
-
-    def test_summary_table_marks_uncapped(self):
-        self.run_rerun()
-        table, _ = mm_local.summary_table(out_root = self.args.out_root, labels = ["ref"], benches = ["mmau"])
-        self.assertIn("acc（string_match），不设人为上限", table)
+    def test_conflict(self):
+        with tempfile.TemporaryDirectory() as root:
+            out = Path(root) / "ref" / "mmmu"
+            self.write(out_dir = out, summary = {"score": 47.2, "max_tokens": 16384, "limit": None})
+            (Path(root) / "ref" / "mmmu.cap16384").mkdir()
+            args = SimpleNamespace(out_root = Path(root), check = None, limit = None)
+            self.assertEqual(
+                mm_local.redo_conflicts(args = args, labels = ["ref"], benches = ["mmmu", "mmau"]),
+                [str(Path(root) / "ref" / "mmmu.cap16384")],
+            )
+            with self.assertRaises(RuntimeError):
+                mm_local.move_for_redo(out_dir = out, name = "mmmu", limit = None, log = print)
+            self.assertTrue((out / "summary.json").exists())
+            argv = ["--models", "ref", "--benches", "mmmu", "--redo", "--out-root", root, "--dry-run"]
+            with self.assertRaises(SystemExit):
+                mm_local.main(argv = argv)
 
 
 class MMMUFinalTest(unittest.TestCase):
