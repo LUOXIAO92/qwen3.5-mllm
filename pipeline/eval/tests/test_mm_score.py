@@ -8,10 +8,9 @@
   平均、OCRBench 的 /10 尺度、Video-MME 的两种分母。
 - PrepareTest：MMBench v1.1 的 TSV（轮换版本按 index % 1,000,000 归到原题、image 为 index 时取原题的图片、只把空字符串
   当作缺失的选项、md5 核对）。
-- CapTest：各评测集的生成上限（统一为模型卡建议的 81,920）与汇总表的上限说明（旧上限的结果注明是否有回答写到上限）。
-- RedoTest：--redo 按评测集判断要不要重跑（有模型的回答写到旧上限时各模型都重跑）、另存目录名、整个目录改名、已是现在设置时跳过、另存目录已存在时报错。
+- CapTest：各评测集的生成上限（统一为模型卡建议的 81,920）与汇总表中旧上限结果的说明。
 - MMMUFinalTest：MMMU 的「结尾答案优先」准确率。
-- LocalTest：每类评测的多模态数量上限、请求种子与题目顺序无关、首步 logits 的比较、汇总表（识图与视频、语音与音视频两张，各列模型的名称与说明，生成上限说明、MMMU 第二行，汇总时加上已有结果的模型与评测集）与模型卡列、模型标签的检查点路径（含只训练 projector 的 proj-only-2b@<步数>，它不评测识图、视频）、
+- LocalTest：每类评测的多模态数量上限、请求种子与题目顺序无关、首步 logits 的比较、汇总表（开头的设置说明，识图与视频、语音与音视频两张，每个（评测集，模式）一行，各列模型的名称与说明，计划外的「不评测」，MMMU 第二行，旧目录与存档不读）与模型卡列、模型标签的检查点路径（含只训练 projector 的 proj-only-2b@<步数>）、计划表（文件内容、筛选与执行顺序、不允许的组合）、两种模式的采样与打分用的回答、
   准备状态的判断与演习计划的顺序（评测集在外层）、
   vLLM 插件的入口点文件与容器的 PYTHONPATH。
 """
@@ -189,7 +188,7 @@ class BenchTest(unittest.TestCase):
         self.assertAlmostEqual(summary["pooled_acc"], 66.67)
 
     def test_videomme_denominators(self):
-        bench = mm_bench.BENCHES["videomme"]
+        bench = mm_bench.variant(name = "videomme", mode = "think")
         item = {"id": "v", "media": {"video": {"frames": "f", "meta": {}}}, "q": {"question": "Q", "options": ["A. a", "B. b", "C. c", "D. d"]}, "answer": "B", "meta": {"duration": "short"}}
         request = bench.requests(items = [item])[0]
         records = [
@@ -269,46 +268,55 @@ class LocalTest(unittest.TestCase):
     def test_summary_table(self):
         with tempfile.TemporaryDirectory() as root:
             out = Path(root)
-            (out / "ref" / "mmmu").mkdir(parents = True)
-            (out / "ref" / "mmmu" / "summary.json").write_text(json.dumps({"score": 60.1, "max_tokens": 81920, "final_first_acc": 66.0}))
-            (out / "ref" / "mmmu.cap16384").mkdir(parents = True)
-            (out / "ref" / "mmmu.cap16384" / "summary.json").write_text(json.dumps({"score": 50.0, "max_tokens": 16384}))
-            (out / "proj-only-2b@317483" / "mmau").mkdir(parents = True)
-            (out / "proj-only-2b@317483" / "mmau" / "summary.json").write_text(json.dumps({"score": 30.5, "max_tokens": 81920}))
-            labels = ["ref", "run@1", "proj-only-2b@317483"]
-            table, data = mm_local.summary_table(out_root = out, labels = labels, benches = ["mmmu", "mmau", "vb_mmsu"])
+
+            def write(label, name, summary):
+                path = mm_local.item_dir(out_root = out, label = label, name = name, mode = summary["mode"])
+                path.mkdir(parents = True)
+                (path / "summary.json").write_text(json.dumps({"max_tokens": 81920, **summary}))
+
+            write(label = "ref", name = "mmmu", summary = {"mode": "nothink", "score": 60.1, "final_first_acc": 66.0})
+            write(label = "ref", name = "mmmu", summary = {"mode": "think", "score": 62.0})
+            write(label = "proj-only-2b@317483", name = "mmau", summary = {"mode": "nothink", "score": 30.5})
+            write(label = "run@1", name = "mmau", summary = {"mode": "think", "score": 50.0, "max_tokens": 256, "capped": 2})
+            # 旧的目录（没有 @模式）与存档目录不读
+            (out / "ref" / "mmmu").mkdir()
+            (out / "ref" / "mmmu" / "summary.json").write_text(json.dumps({"score": 1.0}))
+            (out / "first-pass" / "ref" / "mmmu@nothink").mkdir(parents = True)
+            (out / "first-pass" / "ref" / "mmmu@nothink" / "summary.json").write_text(json.dumps({"score": 2.0}))
+            plan = [
+                ("ref", "mmmu", "nothink"), ("ref", "mmmu", "think"), ("ref", "mmau", "nothink"),
+                ("run@1", "mmmu", "nothink"), ("run@1", "mmmu", "think"), ("run@1", "mmau", "nothink"), ("run@1", "mmau", "think"),
+                ("proj-only-2b@317483", "mmau", "nothink"),
+            ]
+            table, data = mm_local.summary_table(out_root = out, plan = plan)
+            self.assertTrue(table.startswith("设置：生成上限统一 81,920（模型卡建议）。"))
             vision, audio = table.split("## 语音与音视频")
-            # 识图与视频：ref 为原始 Qwen3.5-2B，只训练 projector 的模型不列
-            self.assertIn("| 评测集 | 主指标 | 原始 Qwen3.5-2B | run 第 1 步 | 模型卡（思考 / 非思考） |", vision)
-            self.assertIn("| mmmu | acc（validation）；生成上限 81,920（模型卡建议） | 60.1 | — | 64.2 / 64.2 |", vision)
-            self.assertIn("| mmmu（结尾答案） | acc（选择题先取回答结尾明确写出的答案，找不到时用官方规则；开放题同官方） | 66.0 | — |  |", vision)
+            # 识图与视频：ref 为原始 Qwen3.5-2B，只训练 projector 的模型不列；每种模式一行，模型卡取同一模式
+            self.assertIn("| 评测集 | 模式 | 主指标 | 原始 Qwen3.5-2B | run 第 1 步 | 模型卡 |", vision)
+            self.assertIn("| mmmu | 非思考 | acc（validation） | 60.1 | — | 64.2 |", vision)
+            self.assertIn("| mmmu | 思考 | acc（validation） | 62.0 | — | 64.2 |", vision)
+            self.assertIn("| mmmu（结尾答案） | 非思考 | acc（选择题先取回答结尾明确写出的答案，找不到时用官方规则；开放题同官方） | 66.0 | — |  |", vision)
             self.assertIn("- 原始 Qwen3.5-2B（标签 ref）：", vision)
             self.assertNotIn("proj-only", vision)
-            # 语音与音视频：表前注明原版不能接收音频，ref 为 #80 起点
+            # 语音与音视频：表前注明原版不能接收音频，ref 为 #80 起点；计划中没有的写「不评测」
             self.assertTrue(audio.lstrip().startswith("原版 Qwen3.5-2B 不能接收音频。"))
-            header = "| 评测集 | 主指标 | #80 起点（原始语言模型 + 只训练 2,700 步的 projector） | run 第 1 步 | " \
+            header = "| 评测集 | 模式 | 主指标 | #80 起点（原始语言模型 + 只训练 2,700 步的 projector） | run 第 1 步 | " \
                 "只训练 projector 的整轮 2B（#61 v2b-2b 第 317,483 步，语言模型冻结） |"
             self.assertIn(header, audio)
-            self.assertIn("| mmau | acc（string_match）；生成上限 81,920（模型卡建议） | — | — | 30.5 |", audio)
-            self.assertIn("| vb_mmsu | acc；生成上限 81,920（模型卡建议） | — | — | — |", audio)
+            self.assertIn("| mmau | 非思考 | acc（string_match） | — | — | 30.5 |", audio)
+            self.assertIn("| mmau | 思考 | acc（string_match）（run@1 按旧上限 256 运行，2 条写到上限） | 不评测 | 50.0 | 不评测 |", audio)
             self.assertIn("（标签 proj-only-2b@317483）：", audio)
             self.assertNotIn("原始 Qwen3.5-2B（标签 ref）", audio)
             self.assertEqual(
                 data,
-                {"mmmu": {"ref": 60.1}, "mmmu:final_first_acc": {"ref": 66.0}, "mmau": {"proj-only-2b@317483": 30.5}},
+                {
+                    "mmmu@nothink": {"ref": 60.1},
+                    "mmmu@nothink:final_first_acc": {"ref": 66.0},
+                    "mmmu@think": {"ref": 62.0},
+                    "mmau@nothink": {"proj-only-2b@317483": 30.5},
+                    "mmau@think": {"run@1": 50.0},
+                },
             )
-            # 汇总时加上结果目录中已有的模型与评测集，另存的 mmmu.cap16384 不读
-            labels, benches = mm_local.discovered(out_root = out, labels = ["ref"], benches = ["mmau"])
-            self.assertEqual(labels, ["ref", "proj-only-2b@317483"])
-            # 单独评测只训练 projector 的模型时，列的顺序仍是 ref 在前
-            labels, _ = mm_local.discovered(out_root = out, labels = ["proj-only-2b@317483"], benches = ["mmau"])
-            self.assertEqual(labels, ["ref", "proj-only-2b@317483"])
-            self.assertEqual(benches, ["mmmu", "mmau"])
-            # 两个模型的结果所用上限不同时逐个写出，旧的上限注明
-            (out / "run@1" / "mmmu").mkdir(parents = True)
-            (out / "run@1" / "mmmu" / "summary.json").write_text(json.dumps({"score": 40.0, "max_tokens": 16384, "capped": 80}))
-            table, _ = mm_local.summary_table(out_root = out, labels = ["ref", "run@1"], benches = ["mmmu"])
-            self.assertIn("生成上限 81,920（模型卡建议）（run@1 按旧上限 16,384 运行，80 条写到上限，待重跑）", table)
 
     def test_resolve_model(self):
         args = SimpleNamespace(
@@ -341,15 +349,26 @@ class LocalTest(unittest.TestCase):
             self.assertTrue(mm_local.prepared(args = args, prep = "mmau", limit = 10))
             self.assertFalse(mm_local.prepared(args = args, prep = "mmau", limit = None))
             self.assertFalse(mm_local.prepared(args = args, prep = "mmar", limit = None))
-            (root / "out" / "ref" / "mmau").mkdir(parents = True)
-            (root / "out" / "ref" / "mmau" / "summary.json").write_text("{}")
-            text = mm_local.plan_text(args = args, labels = ["ref", "run@1"], benches = ["mmau", "mmar"])
-            rows = [line.split() for line in text.splitlines()[1:5]]
-            self.assertEqual([(row[0], row[1]) for row in rows], [("ref", "mmau"), ("run@1", "mmau"), ("ref", "mmar"), ("run@1", "mmar")])
-            plan = mm_local.plan_text(args = args, labels = ["proj-only-2b@317483"], benches = ["mmmu", "mmau"])
-            self.assertIn("不评测（只测语音、音视频）", plan.splitlines()[1])
-            self.assertIn("约 4 分钟", plan.splitlines()[2])
+            (root / "out" / "ref" / "mmau@nothink").mkdir(parents = True)
+            (root / "out" / "ref" / "mmau@nothink" / "summary.json").write_text("{}")
+            plan = [
+                ("run@1", "mmar", "think"), ("ref", "mmar", "nothink"), ("run@1", "mmar", "nothink"),
+                ("ref", "mmau", "nothink"), ("run@1", "mmau", "nothink"),
+            ]
+            items = mm_local.select_plan(plan = plan)
+            # 评测集按 DEFAULT_ORDER，同一评测集内先非思考后思考，同一模式内 ref 在前
+            self.assertEqual(items, [
+                ("ref", "mmau", "nothink"), ("run@1", "mmau", "nothink"),
+                ("ref", "mmar", "nothink"), ("run@1", "mmar", "nothink"), ("run@1", "mmar", "think"),
+            ])
+            self.assertEqual(mm_local.select_plan(plan = plan, models = "run@1", modes = "think"), [("run@1", "mmar", "think")])
+            with self.assertRaises(SystemExit):
+                mm_local.select_plan(plan = plan, benches = "videomme_nothink")
+            text = mm_local.plan_text(args = args, items = items)
+            rows = [line.split() for line in text.splitlines()[1:6]]
+            self.assertEqual([tuple(row[:3]) for row in rows], [tuple(item) for item in items])
             self.assertIn("已完成", text.splitlines()[1])
+            self.assertIn("约 15 分钟", text.splitlines()[5])
             self.assertIn("只准备了前 12 题", text)
             args.skip_prepare = False
             running = SimpleNamespace(poll = lambda: None)
@@ -358,6 +377,58 @@ class LocalTest(unittest.TestCase):
             finished = SimpleNamespace(poll = lambda: 0)
             name = mm_local.next_bench(args = args, pending = ["videomme", "mmar"], limit = None, process = finished, log = print)
             self.assertEqual(name, "videomme")
+
+    def test_plan_file(self):
+        plan = mm_local.load_plan(path = mm_local.REPO / "pipeline" / "eval" / "mm_plan.json")
+        vision = {"mmmu", "mmbench", "ocrbench", "mathvista", "videomme"}
+        audio = set(mm_bench.BENCHES) - vision
+        both = {"nothink", "think"}
+
+        def modes(label, names):
+            return {name: {mode for item_label, item_name, mode in plan if item_label == label and item_name == name} for name in names}
+
+        self.assertEqual(modes(label = "ref", names = vision), {name: both for name in vision})
+        self.assertEqual(modes(label = "ref", names = audio), {name: {"nothink"} for name in audio})
+        self.assertEqual(modes(label = "c-frmix-kl32tail-lr1e-6-full@317483", names = set(mm_bench.BENCHES)), {name: both for name in mm_bench.BENCHES})
+        self.assertEqual(modes(label = "proj-only-2b@317483", names = audio), {name: {"nothink"} for name in audio})
+        self.assertFalse([item for item in plan if item[0] == "proj-only-2b@317483" and item[1] in vision])
+        self.assertEqual(len(plan), 10 + 9 + 28 + 9)
+        with tempfile.TemporaryDirectory() as root:
+            bad = Path(root) / "bad.json"
+            bad.write_text(json.dumps({"proj-only-2b@317483": {"mmmu": ["nothink"]}}))
+            with self.assertRaises(SystemExit):
+                mm_local.load_plan(path = bad)
+
+    def test_modes(self):
+        # 采样：非思考一律模型卡的非思考设置；思考按输入类型取模型卡的识图、视频或通用设置
+        expected = {
+            ("image", "nothink"): "card_nothink", ("image", "think"): "card_think_image",
+            ("video", "nothink"): "card_nothink", ("video", "think"): "card_think_video",
+            ("audio", "nothink"): "card_nothink", ("audio", "think"): "card_think_general",
+            ("av", "nothink"): "card_nothink", ("av", "think"): "card_think_general",
+        }
+        for (kind, mode), preset in expected.items():
+            self.assertEqual(mm_bench.sampling_for(kind = kind, mode = mode), preset)
+        self.assertEqual(mm_bench.SAMPLING["card_think_image"]["temperature"], 0.6)
+        self.assertEqual(mm_bench.SAMPLING["card_think_video"]["temperature"], 1.0)
+        bench = mm_bench.variant(name = "mmau", mode = "think")
+        self.assertTrue(bench.thinking)
+        self.assertEqual(bench.sampling, "card_think_general")
+        self.assertFalse(mm_bench.BENCHES["mmau"].thinking)
+        self.assertNotIn("videomme_nothink", mm_bench.BENCHES)
+        # Video-MME 的提示随模式不同
+        item = {"id": "v", "media": {"video": {"frames": "f", "meta": {}}}, "q": {"question": "Q", "options": ["A. a", "B. b"]}, "answer": "B", "meta": {}}
+        think = mm_bench.variant(name = "videomme", mode = "think").content(item = item)[-1]["text"]
+        nothink = mm_bench.variant(name = "videomme", mode = "nothink").content(item = item)[-1]["text"]
+        self.assertIn("reason step-by-step", think)
+        self.assertTrue(nothink.endswith("The best answer is:"))
+        # 思考模式只拿 </think> 之后的回答打分，没写完思考时为空；Video-MME 保留原文
+        self.assertEqual(mm_local.response_text(bench = bench, raw = "推理 A B</think>\n\n(B) Woman"), "(B) Woman")
+        self.assertEqual(mm_local.response_text(bench = bench, raw = "推理没有写完 (A)"), "")
+        self.assertEqual(mm_local.response_text(bench = mm_bench.variant(name = "mmau", mode = "nothink"), raw = "(A) Man"), "(A) Man")
+        video = mm_bench.variant(name = "videomme", mode = "think")
+        self.assertEqual(mm_local.response_text(bench = video, raw = "x</think>B"), "x</think>B")
+        self.assertEqual(mm_local.item_dir(out_root = Path("/o"), label = "ref", name = "mmmu", mode = "think"), Path("/o/ref/mmmu@think"))
 
     def test_plugin_dist(self):
         with tempfile.TemporaryDirectory() as root:
@@ -387,81 +458,11 @@ class CapTest(unittest.TestCase):
             self.assertEqual(bench.max_tokens_source, "模型卡建议", name)
 
     def test_cap_note(self):
-        self.assertEqual(mm_local.cap_note(name = "mmau", summaries = {}), "生成上限 81,920（模型卡建议）")
-        summaries = {"ref": {"max_tokens": 81920, "capped": 3}, "run@1": {"max_tokens": 81920, "capped": 0}}
-        self.assertEqual(mm_local.cap_note(name = "mmau", summaries = summaries), "生成上限 81,920（模型卡建议）")
-        summaries = {"ref": {"max_tokens": 256, "capped": 0}, "run@1": {"max_tokens": 256, "capped": 1}}
-        self.assertEqual(
-            mm_local.cap_note(name = "mmsu", summaries = summaries),
-            "生成上限 81,920（模型卡建议）（ref 按旧上限 256 运行，没有回答写到上限；run@1 按旧上限 256 运行，1 条写到上限，待重跑）",
-        )
-
-
-class RedoTest(unittest.TestCase):
-    """--redo：按评测集判断，有模型的回答写到旧上限（或题数范围不同）时，各模型还不是现在设置的结果整个目录另存为
-    <评测集>.cap<旧上限>；没有回答写到旧上限的评测集不重跑；已存在的另存目录报错，不覆盖。"""
-
-    def write(self, out_dir: Path, summary: dict) -> None:
-        out_dir.mkdir(parents = True, exist_ok = True)
-        (out_dir / "summary.json").write_text(json.dumps(summary))
-        (out_dir / "predictions.jsonl").write_text("{}\n")
-
-    def test_backup_and_move(self):
-        with tempfile.TemporaryDirectory() as root:
-            out = Path(root) / "ref" / "mmmu"
-            self.assertIsNone(mm_local.redo_backup(out_dir = out, name = "mmmu", limit = None, bench_wide = True))
-            self.write(out_dir = out, summary = {"score": 47.2, "max_tokens": 16384, "limit": None, "capped": 87})
-            target = mm_local.redo_backup(out_dir = out, name = "mmmu", limit = None, bench_wide = False)
-            self.assertEqual(target, Path(root) / "ref" / "mmmu.cap16384")
-            messages = []
-            mm_local.move_for_redo(out_dir = out, target = target, log = messages.append)
-            self.assertFalse(out.exists())
-            backup = Path(root) / "ref" / "mmmu.cap16384"
-            self.assertEqual(json.loads((backup / "summary.json").read_text())["score"], 47.2)
-            self.assertTrue((backup / "predictions.jsonl").exists())
-            self.assertIn("mmmu.cap16384", messages[0])
-            # 已是现在设置的结果不再另存（重跑中断后再运行同一条命令时跳过）
-            self.write(out_dir = out, summary = {"score": 50.0, "max_tokens": 81920, "limit": None, "capped": 2})
-            self.assertIsNone(mm_local.redo_backup(out_dir = out, name = "mmmu", limit = None, bench_wide = True))
-            # 题数范围不同（例如冒烟测试只做了前几题）也重跑
-            self.assertIsNotNone(mm_local.redo_backup(out_dir = out, name = "mmmu", limit = 4, bench_wide = False))
-
-    def test_bench_wide(self):
-        with tempfile.TemporaryDirectory() as root:
-            root = Path(root)
-            args = SimpleNamespace(out_root = root, check = None, limit = None)
-            # mmsu：ref 没有回答写到 256，run@1 有 1 条，两个模型都重跑；mmau：都没有写到上限，不重跑
-            self.write(out_dir = root / "ref" / "mmsu", summary = {"max_tokens": 256, "limit": None, "capped": 0})
-            self.write(out_dir = root / "run@1" / "mmsu", summary = {"max_tokens": 256, "limit": None, "capped": 1})
-            self.write(out_dir = root / "ref" / "mmau", summary = {"max_tokens": 256, "limit": None, "capped": 0})
-            self.write(out_dir = root / "run@1" / "mmau", summary = {"max_tokens": 256, "limit": None, "capped": 0})
-            targets = mm_local.redo_targets(args = args, labels = ["ref", "run@1"], benches = ["mmsu", "mmau"])
-            self.assertEqual(
-                targets,
-                {("ref", "mmsu"): root / "ref" / "mmsu.cap256", ("run@1", "mmsu"): root / "run@1" / "mmsu.cap256"},
-            )
-            # 只看 ref 时 mmsu 也不重跑
-            self.assertEqual(mm_local.redo_targets(args = args, labels = ["ref"], benches = ["mmsu", "mmau"]), {})
-            text = mm_local.plan_text(args = SimpleNamespace(**vars(args), prep_root = root / "prep", redo = True), labels = ["ref", "run@1"], benches = ["mmsu", "mmau"])
-            self.assertIn("约", text.splitlines()[1])
-            self.assertIn("已完成", text.splitlines()[3])
-
-    def test_conflict(self):
-        with tempfile.TemporaryDirectory() as root:
-            out = Path(root) / "ref" / "mmmu"
-            self.write(out_dir = out, summary = {"score": 47.2, "max_tokens": 16384, "limit": None, "capped": 87})
-            (Path(root) / "ref" / "mmmu.cap16384").mkdir()
-            args = SimpleNamespace(out_root = Path(root), check = None, limit = None)
-            self.assertEqual(
-                mm_local.redo_conflicts(args = args, labels = ["ref"], benches = ["mmmu", "mmau"]),
-                [str(Path(root) / "ref" / "mmmu.cap16384")],
-            )
-            with self.assertRaises(RuntimeError):
-                mm_local.move_for_redo(out_dir = out, target = Path(root) / "ref" / "mmmu.cap16384", log = print)
-            self.assertTrue((out / "summary.json").exists())
-            argv = ["--models", "ref", "--benches", "mmmu", "--redo", "--out-root", root, "--dry-run"]
-            with self.assertRaises(SystemExit):
-                mm_local.main(argv = argv)
+        self.assertEqual(mm_local.cap_note(name = "mmau", summaries = {}), "")
+        summaries = {"ref": {"max_tokens": 81920, "capped": 3}}
+        self.assertEqual(mm_local.cap_note(name = "mmau", summaries = summaries), "")
+        summaries = {"ref": {"max_tokens": 256, "capped": 0}, "run@1": {"max_tokens": 81920, "capped": 1}}
+        self.assertEqual(mm_local.cap_note(name = "mmsu", summaries = summaries), "（ref 按旧上限 256 运行，0 条写到上限）")
 
 
 class MMMUFinalTest(unittest.TestCase):

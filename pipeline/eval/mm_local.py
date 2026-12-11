@@ -1,42 +1,41 @@
-"""多模态评测（任务 #72）的本机驱动程序：识图、视频、音频问答与指令、音视频混合，按「评测集 × 模型」排队。
+"""多模态评测（任务 #72）的本机驱动程序：识图、视频、音频问答与指令、音视频混合，按计划表中的（模型，评测集，模式）排队。
 
-    python -m pipeline.eval.mm_local --models ref,c-frmix-kl32tail-lr1e-6-full@317483 [--benches ...] [--dry-run]
-    python -m pipeline.eval.mm_local --models ref --benches mmmu --limit 20 --out-root <冒烟测试目录>   # 冒烟测试
-    python -m pipeline.eval.mm_local --models ref --benches mmmu --check 4 --out-root <核对目录>      # 与 transformers 核对
+    python -m pipeline.eval.mm_local [--plan pipeline/eval/mm_plan.json] [--models ...] [--benches ...] [--modes ...] [--dry-run]
+    python -m pipeline.eval.mm_local --plan <冒烟计划> --limit 4 --out-root <冒烟测试目录>   # 冒烟测试
+    python -m pipeline.eval.mm_local --models ref --benches mmmu --modes nothink --check 4 --out-root <核对目录>   # 与 transformers 核对
+
+计划表（--plan，JSON）：{模型标签: {评测集: [模式, …]}}，模式为 nothink（非思考）或 think（思考），按模型分别指定评测集与
+模式，不做笛卡儿积；--models、--benches、--modes 在计划中再筛选。各模式的采样都取自 Qwen3.5-2B 模型卡（mm_bench.SAMPLING），
+生成上限统一 81,920（模型卡建议）。
 
 流程：
 1. 准备（只用 CPU、不拿 GPU 锁）：还没准备好的评测集交给一个后台的 pipeline/eval/mm_prepare.py 进程，把题目和媒体
-   整理到 --prep-root（两个模型共用，已准备的跳过），日志 <out-root>/prepare.log；GPU 先做已经准备好的评测集。
-2. 评测：评测集在外层、模型在内层（做完一个评测集，两个模型就可以比较），结果目录 <out-root>/<模型标签>/<评测集>/
+   整理到 --prep-root（各模型、两种模式共用，已准备的跳过），日志 <out-root>/prepare.log；GPU 先做已经准备好的评测集。
+2. 评测：评测集在外层（顺序见 mm_bench.DEFAULT_ORDER），每个评测集内先非思考、后思考，同一模式内按模型的顺序（ref、其他
+   运行、只训练 projector 的模型），把计划中的项目做完再做下一个评测集。结果目录 <out-root>/<模型标签>/<评测集>@<模式>/，
    已有 summary.json 时跳过（可续跑），单项失败记下原因、继续下一项。每一项开始前在 <工作目录>/gpu.lock 上排队（与 flock
-   命令同一种锁），拿到锁后等上一个任务的显存降到 --busy-mib 以下，结束后释放。四类评测（image、video、audio、av）都用 vLLM：载入完整的融合模型（树外模型 pipeline/eval/vllm_mllm.py，语言
-   模型与视觉塔是 vLLM 原生的 Qwen3.5，音频塔、projector 与音频 / 音视频的预处理用融合模型目录自己的代码），语言模型与
-   projector 换成要评测的那一份（导出见 pipeline/eval/mm_vllm.py）。音频与音视频的任务不做 vLLM 的多模态内存估计
-   （skip_mm_profiling），显存占用比例用 --gpu-memory-utilization-unprofiled。
-3. 汇总：<out-root>/summary.md、summary.json，每个评测集一行，各模型一列，识图与视频另加模型卡数值；每做完一个评测集
-   重写一次。
+   命令同一种锁），拿到锁后等上一个任务的显存降到 --busy-mib 以下，结束后释放。四类评测（image、video、audio、av）都用
+   vLLM：载入完整的融合模型（树外模型 pipeline/eval/vllm_mllm.py，语言模型与视觉塔是 vLLM 原生的 Qwen3.5，音频塔、
+   projector 与音频 / 音视频的预处理用融合模型目录自己的代码），语言模型与 projector 换成要评测的那一份（导出见
+   pipeline/eval/mm_vllm.py）。音频与音视频的任务不做 vLLM 的多模态内存估计（skip_mm_profiling），显存占用比例用
+   --gpu-memory-utilization-unprofiled。思考模式只拿 </think> 之后的回答打分，没写完思考的按答错算（Video-MME 自己处理）。
+3. 汇总：<out-root>/summary.md、summary.json，开头写生成上限与采样设置，分「识图与视频」「语音与音视频」两张表，每个
+   （评测集，模式）一行，各模型一列（计划中没有的写「不评测」），识图与视频另加同一模式的模型卡数值；每做完一个评测集
+   重写一次。只读 <标签>/<评测集>@<模式>/ 下的结果，其他目录（例如 first-pass/）不读。
 
-每一项的输出：summary.json（主指标 score 与分项、生成设置、推理引擎与用时、提示长度核对）、summary.md、
+每一项的输出：summary.json（主指标 score 与分项、模式、生成设置、推理引擎与用时、提示长度核对）、summary.md、
 predictions.jsonl（逐条：题号、答案、回答原文、抽出的答案、是否答对）、run.log。
 
-模型标签：ref 为参考模型（融合模型自带的原始语言模型，projector 用只训练 projector 时第 2,700 步的检查点）；<运行>@<步数>
-为 --runs-root/v2b-2b-cpt77-<运行>/checkpoint-<7 位步数>/ 中的 language_model.safetensors 与 projector.safetensors；
-proj-only-2b@<步数> 为只训练 projector 的整轮 2B（#61，--proj-only-root/checkpoint-<7 位步数>/projector.safetensors，
-语言模型为原版），只评测语音、音视频（识图、视频不经过 projector，与原始 Qwen3.5-2B 相同，跳过）。汇总表分识图与视频、
-语音与音视频两张，列名写明各标签是什么模型（原版 Qwen3.5-2B 不能接收音频，ref 在两张表中名称不同），见 model_name。
+模型标签：ref 为融合模型自带的原始语言模型，projector 用只训练 projector 时第 2,700 步的检查点（识图、视频的输入不经过
+projector，ref 即原始 Qwen3.5-2B；语音、音视频中 ref 是 #80 的起点）；<运行>@<步数> 为 --runs-root/v2b-2b-cpt77-<运行>/
+checkpoint-<7 位步数>/ 中的 language_model.safetensors 与 projector.safetensors；proj-only-2b@<步数> 为只训练 projector 的
+整轮 2B（#61，--proj-only-root/checkpoint-<7 位步数>/projector.safetensors，语言模型为原版），只评测语音、音视频。汇总表的
+列名写明各标签是什么模型（原版 Qwen3.5-2B 不能接收音频），见 model_name。
 
 --check K：对每个评测集取前 K 条，同一份提示与媒体分别用 vLLM（贪心、首步 logits）与 transformers（融合模型自己的
 forward / generate，pipeline/eval/mm_hf.py，贪心、首步 logits）生成，比较展开后的提示 token、首步 logits 最大的 5 个 token
-与生成结果，写 <out-root>/<模型标签>/<评测集>/check.json。transformers 一侧：纯音频用 --py-audio（有 soundfile），其余用
---py-hf（有 flash-linear-attention，长序列的线性注意力层需要它）；音视频直接读视频文件（融合 processor 自己解码）。
-
---redo：整项重跑。按评测集判断：指定的模型中只要有一个的结果有回答写到了旧的生成上限（summary.json 的 capped 大于 0，
-且 max_tokens 与现在的设置不同），或题数范围（limit）与现在的不同，这个评测集各模型还不是现在设置的结果都先把整个结果
-目录改名另存为 <评测集>.cap<旧上限>（例如 mmmu.cap16384），再照常评测，模型之间设置相同；另存的目录汇总时不读。另存目录
-已经存在时报错退出，不覆盖。各模型都没有回答写到旧上限的评测集与按现在的上限运行在统计上相同，不重跑；已是现在设置的
-结果照常跳过，所以重跑中断后再运行同一条命令只做剩下的项目。
-
-    python -m pipeline.eval.mm_local --models ref,c-frmix-kl32tail-lr1e-6-full@317483 --redo
+与生成结果，写 <out-root>/<模型标签>/<评测集>@<模式>/check.json。transformers 一侧：纯音频用 --py-audio（有 soundfile），
+其余用 --py-hf（有 flash-linear-attention，长序列的线性注意力层需要它）；音视频直接读视频文件（融合 processor 自己解码）。
 """
 
 from __future__ import annotations
@@ -53,9 +52,9 @@ import traceback
 import zlib
 from pathlib import Path
 
-from pipeline.eval import mm_bench, mm_media, mm_prepare
+from pipeline.eval import mm_bench, mm_media, mm_prepare, mm_score
 from pipeline.eval.gpqa_vllm import Stop
-from pipeline.eval.mm_bench import BENCHES, CARD, SAMPLING, SEED
+from pipeline.eval.mm_bench import BENCHES, CARD, MODES, SAMPLING, SEED
 
 REPO = Path(__file__).resolve().parents[2]
 # 只训练 projector 的整轮 2B（#61 v2b-2b）的模型标签前缀：proj-only-2b@<步数>
@@ -63,24 +62,31 @@ PROJ_ONLY_PREFIX = "proj-only-2b@"
 BUSY_POLL_SECONDS = 300
 RELEASE_WAIT_SECONDS = 180
 PREP_RANK = {"belebele": -1, "videomme": 1, "dailyomni": 2, "worldsense": 3}
-# 每个模型每个评测集的 GPU 时间估计（分钟，含约 1 分钟的载入），只用于 --dry-run：按 2026-12-11 冒烟测试（每项 6–24 条，
-# RTX 5090）的生成用时与题数外推，长回答的尾部与视频的中长片段另留余量。MMMU、MathVista、Video-MME 按生成上限 81,920
-# 重新估计：以正式评测（上限 16,384 / 32,768，2026-12-11）的用时为底，加上写到上限的题（多为循环）多写到 81,920 的 token
-# （按约 2,200–7,000 token/s 的整体吞吐），再加最后几条长回答单独写完的尾部（单条约 200–290 token/s，81,920 个 token
-# 约 5–7 分钟）。其余评测集的回答很短，上限提高只在出现循环时多一段同样的尾部。
+# 每个（模型，评测集，模式）的 GPU 时间估计（分钟，含约 1.5 分钟的载入），只用于 --dry-run。非思考以 2026-12-11 正式评测
+# 第一轮（RTX 5090）的用时为底；思考按每题数千 token 的思考与约 2,000–8,000 token/s 的整体吞吐估计。生成上限 81,920 下，
+# 写到上限的回答（多为循环）单条约 200–290 token/s，最后几条单独写完的尾部约 5–7 分钟，已算进各项；循环的条数多时会更长。
 MINUTES = {
-    "mmmu": 18, "mmbench": 12, "ocrbench": 5, "mathvista": 15,
-    "videomme": 100, "videomme_nothink": 60,
-    "mmau": 4, "mmar": 4, "mmsu": 6, "vb_openbookqa": 5, "vb_mmsu": 12, "vb_ifeval": 5, "belebele": 15,
-    "dailyomni": 40, "worldsense": 120,
+    ("mmmu", "nothink"): 15, ("mmmu", "think"): 30,
+    ("mmbench", "nothink"): 12, ("mmbench", "think"): 40,
+    ("ocrbench", "nothink"): 8, ("ocrbench", "think"): 15,
+    ("mathvista", "nothink"): 12, ("mathvista", "think"): 30,
+    ("mmau", "nothink"): 6, ("mmau", "think"): 15,
+    ("mmar", "nothink"): 6, ("mmar", "think"): 15,
+    ("mmsu", "nothink"): 10, ("mmsu", "think"): 40,
+    ("vb_openbookqa", "nothink"): 10, ("vb_openbookqa", "think"): 12,
+    ("vb_mmsu", "nothink"): 20, ("vb_mmsu", "think"): 35,
+    ("vb_ifeval", "nothink"): 10, ("vb_ifeval", "think"): 15,
+    ("videomme", "nothink"): 60, ("videomme", "think"): 100,
+    ("belebele", "nothink"): 20, ("belebele", "think"): 45,
+    ("dailyomni", "nothink"): 40, ("dailyomni", "think"): 60,
+    ("worldsense", "nothink"): 120, ("worldsense", "think"): 150,
 }
 METRIC = {
     "mmmu": "acc（validation）",
     "mmbench": "CircularEval acc（dev v1.1）",
     "ocrbench": "答对题数 / 10",
     "mathvista": "acc（规则抽取）",
-    "videomme": "acc（思考，全部题目为分母）",
-    "videomme_nothink": "acc（不思考）",
+    "videomme": "acc（全部题目为分母）",
     "mmau": "acc（string_match）",
     "mmar": "acc（string_match）",
     "mmsu": "acc（官方：格式错误不计）",
@@ -435,25 +441,36 @@ def decode(prompter: Prompter, ids: list) -> str:
 
 
 def response_text(bench, raw: str) -> str:
-    """打分用的回答：思考模式保留原文（打分时只看 </think> 之后），非思考模式去掉残留的思考块与特殊标记。"""
+    """打分用的回答。非思考模式去掉残留的思考块与特殊标记；思考模式只取 </think> 之后的回答（没写完思考时为空，按答错
+    算），自己处理思考块的评测集（Video-MME）保留原文。"""
     from pipeline.eval.run_eval import clean_output
 
-    return raw if bench.thinking else clean_output(text = raw)
+    if not bench.thinking:
+        return clean_output(text = raw)
+    if bench.RAW_THINKING:
+        return raw
+    answer, finished = mm_score.strip_think(text = raw)
+    return clean_output(text = answer) if finished else ""
 
 
-def bench_requests(args, name: str, limit: int | None) -> list:
-    bench = BENCHES[name]
-    items = mm_prepare.read_items(prep_dir = Path(args.prep_root) / mm_bench.prep_name(bench = name))
+def item_dir(out_root: Path, label: str, name: str, mode: str) -> Path:
+    """一项（模型，评测集，模式）的结果目录 <out-root>/<标签>/<评测集>@<模式>。"""
+    return Path(out_root) / label / f"{name}@{mode}"
+
+
+def bench_requests(args, bench, limit: int | None) -> list:
+    """bench 为 mm_bench.variant 给出的一种模式下的设置（Video-MME 的提示随模式不同）。"""
+    items = mm_prepare.read_items(prep_dir = Path(args.prep_root) / mm_bench.prep_name(bench = bench.name))
     requests = bench.requests(items = items)
     return requests if limit is None else requests[:limit]
 
 
-def evaluate(args, model: dict, name: str, prompter: Prompter, log) -> dict:
-    bench = BENCHES[name]
-    out_dir = Path(args.out_root) / model["label"] / name
+def evaluate(args, model: dict, name: str, mode: str, prompter: Prompter, log) -> dict:
+    bench = mm_bench.variant(name = name, mode = mode)
+    out_dir = item_dir(out_root = args.out_root, label = model["label"], name = name, mode = mode)
     out_dir.mkdir(parents = True, exist_ok = True)
-    requests = bench_requests(args = args, name = name, limit = args.limit)
-    log(f"{model['label']} {name}：{len(requests)} 条请求（{bench.kind}，{'思考' if bench.thinking else '不思考'}，{bench.sampling}）")
+    requests = bench_requests(args = args, bench = bench, limit = args.limit)
+    log(f"{model['label']} {name}@{mode}：{len(requests)} 条请求（{bench.kind}，{'思考' if bench.thinking else '不思考'}，{bench.sampling}）")
     start = time.perf_counter()
     outputs, engine, mismatch = run_vllm(
         args = args,
@@ -461,7 +478,7 @@ def evaluate(args, model: dict, name: str, prompter: Prompter, log) -> dict:
         bench = bench,
         requests = requests,
         prompter = prompter,
-        job_dir = Path(args.job_root) / f"{model['label']}-{name}".replace("@", "-"),
+        job_dir = Path(args.job_root) / f"{model['label']}-{name}-{mode}".replace("@", "-"),
         log = log,
     )
     records = []
@@ -471,6 +488,8 @@ def evaluate(args, model: dict, name: str, prompter: Prompter, log) -> dict:
         raw = decode(prompter = prompter, ids = row["token_ids"])
         texts[request["rid"]] = response_text(bench = bench, raw = raw)
         extra = {"new_tokens": len(row.get("token_ids") or []), "finish_reason": row.get("finish_reason")}
+        if bench.thinking and not bench.RAW_THINKING:
+            extra["finished_thinking"] = "</think>" in raw
         records.append(mm_bench.record_of(
             bench = bench,
             request = request,
@@ -481,7 +500,9 @@ def evaluate(args, model: dict, name: str, prompter: Prompter, log) -> dict:
     with open(file = out_dir / "predictions.jsonl", mode = "w", encoding = "utf-8") as handle:
         for record in records:
             handle.write(mm_bench.dumps(record = record) + "\n")
-    summary = {"bench": name, "model": model["label"], **bench.summarize(records = records)}
+    summary = {"bench": name, "mode": mode, "model": model["label"], **bench.summarize(records = records)}
+    if bench.thinking and "unfinished_thinking" not in summary:
+        summary["unfinished_thinking"] = sum(1 for record in records if not record.get("finished_thinking", True))
     if name == "vb_ifeval":
         summary.update(score_ifeval(args = args, requests = requests, records = records, texts = texts, out_dir = out_dir))
     tokens = [record["new_tokens"] for record in records]
@@ -497,12 +518,12 @@ def evaluate(args, model: dict, name: str, prompter: Prompter, log) -> dict:
         "prompt_len_mismatch": mismatch,
         "engine": engine,
         "minutes": round(number = (time.perf_counter() - start) / 60, ndigits = 1),
-        "card": CARD.get(name),
+        "card": card_value(name = name, mode = mode),
         "at": time.strftime("%Y-%m-%d %H:%M:%S"),
     })
     write_json(path = out_dir / "summary.json", data = summary)
     (out_dir / "summary.md").write_text(data = bench_markdown(summary = summary), encoding = "utf-8")
-    log(f"{model['label']} {name}：score {summary['score']}（n {summary['n']}），{summary['minutes']} 分钟")
+    log(f"{model['label']} {name}@{mode}：score {summary['score']}（n {summary['n']}），{summary['minutes']} 分钟")
     return summary
 
 
@@ -549,9 +570,10 @@ def score_ifeval(args, requests: list, records: list, texts: dict, out_dir: Path
 
 
 def bench_markdown(summary: dict) -> str:
-    lines = [f"# {summary['model']} — {summary['bench']}", "", f"主指标 score：{summary['score']}（n = {summary['n']}）", ""]
+    title = f"{summary['bench']}@{summary['mode']}" if summary.get("mode") else summary["bench"]
+    lines = [f"# {summary['model']} — {title}", "", f"主指标 score：{summary['score']}（n = {summary['n']}）", ""]
     for key, value in summary.items():
-        if key in ("bench", "model", "score", "n") or isinstance(value, dict):
+        if key in ("bench", "mode", "model", "score", "n") or isinstance(value, dict):
             continue
         lines.append(f"- {key}：{value}")
     for key, value in summary.items():
@@ -591,19 +613,19 @@ def vllm_first_logits(row: dict) -> list | None:
     return [[int(pair[0]), float(pair[1])] for pair in first]
 
 
-def check(args, model: dict, name: str, prompter: Prompter, log) -> dict:
+def check(args, model: dict, name: str, mode: str, prompter: Prompter, log) -> dict:
     """同一批请求分别用 vLLM 与 transformers 贪心生成，比较展开后的提示、首步 logits 与生成结果。"""
-    bench = BENCHES[name]
-    out_dir = Path(args.out_root) / model["label"] / name
+    bench = mm_bench.variant(name = name, mode = mode)
+    out_dir = item_dir(out_root = args.out_root, label = model["label"], name = name, mode = mode)
     out_dir.mkdir(parents = True, exist_ok = True)
-    requests = bench_requests(args = args, name = name, limit = args.check)
+    requests = bench_requests(args = args, bench = bench, limit = args.check)
     vllm_rows, engine, mismatch = run_vllm(
         args = args,
         model = model,
         bench = bench,
         requests = requests,
         prompter = prompter,
-        job_dir = Path(args.job_root) / f"check-{model['label']}-{name}".replace("@", "-"),
+        job_dir = Path(args.job_root) / f"check-{model['label']}-{name}-{mode}".replace("@", "-"),
         log = log,
         check = True,
     )
@@ -645,6 +667,7 @@ def check(args, model: dict, name: str, prompter: Prompter, log) -> dict:
     ok = [row for row in rows if "error" not in row]
     summary = {
         "bench": name,
+        "mode": mode,
         "model": model["label"],
         "n": len(rows),
         "prompt_ids_same": sum(1 for row in ok if row["prompt_ids_same"]),
@@ -671,27 +694,42 @@ def check(args, model: dict, name: str, prompter: Prompter, log) -> dict:
 EXTRA_ROWS = {
     "mmmu": [("final_first_acc", "mmmu（结尾答案）", "acc（选择题先取回答结尾明确写出的答案，找不到时用官方规则；开放题同官方）")],
 }
+MODE_NAME = {"nothink": "非思考", "think": "思考"}
+
+
+def card_value(name: str, mode: str):
+    """模型卡中这个评测集在这种模式下的数值（没有时为 None）。"""
+    card = CARD.get(name)
+    if card is None:
+        return None
+    return card["thinking"] if mode == "think" else card["nothink"]
 
 
 def cap_note(name: str, summaries: dict) -> str:
-    """汇总表的生成上限说明。各模型的结果都用现在的上限时写「生成上限 81,920（模型卡建议）」；有结果按旧上限运行时注明：
-    没有回答写到旧上限的，与按现在的上限运行在统计上相同；有回答写到旧上限的，注明条数（要用 --redo 整项重跑）。"""
+    """结果所用的生成上限与现在的设置不同时的说明（都是现在的设置时为空）；现在的设置写在汇总表开头。"""
     bench = BENCHES[name]
-    current = f"生成上限 {bench.max_tokens:,}（{bench.max_tokens_source}）" if bench.max_tokens_source else f"生成上限 {bench.max_tokens:,}"
     old = []
     for label, summary in summaries.items():
         value = summary.get("max_tokens")
-        if value == bench.max_tokens:
-            continue
-        capped = summary.get("capped")
-        if value is None:
-            old.append(f"{label} 未记录上限")
-        elif capped == 0:
-            old.append(f"{label} 按旧上限 {value:,} 运行，没有回答写到上限")
-        else:
-            count = "写到上限的条数未记录" if capped is None else f"{capped} 条写到上限"
-            old.append(f"{label} 按旧上限 {value:,} 运行，{count}，待重跑")
-    return current + (f"（{'；'.join(old)}）" if old else "")
+        if value != bench.max_tokens:
+            old.append(f"{label} 按旧上限 {value} 运行，{summary.get('capped')} 条写到上限")
+    return f"（{'；'.join(old)}）" if old else ""
+
+
+def settings_text() -> str:
+    """汇总表开头的设置说明：生成上限与各模式的采样。"""
+    def text(preset):
+        values = SAMPLING[preset]
+        return (
+            f"temperature {values['temperature']}、top_p {values['top_p']}、top_k {values['top_k']}、"
+            f"presence_penalty {values['presence_penalty']}"
+        )
+
+    return (
+        f"设置：生成上限统一 {mm_bench.CARD_MAX_TOKENS:,}（模型卡建议）。采样取自 Qwen3.5-2B 模型卡：非思考模式 {text(preset = 'card_nothink')}；"
+        f"思考模式识图 {text(preset = 'card_think_image')}，视频 {text(preset = 'card_think_video')}，"
+        f"语音与音视频用模型卡通用的思考设置 {text(preset = 'card_think_general')}。每题一个固定种子（1234 + crc32(请求编号)）。\n"
+    )
 
 
 # 汇总表分两张：识图与视频（输入不经过 projector）、语音与音视频。原版 Qwen3.5-2B 不能接收音频，ref 在两张表中是不同的
@@ -737,39 +775,71 @@ def model_name(label: str, group: str) -> tuple:
     return name, f"{description}，取第 {int(step):,} 步的检查点；语言模型与 projector 都换成该检查点"
 
 
-def bench_table(out_root: Path, labels: list, benches: list, group: str) -> tuple:
-    """一张表：每个评测集一行，各模型一列（列名为 model_name 的名称），识图与视频另加模型卡一列；返回 (文字, 分数)。"""
+def collect_results(out_root: Path) -> dict:
+    """结果目录中已有的结果：{(标签, 评测集, 模式): summary}，只读 <标签>/<评测集>@<模式>/summary.json。"""
+    results = {}
+    root = Path(out_root)
+    if not root.exists():
+        return results
+    for directory in sorted(root.iterdir()):
+        if not directory.is_dir():
+            continue
+        for name in BENCHES:
+            for mode in MODES:
+                path = item_dir(out_root = root, label = directory.name, name = name, mode = mode) / "summary.json"
+                if path.exists():
+                    results[(directory.name, name, mode)] = json.loads(s = path.read_text(encoding = "utf-8"))
+    return results
+
+
+def label_order(labels) -> list:
+    """模型的顺序：ref、其他运行、只训练 projector 的模型（同一类中按首次出现的顺序）。"""
+    labels = list(dict.fromkeys(labels))
+    return sorted(labels, key = lambda label: 0 if label == "ref" else 2 if audio_only(label = label) else 1)
+
+
+def bench_table(results: dict, planned: set, group: str) -> tuple:
+    """一张表：每个（评测集，模式）一行，各模型一列（列名为 model_name 的名称），识图与视频另加模型卡一列。格子中为主指标；
+    计划中有、还没有结果的为 —，计划中没有的为「不评测」。返回 (文字, 分数)。"""
     vision = group == "vision"
+    kinds = VISION_KINDS if vision else AUDIO_KINDS
+    keys = set(planned) | set(results)
+    rows = [
+        (name, mode)
+        for name in mm_bench.DEFAULT_ORDER
+        if BENCHES[name].kind in kinds
+        for mode in MODES
+        if any(key[1] == name and key[2] == mode for key in keys)
+    ]
+    labels = label_order(labels = [key[0] for key in sorted(keys, key = str) if (key[1], key[2]) in rows])
+    if not rows or not labels:
+        return "", {}
     names = [model_name(label = label, group = group)[0] for label in labels]
-    header = "| 评测集 | 主指标 | " + " | ".join(names) + " |" + (" 模型卡（思考 / 非思考） |" if vision else "")
-    lines = [header, "|" + " --- |" * (len(labels) + 2 + (1 if vision else 0))]
+    header = "| 评测集 | 模式 | 主指标 | " + " | ".join(names) + " |" + (" 模型卡 |" if vision else "")
+    lines = [header, "|" + " --- |" * (len(labels) + 3 + (1 if vision else 0))]
     data = {}
-    for name in benches:
-        summaries = {}
-        for label in labels:
-            path = Path(out_root) / label / name / "summary.json"
-            if path.exists():
-                summaries[label] = json.loads(s = path.read_text(encoding = "utf-8"))
+    for name, mode in rows:
+        summaries = {label: results[(label, name, mode)] for label in labels if (label, name, mode) in results}
         cells = []
         for label in labels:
             if label in summaries:
-                summary = summaries[label]
-                data.setdefault(name, {})[label] = summary["score"]
-                cells.append("" if summary["score"] is None else f"{summary['score']}")
+                score = summaries[label]["score"]
+                data.setdefault(f"{name}@{mode}", {})[label] = score
+                cells.append("" if score is None else f"{score}")
             else:
-                cells.append("—")
-        card = CARD.get(name)
-        card_text = "" if card is None else f"{card['thinking']} / {card['nothink'] if card['nothink'] is not None else '--'}"
-        metric = f"{METRIC.get(name, 'acc')}；{cap_note(name = name, summaries = summaries)}"
-        lines.append(f"| {name} | {metric} | " + " | ".join(cells) + " |" + (f" {card_text} |" if vision else ""))
+                cells.append("—" if (label, name, mode) in planned else "不评测")
+        card = card_value(name = name, mode = mode)
+        card_cell = f" {'--' if card is None else card} |" if vision else ""
+        metric = METRIC.get(name, "acc") + cap_note(name = name, summaries = summaries)
+        lines.append(f"| {name} | {MODE_NAME[mode]} | {metric} | " + " | ".join(cells) + " |" + card_cell)
         for key, row_name, row_metric in EXTRA_ROWS.get(name, []):
             if any(key in summary for summary in summaries.values()):
                 values = [summaries[label].get(key) if label in summaries else None for label in labels]
                 for label, value in zip(labels, values):
                     if value is not None:
-                        data.setdefault(f"{name}:{key}", {})[label] = value
+                        data.setdefault(f"{name}@{mode}:{key}", {})[label] = value
                 cells = ["—" if value is None else f"{value}" for value in values]
-                lines.append(f"| {row_name} | {row_metric} | " + " | ".join(cells) + " |" + ("  |" if vision else ""))
+                lines.append(f"| {row_name} | {MODE_NAME[mode]} | {row_metric} | " + " | ".join(cells) + " |" + ("  |" if vision else ""))
     notes = []
     for label in labels:
         name, description = model_name(label = label, group = group)
@@ -777,57 +847,36 @@ def bench_table(out_root: Path, labels: list, benches: list, group: str) -> tupl
     return "\n".join(lines) + "\n\n" + "\n".join(notes) + "\n", data
 
 
-def summary_table(out_root: Path, labels: list, benches: list) -> tuple:
-    """两张表：识图与视频（只测语音、音视频的标签不列），语音与音视频（表前注明原版 Qwen3.5-2B 不能接收音频）。"""
-    parts = []
+def summary_table(out_root: Path, plan: list) -> tuple:
+    """两张表：识图与视频（只测语音、音视频的标签不列），语音与音视频（表前注明原版 Qwen3.5-2B 不能接收音频）。行为计划中
+    的与结果目录中已有的（评测集，模式），列为对应的模型。"""
+    results = collect_results(out_root = out_root)
+    planned = set(plan)
+    parts = [settings_text()]
     data = {}
-    vision = [name for name in benches if BENCHES[name].kind in VISION_KINDS]
-    audio = [name for name in benches if BENCHES[name].kind in AUDIO_KINDS]
-    if vision:
-        vision_labels = [label for label in labels if not audio_only(label = label)]
-        text, scores = bench_table(out_root = out_root, labels = vision_labels, benches = vision, group = "vision")
+    text, scores = bench_table(results = results, planned = planned, group = "vision")
+    if text:
         parts.append("## 识图与视频\n\n" + text)
         data.update(scores)
-    if audio:
-        text, scores = bench_table(out_root = out_root, labels = labels, benches = audio, group = "audio")
+    text, scores = bench_table(results = results, planned = planned, group = "audio")
+    if text:
         parts.append("## 语音与音视频\n\n原版 Qwen3.5-2B 不能接收音频。\n\n" + text)
         data.update(scores)
     return "\n".join(parts), data
 
 
-def discovered(out_root: Path, labels: list, benches: list) -> tuple:
-    """汇总用的模型与评测集：本次指定的，加上结果目录中已有 <标签>/<评测集>/summary.json 的（另存的 <评测集>.cap<上限>
-    目录不读）。模型的顺序为 ref、其他运行、只训练 projector 的模型（同一类中本次指定的在前，其余按名称），与本次指定的
-    顺序无关，单独评测一个模型后汇总表的列不变；评测集按 BENCHES 的顺序。"""
-    found_labels = []
-    found_benches = set()
-    root = Path(out_root)
-    if root.exists():
-        for directory in sorted(root.iterdir()):
-            if not directory.is_dir():
-                continue
-            names = [name for name in BENCHES if (directory / name / "summary.json").exists()]
-            if names:
-                found_labels.append(directory.name)
-                found_benches.update(names)
-    all_labels = list(labels) + [label for label in found_labels if label not in labels]
-    all_labels.sort(key = lambda label: 0 if label == "ref" else 2 if audio_only(label = label) else 1)
-    all_benches = [name for name in BENCHES if name in benches or name in found_benches]
-    return all_labels, all_benches
-
-
-def write_summary(args, labels: list, benches: list) -> None:
-    labels, benches = discovered(out_root = args.out_root, labels = labels, benches = benches)
-    table, data = summary_table(out_root = args.out_root, labels = labels, benches = benches)
+def write_summary(args, plan: list) -> None:
+    table, data = summary_table(out_root = args.out_root, plan = plan)
     Path(args.out_root).mkdir(parents = True, exist_ok = True)
     (Path(args.out_root) / "summary.md").write_text(data = "# 多模态评测汇总（任务 #72）\n\n" + table, encoding = "utf-8")
+    labels = label_order(labels = [label for label, _, _ in plan] + [key[0] for key in collect_results(out_root = args.out_root)])
     models = {}
     for group in ("vision", "audio"):
         shown = [label for label in labels if group == "audio" or not audio_only(label = label)]
         models[group] = {label: model_name(label = label, group = group)[0] for label in shown}
     write_json(
         path = Path(args.out_root) / "summary.json",
-        data = {"labels": labels, "benches": benches, "models": models, "scores": data, "card": CARD},
+        data = {"plan": [list(item) for item in plan], "models": models, "scores": data, "card": CARD},
     )
 
 
@@ -837,8 +886,15 @@ def write_summary(args, labels: list, benches: list) -> None:
 def parse_args(argv: list | None = None) -> argparse.Namespace:
     work = Path(os.environ.get("WORK_DIR", "/home/luoxiao/workspace/qwen3.5-asr-work"))
     parser = argparse.ArgumentParser(description = __doc__, formatter_class = argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--models", required = True, help = "逗号分隔的模型标签：ref、<运行>@<步数>、proj-only-2b@<步数>")
-    parser.add_argument("--benches", default = ",".join(mm_bench.DEFAULT_ORDER), help = "逗号分隔：" + ",".join(BENCHES))
+    parser.add_argument(
+        "--plan",
+        default = REPO / "pipeline" / "eval" / "mm_plan.json",
+        type = Path,
+        help = "计划文件：{模型标签: {评测集: [模式]}}（模型标签：ref、<运行>@<步数>、proj-only-2b@<步数>；模式：nothink、think）",
+    )
+    parser.add_argument("--models", default = "", help = "只做计划中的这些模型（逗号分隔，默认全部）")
+    parser.add_argument("--benches", default = "", help = "只做计划中的这些评测集（逗号分隔，默认全部）：" + ",".join(BENCHES))
+    parser.add_argument("--modes", default = "", help = "只做计划中的这些模式（逗号分隔，默认全部）：" + ",".join(MODES))
     parser.add_argument("--model-dir", default = REPO / "qwen3.5-2b-mllm", type = Path, help = "融合模型目录")
     parser.add_argument("--runs-root", default = Path("/mnt/f/models/qwen3.5-asr/c71-runs"), type = Path)
     parser.add_argument(
@@ -877,106 +933,57 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
     parser.add_argument("--skip-prepare", action = "store_true")
     parser.add_argument("--summary-only", action = "store_true")
     parser.add_argument("--dry-run", action = "store_true")
-    parser.add_argument(
-        "--redo",
-        action = "store_true",
-        help = "整项重跑：已有结果中有回答写到旧的生成上限，或题数范围与现在的不同时，先把结果目录另存为 <评测集>.cap<旧上限> 再评测",
-    )
     return parser.parse_args(args = argv)
 
 
-# ---------------------------------------------------------------- 整项重跑（--redo）
+# ---------------------------------------------------------------- 计划
 
 
-def read_summary(out_dir: Path) -> dict | None:
-    path = Path(out_dir) / "summary.json"
-    return json.loads(s = path.read_text(encoding = "utf-8")) if path.exists() else None
+def load_plan(path: Path) -> list:
+    """计划文件（JSON）：{模型标签: {评测集: [模式, …]}}，以 _ 开头的键为说明。返回 [(标签, 评测集, 模式)]。"""
+    data = json.loads(s = Path(path).read_text(encoding = "utf-8"))
+    items = []
+    for label, benches in data.items():
+        if label.startswith("_"):
+            continue
+        for name, modes in benches.items():
+            if name not in BENCHES:
+                raise SystemExit(f"计划 {path} 中有未知的评测集：{name}")
+            for mode in modes:
+                if mode not in MODES:
+                    raise SystemExit(f"计划 {path} 中有未知的模式：{label} {name} {mode}")
+                if audio_only(label = label) and BENCHES[name].kind in VISION_KINDS:
+                    raise SystemExit(f"计划 {path} 中 {label} 只评测语音、音视频，不能评测 {name}")
+                items.append((label, name, mode))
+    return items
 
 
-def needs_redo(summary: dict, name: str, limit: int | None) -> bool:
-    """一项结果要不要整项重跑：题数范围（limit）与现在的不同，或者生成上限（max_tokens）与现在的不同、且有回答写到了旧上限
-    （capped 大于 0）。没有回答写到旧上限的结果与按现在的上限运行在统计上相同。"""
-    if summary.get("limit") != limit:
-        return True
-    return summary.get("max_tokens") != BENCHES[name].max_tokens and summary.get("capped") != 0
+def select_plan(plan: list, models: str = "", benches: str = "", modes: str = "") -> list:
+    """按 --models、--benches、--modes（逗号分隔，空为不限）筛选计划，并按执行顺序排列：评测集按 DEFAULT_ORDER，同一评测集
+    内先非思考、后思考，同一模式内按模型的顺序（ref、其他运行、只训练 projector 的模型）。"""
+    wanted = [{value for value in text.split(",") if value} for text in (models, benches, modes)]
+    unknown = [name for name in wanted[1] if name not in BENCHES] + [mode for mode in wanted[2] if mode not in MODES]
+    if unknown:
+        raise SystemExit(f"未知的评测集或模式：{unknown}")
+    chosen = [
+        item for item in plan
+        if all(not values or item[index] in values for index, values in enumerate(wanted))
+    ]
+    labels = label_order(labels = [label for label, _, _ in plan])
+    return sorted(chosen, key = lambda item: (mm_bench.DEFAULT_ORDER.index(item[1]), MODES.index(item[2]), labels.index(item[0])))
 
 
-def bench_needs_redo(out_root: Path, labels: list, name: str, limit: int | None) -> bool:
-    """按评测集判断：本次指定的模型中只要有一个的结果要重跑，这个评测集的各模型都按现在的上限重跑，模型之间设置相同。"""
-    for label in labels:
-        summary = read_summary(out_dir = Path(out_root) / label / name)
-        if summary is not None and needs_redo(summary = summary, name = name, limit = limit):
-            return True
-    return False
-
-
-def redo_backup(out_dir: Path, name: str, limit: int | None, bench_wide: bool) -> Path | None:
-    """已有结果要整项重跑时返回另存的目录 <评测集>.cap<旧上限>，否则返回 None。bench_wide 为 bench_needs_redo 的结果：为真
-    时这一项只要还不是现在的设置就重跑。没有结果、已是现在设置的结果都返回 None（重跑中断后再运行同一条命令，已经重跑完的
-    项目跳过）。"""
-    summary = read_summary(out_dir = out_dir)
-    if summary is None:
-        return None
-    old = summary.get("max_tokens")
-    if old == BENCHES[name].max_tokens and summary.get("limit") == limit:
-        return None
-    if not (bench_wide or needs_redo(summary = summary, name = name, limit = limit)):
-        return None
-    return Path(out_dir).with_name(f"{name}.cap{old if old is not None else 'unknown'}")
-
-
-def redo_targets(args, labels: list, benches: list) -> dict:
-    """{(模型, 评测集): 另存目录}：--redo 要另存后重跑的项目。"""
-    limit = args.check or args.limit
-    targets = {}
-    for name in benches:
-        bench_wide = bench_needs_redo(out_root = args.out_root, labels = labels, name = name, limit = limit)
-        for label in labels:
-            target = redo_backup(out_dir = Path(args.out_root) / label / name, name = name, limit = limit, bench_wide = bench_wide)
-            if target is not None:
-                targets[(label, name)] = target
-    return targets
-
-
-def redo_conflicts(args, labels: list, benches: list) -> list:
-    """要另存的目录已经存在的项目（开始前检查，有就报错退出，不覆盖）。"""
-    return [str(target) for target in redo_targets(args = args, labels = labels, benches = benches).values() if target.exists()]
-
-
-def move_for_redo(out_dir: Path, target: Path | None, log) -> None:
-    """把要整项重跑的结果目录整个改名另存为 target（不复制、不删除）；target 为 None 时不动。"""
-    if target is None:
-        return
-    if target.exists():
-        raise RuntimeError(f"另存目录 {target} 已经存在，不覆盖")
-    Path(out_dir).rename(target = target)
-    name = Path(out_dir).name
-    log(f"{Path(out_dir).parent.name} {name}：原结果另存为 {target}，按生成上限 {BENCHES[name].max_tokens:,} 整项重跑")
-
-
-def plan_text(args, labels: list, benches: list) -> str:
-    skip = (
-        "有模型的回答写到旧上限（或题数范围不同）的评测集，各模型的结果另存后重跑，其余已有 summary.json 的跳过"
-        if getattr(args, "redo", False)
-        else "已有 summary.json 的跳过"
-    )
-    lines = [f"计划（评测集 × 模型，按此顺序，还在准备的评测集往后排；{skip}；四类都用 vLLM 树外模型）："]
-    redo = redo_targets(args = args, labels = labels, benches = benches) if getattr(args, "redo", False) else {}
+def plan_text(args, items: list) -> str:
+    lines = ["计划（模型 × 评测集 × 模式，按此顺序；还在准备的评测集往后排；已有 summary.json 的跳过；四类都用 vLLM 树外模型）："]
     total = 0
-    for name in benches:
-        for label in labels:
-            if audio_only(label = label) and BENCHES[name].kind in VISION_KINDS:
-                lines.append(f"  {label:<40} {name:<16} {BENCHES[name].kind:<6} 不评测（只测语音、音视频）")
-                continue
-            out_dir = Path(args.out_root) / label / name
-            done = (out_dir / "summary.json").exists()
-            if done and (label, name) in redo:
-                done = False
-            minutes = 0 if done else MINUTES.get(name, 30)
-            total += minutes
-            lines.append(f"  {label:<40} {name:<16} {BENCHES[name].kind:<6} {'已完成' if done else f'约 {minutes} 分钟'}")
+    for label, name, mode in items:
+        done = (item_dir(out_root = args.out_root, label = label, name = name, mode = mode) / "summary.json").exists()
+        minutes = 0 if done else MINUTES.get((name, mode), 30)
+        total += minutes
+        state = "已完成" if done else f"约 {minutes} 分钟"
+        lines.append(f"  {label:<40} {name:<14} {mode:<8} {BENCHES[name].kind:<6} {state}")
     lines.append(f"合计约 {total / 60:.1f} 小时（GPU；不含准备数据）")
-    for prep in dict.fromkeys(mm_bench.prep_name(bench = name) for name in benches):
+    for prep in dict.fromkeys(mm_bench.prep_name(bench = name) for _, name, _ in items):
         prep_dir = Path(args.prep_root) / prep
         state = "未准备"
         if mm_prepare.is_done(prep_dir = prep_dir):
@@ -1049,32 +1056,23 @@ def wait_prepared(args, prep: str, limit: int | None, process, log) -> None:
 
 def main(argv: list | None = None) -> int:
     args = parse_args(argv = argv)
-    labels = [label for label in args.models.split(",") if label]
-    benches = [name for name in args.benches.split(",") if name]
-    unknown = [name for name in benches if name not in BENCHES]
-    if unknown:
-        raise SystemExit(f"未知的评测集：{unknown}")
-    if args.redo:
-        if args.check:
-            raise SystemExit("--redo 不能与 --check 同用")
-        conflicts = redo_conflicts(args = args, labels = labels, benches = benches)
-        if conflicts:
-            raise SystemExit(f"另存目录已经存在，不覆盖：{conflicts}")
+    plan = load_plan(path = args.plan)
+    items = select_plan(plan = plan, models = args.models, benches = args.benches, modes = args.modes)
     if args.dry_run:
-        print(plan_text(args = args, labels = labels, benches = benches))
+        print(plan_text(args = args, items = items))
         return 0
     Path(args.out_root).mkdir(parents = True, exist_ok = True)
     log = log_to(path = Path(args.out_root) / "mm_local.log")
     if args.summary_only:
-        write_summary(args = args, labels = labels, benches = benches)
+        write_summary(args = args, plan = plan)
         return 0
     limit = args.check or args.limit
-    preps = list(dict.fromkeys(mm_bench.prep_name(bench = name) for name in benches))
+    preps = list(dict.fromkeys(mm_bench.prep_name(bench = name) for _, name, _ in items))
     process = None if args.skip_prepare else start_prepare(args = args, preps = preps, limit = limit, log = log)
     if args.prepare_only:
         return 0 if process is None else process.wait()
     try:
-        return run_all(args = args, labels = labels, benches = benches, limit = limit, process = process, log = log)
+        return run_all(args = args, plan = plan, items = items, limit = limit, process = process, log = log)
     except Stop as stop:
         log(f"{stop}，停止（已完成的项目保留，下次运行时跳过）")
         if process is not None and process.poll() is None:
@@ -1082,35 +1080,31 @@ def main(argv: list | None = None) -> int:
         return 128 + stop.signum
 
 
-def run_all(args, labels: list, benches: list, limit: int | None, process, log) -> int:
+def run_all(args, plan: list, items: list, limit: int | None, process, log) -> int:
     def on_signal(signum, frame):
         raise Stop(signum = signum)
 
     for signum in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, on_signal)
     prompter = Prompter(model_dir = args.model_dir)
+    labels = list(dict.fromkeys(label for label, _, _ in items))
     models = {label: resolve_model(label = label, args = args) for label in labels}
     # 启动时已经存在的导出目录可能是另一个同时运行的驱动程序在用（例如正式评测旁的冒烟测试），结束时只删除本次新导出的
     existing = {label for label, model in models.items() if Path(model["export"]).exists()}
     failures = []
-    # --redo 要另存后重跑的项目，开始时一次定下（某个模型重跑完之后不影响同一评测集其他模型的判断）
-    redo = redo_targets(args = args, labels = labels, benches = benches) if args.redo else {}
-    # 评测集在外层、模型在内层：每做完一个评测集，两个模型的结果就可以比较
-    pending = list(benches)
+    # 评测集在外层：每个评测集把计划中的（模型，模式）都做完再做下一个，做完一个评测集就能比较
+    pending = list(dict.fromkeys(name for _, name, _ in items))
     while pending:
         name = next_bench(args = args, pending = pending, limit = limit, process = process, log = log)
         pending.remove(name)
-        for label in labels:
-            model = models[label]
-            out_dir = Path(args.out_root) / label / name
-            if audio_only(label = label) and BENCHES[name].kind in VISION_KINDS:
-                log(f"{label} {name}：只训练 projector 的模型只评测语音、音视频，跳过")
+        for label, bench_name, mode in items:
+            if bench_name != name:
                 continue
-            if args.redo:
-                move_for_redo(out_dir = out_dir, target = redo.get((label, name)), log = log)
+            model = models[label]
+            out_dir = item_dir(out_root = args.out_root, label = label, name = name, mode = mode)
             marker = out_dir / ("check.json" if args.check else "summary.json")
             if marker.exists():
-                log(f"{label} {name}：已有 {marker.name}，跳过")
+                log(f"{label} {name}@{mode}：已有 {marker.name}，跳过")
                 continue
             out_dir.mkdir(parents = True, exist_ok = True)
             item_log = log_to(path = out_dir / "run.log")
@@ -1119,16 +1113,16 @@ def run_all(args, labels: list, benches: list, limit: int | None, process, log) 
                     wait_prepared(args = args, prep = mm_bench.prep_name(bench = name), limit = limit, process = process, log = item_log)
                 with GpuLock(path = args.gpu_lock, busy_mib = args.busy_mib, log = item_log):
                     if args.check:
-                        check(args = args, model = model, name = name, prompter = prompter, log = item_log)
+                        check(args = args, model = model, name = name, mode = mode, prompter = prompter, log = item_log)
                     else:
-                        evaluate(args = args, model = model, name = name, prompter = prompter, log = item_log)
+                        evaluate(args = args, model = model, name = name, mode = mode, prompter = prompter, log = item_log)
             except Stop:
                 raise
             except Exception as error:  # 单项失败不影响其他项
-                failures.append((label, name, f"{type(error).__name__}: {error}"))
+                failures.append((label, f"{name}@{mode}", f"{type(error).__name__}: {error}"))
                 item_log(f"失败：{type(error).__name__}: {error}\n{traceback.format_exc()}")
         if not args.check:
-            write_summary(args = args, labels = labels, benches = benches)
+            write_summary(args = args, plan = plan)
     if not args.keep_export:
         from pipeline.eval import mm_vllm
 

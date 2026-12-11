@@ -195,25 +195,18 @@ WORK_DIR=<工作目录> nohup setsid <工作目录>/envs/mllm-eval/bin/python -m
 
 #79 的一整轮运行在中间的检查点上评测。三个本机驱动程序的 `--runs` 中，运行可以写成 `<运行>@<步数>`，评测 `checkpoint-<7 位步数>/` 中的语言模型与 projector（例如 `c-sys-kl32tail-lr5e-6-full@25000`），也可以写成 `<运行>@last`，驱动程序启动时把它换成运行目录中这两个文件都完整的最后一个检查点的步数。一整轮的运行只在每 25,000 步和最后一步保留语言模型，从 Drive 下载要评测的检查点和运行目录中的日志即可；它没有第 30,000 步的最终模型，不带步数时驱动程序报错。带步数的运行，标签与结果目录为 `<运行>@<步数>`，与不带步数的结果分开，同一个检查点在三个驱动程序中的目录同名；汇总中的 dev 损失与回放比例取到这一步为止的日志。不带步数的写法与以前相同，评测第 30,000 步的检查点。
 
-多模态评测（#72）用 `pipeline/eval/mm_local.py` 在本机测识图（MMMU validation、MMBench 英文 dev v1.1（VLMEvalKit 的 MMBench_DEV_EN_V11.tsv，放在评测集镜像的 opencompass__MMBench_DEV_EN_V11/）、OCRBench、MathVista testmini）、视频（Video-MME 不带字幕）、音频问答与指令（MMAU test-mini、MMAR、MMSU、VoiceBench 的 openbookqa、mmsu、ifeval 三个子集、2M-Belebele 的 16 种项目语言）和音视频混合（Daily-Omni、WorldSense），比较参考模型与训练后的检查点，识图与视频另列 Qwen3.5-2B 模型卡的数值。提示、生成设置与打分规则按各评测集官方或 lmms-eval、VLMEvalKit 的写法，不用语言模型评判，各评测集的设置写在 `pipeline/eval/mm_bench.py` 与 `pipeline/eval/mm_score.py` 开头。四类都用 vLLM docker：`pipeline/eval/vllm_mllm.py` 是 vLLM 的树外模型，以插件（入口点 `vllm.general_plugins`）注册融合模型的结构名，语言模型与视觉塔用 vLLM 原生的 Qwen3.5，音频塔、projector 以及音频与音视频的预处理直接调用融合模型目录中的代码；`pipeline/eval/mm_vllm.py` 把融合模型连同要评测的语言模型与 projector 导出成一个目录交给 vLLM（改动只在导出的目录中，仓库中的模型目录不动）。`--check K` 对每个评测集的前 K 条分别用 vLLM 与 transformers（融合模型自己的 forward 与 generate，`pipeline/eval/mm_hf.py`）贪心生成，比较展开后的提示、首步 logits 与生成结果。
+多模态评测（#72）用 `pipeline/eval/mm_local.py` 在本机测识图（MMMU validation、MMBench 英文 dev v1.1（VLMEvalKit 的 MMBench_DEV_EN_V11.tsv，放在评测集镜像的 opencompass__MMBench_DEV_EN_V11/）、OCRBench、MathVista testmini）、视频（Video-MME 不带字幕）、音频问答与指令（MMAU test-mini、MMAR、MMSU、VoiceBench 的 openbookqa、mmsu、ifeval 三个子集、2M-Belebele 的 16 种项目语言）和音视频混合（Daily-Omni、WorldSense），比较原始 Qwen3.5-2B、#80 的起点与训练后的检查点、只训练 projector 的模型，思考与非思考两种模式，识图与视频另列 Qwen3.5-2B 模型卡的数值。提示、生成设置与打分规则按各评测集官方或 lmms-eval、VLMEvalKit 的写法，不用语言模型评判，各评测集的设置写在 `pipeline/eval/mm_bench.py` 与 `pipeline/eval/mm_score.py` 开头。四类都用 vLLM docker：`pipeline/eval/vllm_mllm.py` 是 vLLM 的树外模型，以插件（入口点 `vllm.general_plugins`）注册融合模型的结构名，语言模型与视觉塔用 vLLM 原生的 Qwen3.5，音频塔、projector 以及音频与音视频的预处理直接调用融合模型目录中的代码；`pipeline/eval/mm_vllm.py` 把融合模型连同要评测的语言模型与 projector 导出成一个目录交给 vLLM（改动只在导出的目录中，仓库中的模型目录不动）。`--check K` 对每个评测集的前 K 条分别用 vLLM 与 transformers（融合模型自己的 forward 与 generate，`pipeline/eval/mm_hf.py`）贪心生成，比较展开后的提示、首步 logits 与生成结果。
 
-题目与媒体由 `pipeline/eval/mm_prepare.py` 整理到 `/mnt/virtualDisk/tmp/T72/prep`，只用 CPU；驱动程序在后台准备还没准备好的评测集，GPU 先做已经准备好的。音视频按融合模型的解码规则把取样的帧与 16 kHz 音轨预先存成数组，融合 processor 不接受的视频（音轨时间不连续等）对应的题目不评测，原因记在准备目录的 `arrays/failed.json`。评测集在外层、模型在内层，每一项在 `gpu.lock` 上排队，已有 `summary.json` 的跳过，单项失败记下后接着做；结果在 `<工作目录>/data/T72/<模型标签>/<评测集>/`，汇总表为 `<工作目录>/data/T72/summary.md`。先演习，再在后台启动：
+题目与媒体由 `pipeline/eval/mm_prepare.py` 整理到 `/mnt/virtualDisk/tmp/T72/prep`，只用 CPU；驱动程序在后台准备还没准备好的评测集，GPU 先做已经准备好的。音视频按融合模型的解码规则把取样的帧与 16 kHz 音轨预先存成数组，融合 processor 不接受的视频（音轨时间不连续等）对应的题目不评测，原因记在准备目录的 `arrays/failed.json`。
 
-```bash
-WORK_DIR=<工作目录> python -m pipeline.eval.mm_local --models ref,c-frmix-kl32tail-lr1e-6-full@317483 --dry-run
-WORK_DIR=<工作目录> nohup setsid <工作目录>/envs/mllm-eval/bin/python -m pipeline.eval.mm_local \
-    --models ref,c-frmix-kl32tail-lr1e-6-full@317483 >> <工作目录>/data/T72/logs/run_mm.log 2>&1 < /dev/null &
-```
+要做的项目写在计划表 `pipeline/eval/mm_plan.json` 中：每个模型标签分别列出评测集与模式（`nothink` 非思考、`think` 思考），不做笛卡儿积。`ref` 在识图、视频中是原始 Qwen3.5-2B（输入不经过 projector），两种模式都做；在语音、音视频中是 #80 的起点（原始语言模型加只训练 2,700 步的 projector），只做非思考。#80 最后一步（`c-frmix-kl32tail-lr1e-6-full@317483`）全部评测集两种模式都做。`proj-only-2b@317483` 为 #61 只训练 projector 的整轮 2B（`data/T61/v2b-2b` 的 projector，语言模型为原版），只做语音、音视频的非思考。`--models`、`--benches`、`--modes` 在计划中再筛选。执行时评测集在外层（识图四项、语音中较快的几项、Video-MME 与 Belebele、音视频两项），每个评测集把计划中的（模型，模式）都做完再做下一个；每一项在 `gpu.lock` 上排队，已有 `summary.json` 的跳过，单项失败记下后接着做。结果在 `<工作目录>/data/T72/<模型标签>/<评测集>@<模式>/`，汇总表为 `<工作目录>/data/T72/summary.md`。
 
-生成上限（`mm_bench.py` 中各评测集的 `max_tokens`）统一用 Qwen3.5-2B 模型卡对复杂基准建议的最大输出长度 81,920。各评测集官方脚本中的上限是按没有长链思考的模型定的，不再沿用，核对过的官方原值记在 `BENCHES` 前的注释里。汇总表的指标说明写「生成上限 81,920（模型卡建议）」，按旧上限运行的结果另外注明有没有回答写到上限。汇总表分「识图与视频」「语音与音视频」两张，列名写明各标签是什么模型，表下逐个说明：原版 Qwen3.5-2B 不能接收音频，识图、视频的输入不经过 projector，所以 `ref` 在识图与视频一表中是原始 Qwen3.5-2B，在语音与音视频一表中是 #80 的起点（原始语言模型加只训练 2,700 步的 projector）。`proj-only-2b@<步数>` 为 #61 只训练 projector 的整轮 2B（`data/T61/v2b-2b` 的 projector，语言模型为原版），只评测语音、音视频。汇总时除了本次指定的模型与评测集，结果目录中已有结果的也一并列出。改了上限之后用 `--redo` 整项重跑，按评测集判断：指定的模型中只要有一个的结果有回答写到了旧上限，这个评测集各模型的结果都先把整个目录改名另存为 `<评测集>.cap<旧上限>`（汇总时不读，同名目录已存在时报错退出），再照常评测；各模型都没有回答写到旧上限的评测集与按新上限运行在统计上相同，不重跑。重跑中断后再运行同一条命令只做剩下的项目。MMMU 的汇总另列「结尾答案优先」的准确率：官方的 parse_multi_choice_response 只要在推理中见到带括号的选项字母，就忽略结尾写明的答案，这一项先取回答结尾明确写出的答案（`mm_score.final_answer_letter`），找不到时再用官方规则，主指标仍为官方抽取。
+生成上限（`mm_bench.py` 中各评测集的 `max_tokens`）统一用 Qwen3.5-2B 模型卡对复杂基准建议的最大输出长度 81,920；各评测集官方脚本中的上限是按没有长链思考的模型定的，不再沿用，核对过的官方原值记在 `BENCHES` 前的注释里。采样都取自模型卡：非思考模式一律用模型卡的非思考设置（温度 0.7、top_p 0.8、top_k 20、presence_penalty 1.5）；思考模式识图用温度 0.6、视频用温度 1.0（top_p 0.95、top_k 20、presence_penalty 1.5），语音与音视频没有专门的数值，用模型卡通用的思考设置（温度 1.0、top_p 0.95、top_k 20、presence_penalty 1.5）。每题一个固定种子。思考模式只拿 `</think>` 之后的回答打分，没写完思考的按答错算。汇总表开头写这些设置，分「识图与视频」「语音与音视频」两张，每个（评测集，模式）一行，模型卡数值取同一模式；列名写明各标签是什么模型，表下逐个说明，语音表前注明原版 Qwen3.5-2B 不能接收音频；计划中没有的格子写「不评测」。汇总只读 `<标签>/<评测集>@<模式>/` 下的结果，存档目录（例如 `first-pass/`）不读。MMMU 的汇总另列「结尾答案优先」的准确率：官方的 parse_multi_choice_response 只要在推理中见到带括号的选项字母，就忽略结尾写明的答案，这一项先取回答结尾明确写出的答案（`mm_score.final_answer_letter`），找不到时再用官方规则，主指标仍为官方抽取。先演习，再在后台启动：
 
 ```bash
+WORK_DIR=<工作目录> python -m pipeline.eval.mm_local --dry-run
 WORK_DIR=<工作目录> nohup setsid <工作目录>/envs/mllm-eval/bin/python -m pipeline.eval.mm_local \
-    --models ref,c-frmix-kl32tail-lr1e-6-full@317483 --redo \
-    >> <工作目录>/data/T72/logs/redo.log 2>&1 < /dev/null &
-WORK_DIR=<工作目录> nohup setsid <工作目录>/envs/mllm-eval/bin/python -m pipeline.eval.mm_local --models proj-only-2b@317483 \
-    --benches mmau,mmar,mmsu,vb_openbookqa,vb_mmsu,vb_ifeval,belebele,dailyomni,worldsense \
-    >> <工作目录>/data/T72/logs/proj_only.log 2>&1 < /dev/null &
+    --model-dir <仓库>/qwen3.5-2b-mllm >> <工作目录>/data/T72/logs/run_mm.log 2>&1 < /dev/null &
 ```
 
 ## 8. 在 Google Colab 上训练

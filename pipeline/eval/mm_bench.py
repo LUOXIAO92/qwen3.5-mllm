@@ -2,10 +2,8 @@
 
 每个评测集给出：
 - kind：image / video / audio / av（决定推理路径，见 mm_local.py）；
-- thinking：是否思考模式（chat template 的 enable_thinking）；
-- sampling：生成设置。识图用 Qwen3.5-2B 模型卡非思考模式的设置（温度 0.7、top_p 0.8、top_k 20、
-  presence_penalty 1.5），视频用模型卡视频评测的设置（思考模式，温度 1.0、top_p 0.95、top_k 20、presence_penalty
-  1.5），每题一个固定种子；音频与音视频没有模型卡数值，贪心解码；
+- thinking、sampling：由模式决定（variant(name, mode)，模式为 nothink 或 think，即 chat template 的 enable_thinking），
+  采样都取自 Qwen3.5-2B 模型卡（见 SAMPLING 前的说明），每题一个固定种子；
 - max_tokens：每题最多生成的 token 数（统一用模型卡建议的 81,920，见 BENCHES 前的说明）；
 - requests(items)：每题的请求（content 为用户消息的内容列表：text / image / video / audio / av），MMBench 每题展开成
   数据集自带的几个选项轮换版本（CircularEval）；
@@ -17,19 +15,30 @@
 from __future__ import annotations
 
 import collections
+import dataclasses
 import json
 import statistics
 from dataclasses import dataclass, field
 
 from pipeline.eval import mm_score
 
+# 采样设置，都取自 Qwen3.5-2B 模型卡（Hugging Face Qwen/Qwen3.5-2B）。识图、视频的数值是模型卡识图与视频评测表下的
+# "Experimental settings"："For the Video benchmarks, we used top_p=0.95, top_k=20, presence_penalty=1.5, and temperature=1.0.
+# All other benchmarks adopted the same hyperparameter configuration but with temperature=0.6 under the thinking mode. Under
+# the no-thinking mode, the inference hyperparameters were set to top_p=0.8, top_k=20, presence_penalty=1.5, and
+# temperature=0.7."。语音、音视频没有专门的数值：思考模式用模型卡推荐的通用思考设置（"Thinking mode for text tasks:
+# temperature=1.0, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=1.5, repetition_penalty=1.0"），非思考模式与识图、视频
+# 相同（用户的决定：非思考一律用模型卡的非思考采样）。每题一个固定种子（mm_local.request_seed）。greedy 只用于 --check。
 SAMPLING = {
-    # 模型卡：Under the no-thinking mode, top_p=0.8, top_k=20, presence_penalty=1.5, temperature=0.7
     "card_nothink": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5, "repetition_penalty": 1.0},
-    # 模型卡：For the Video benchmarks, top_p=0.95, top_k=20, presence_penalty=1.5, temperature=1.0
-    "card_video": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5, "repetition_penalty": 1.0},
+    "card_think_image": {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5, "repetition_penalty": 1.0},
+    "card_think_video": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5, "repetition_penalty": 1.0},
+    "card_think_general": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5, "repetition_penalty": 1.0},
     "greedy": {"temperature": 0.0, "top_p": 1.0, "top_k": 0, "min_p": 0.0, "presence_penalty": 0.0, "repetition_penalty": 1.0},
 }
+# 两种模式：nothink 非思考，think 思考（chat template 的 enable_thinking）。每个（模型，评测集）可以有两种结果
+MODES = ("nothink", "think")
+THINK_SAMPLING = {"image": "card_think_image", "video": "card_think_video", "audio": "card_think_general", "av": "card_think_general"}
 SEED = 1234
 # Qwen3.5-2B 模型卡（Hugging Face Qwen/Qwen3.5-2B）的数值：思考 / 非思考
 CARD = {
@@ -82,6 +91,8 @@ class Bench:
     description: str = ""
     # max_tokens 的来源（见 BENCHES 前的说明），写进汇总表的设置说明
     max_tokens_source: str = ""
+    # 打分时自己处理思考块的评测集（Video-MME）为真；其余评测集在思考模式下只拿 </think> 之后的回答打分
+    RAW_THINKING = False
 
     def requests(self, items: list) -> list:
         return [{"rid": item["id"], "item": item, "content": self.content(item = item)} for item in items]
@@ -270,9 +281,11 @@ class MathVista(Bench):
 
 
 class VideoMME(Bench):
-    """Video-MME（2,700 题，不带字幕）。思考模式，模型卡的视频采样设置。提示为 Qwen3-VL 技术报告附录中思考模型的
-    写法；答案只看 </think> 之后，先用 can_infer，再用官方 extract_characters_regex。主指标的分母为全部题目（没写完
-    思考或抽不出答案的算错）；另给出官方只计有答案的题目的准确率。"""
+    """Video-MME（2,700 题，不带字幕），思考与非思考两种模式。提示为 Qwen3-VL 技术报告附录中思考模型与非思考模型的
+    写法；思考模式的答案只看 </think> 之后，先用 can_infer，再用官方 extract_characters_regex。主指标的分母为全部题目
+    （没写完思考或抽不出答案的算错）；另给出官方只计有答案的题目的准确率。"""
+
+    RAW_THINKING = True
 
     def content(self, item):
         q = item["q"]
@@ -541,7 +554,6 @@ BENCHES = {
     "mmmu": MMMU(
         name = "mmmu",
         kind = "image",
-        sampling = "card_nothink",
         max_tokens = CARD_MAX_TOKENS,
         max_tokens_source = CARD_SOURCE,
         limit_mm = {"image": 7, "video": 0},
@@ -549,7 +561,6 @@ BENCHES = {
     "mmbench": MMBench(
         name = "mmbench",
         kind = "image",
-        sampling = "card_nothink",
         max_tokens = CARD_MAX_TOKENS,
         max_tokens_source = CARD_SOURCE,
         limit_mm = {"image": 1, "video": 0},
@@ -557,7 +568,6 @@ BENCHES = {
     "ocrbench": OCRBench(
         name = "ocrbench",
         kind = "image",
-        sampling = "card_nothink",
         max_tokens = CARD_MAX_TOKENS,
         max_tokens_source = CARD_SOURCE,
         limit_mm = {"image": 1, "video": 0},
@@ -565,7 +575,6 @@ BENCHES = {
     "mathvista": MathVista(
         name = "mathvista",
         kind = "image",
-        sampling = "card_nothink",
         max_tokens = CARD_MAX_TOKENS,
         max_tokens_source = CARD_SOURCE,
         limit_mm = {"image": 1, "video": 0},
@@ -573,17 +582,6 @@ BENCHES = {
     "videomme": VideoMME(
         name = "videomme",
         kind = "video",
-        thinking = True,
-        sampling = "card_video",
-        max_tokens = CARD_MAX_TOKENS,
-        max_tokens_source = CARD_SOURCE,
-        limit_mm = {"image": 0, "video": 1},
-    ),
-    "videomme_nothink": VideoMME(
-        name = "videomme_nothink",
-        kind = "video",
-        thinking = False,
-        sampling = "greedy",
         max_tokens = CARD_MAX_TOKENS,
         max_tokens_source = CARD_SOURCE,
         limit_mm = {"image": 0, "video": 1},
@@ -604,14 +602,27 @@ PREP_NAME = {
     "vb_openbookqa": "voicebench",
     "vb_mmsu": "voicebench",
     "vb_ifeval": "voicebench",
-    "videomme_nothink": "videomme",
 }
+# 执行与汇总的顺序：识图四项，语音中较快的几项，Video-MME 与 Belebele，最后音视频两项（每做完一个评测集就能比较）
 DEFAULT_ORDER = (
     "mmmu", "mmbench", "ocrbench", "mathvista",
-    "videomme",
-    "mmau", "mmar", "mmsu", "vb_openbookqa", "vb_mmsu", "vb_ifeval", "belebele",
+    "mmau", "mmar", "mmsu", "vb_openbookqa", "vb_mmsu", "vb_ifeval",
+    "videomme", "belebele",
     "dailyomni", "worldsense",
 )
+
+
+def sampling_for(kind: str, mode: str) -> str:
+    """一类输入在一种模式下的采样设置名（SAMPLING 的键）。"""
+    return THINK_SAMPLING[kind] if mode == "think" else "card_nothink"
+
+
+def variant(name: str, mode: str) -> Bench:
+    """评测集在一种模式下的设置：thinking 与 sampling 按模式取，其余与 BENCHES 中的相同（名称不变）。"""
+    if mode not in MODES:
+        raise ValueError(f"未知的模式：{mode}，可选 {MODES}")
+    bench = BENCHES[name]
+    return dataclasses.replace(bench, thinking = mode == "think", sampling = sampling_for(kind = bench.kind, mode = mode))
 
 
 def prep_name(bench: str) -> str:
