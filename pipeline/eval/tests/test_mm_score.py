@@ -105,6 +105,24 @@ def image_item(item_id = "1", **q):
     return {"id": item_id, "media": {"images": [{"path": "/x.png", "height": 32, "width": 32, "tokens": 1}]}, "q": q, "answer": "A", "meta": {}}
 
 
+class FinalAnswerTest(unittest.TestCase):
+    """回答结尾明确给出的选项字母：推理中带括号的字母不影响结尾的答案。"""
+
+    def test_final_answer_letter(self):
+        choices = ["A", "B", "C", "D"]
+        self.assertEqual(mm_score.final_answer_letter(response = "Option (A) is wrong, so the answer is **B**.", all_choices = choices), "B")
+        self.assertEqual(mm_score.final_answer_letter(response = "...\n\\boxed{C}", all_choices = choices), "C")
+        self.assertEqual(mm_score.final_answer_letter(response = "(A) and (D) differ\n\n**Answer: D. 12 m**", all_choices = choices), "D")
+        self.assertEqual(mm_score.final_answer_letter(response = "long reasoning\n\nB", all_choices = choices), "B")
+        self.assertIsNone(mm_score.final_answer_letter(response = "the answer depends on many things", all_choices = choices))
+        self.assertIsNone(mm_score.final_answer_letter(response = "Answer: E", all_choices = choices))
+        # 官方规则在这里会取推理中带括号的 (A)
+        response = "Compare (A) with the figure ... therefore\n\nAnswer: B"
+        official, _ = mm_score.mmmu_parse_multi_choice(response = response, all_choices = choices, index2ans = dict(zip(choices, ["1", "2", "3", "4"])), key = "x")
+        self.assertEqual(official, "A")
+        self.assertEqual(mm_score.final_answer_letter(response = response, all_choices = choices), "B")
+
+
 class BenchTest(unittest.TestCase):
     def test_mmbench_circular(self):
         bench = mm_bench.BENCHES["mmbench"]

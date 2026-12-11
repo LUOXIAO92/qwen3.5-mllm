@@ -98,6 +98,28 @@ def mmmu_parse_multi_choice(response: str, all_choices: list, index2ans: dict, k
     return candidates[0], False
 
 
+# 回答结尾明确给出的选项字母（#72）。模型在非思考模式下也先写长段推理，官方 parse_multi_choice_response 在整段回答中
+# 找字母：只要推理中出现过带括号的字母，结尾不带括号的「Answer: B」就被忽略。三种写法：\boxed{B}、answer（is / :）B、
+# 只有一个字母的一行。只在结尾 tail 个字符内找，取最靠后的一处，字母不在选项中时不算。
+FINAL_ANSWER_PATTERNS = (
+    re.compile(pattern = r"\\boxed\{\s*\(?([A-Z])\)?\s*\}"),
+    re.compile(pattern = r"answer\s*(?:is|:|：)?\s*[:：]?\s*\**\s*\(?([A-Z])\)?(?![A-Za-z])", flags = re.IGNORECASE),
+    re.compile(pattern = r"^[ \t]*\**[ \t]*\(?([A-Z])\)?[.)]?[ \t]*\**[ \t]*$", flags = re.MULTILINE),
+)
+
+
+def final_answer_letter(response: str, all_choices: list, tail: int = 600):
+    """回答结尾明确给出的选项字母；找不到时为 None。"""
+    text = response[-tail:]
+    best = None
+    for pattern in FINAL_ANSWER_PATTERNS:
+        for match in pattern.finditer(text):
+            letter = match.group(1).upper()
+            if letter in all_choices and (best is None or match.end() >= best[0]):
+                best = (match.end(), letter)
+    return None if best is None else best[1]
+
+
 def mmmu_check_is_number(text: str) -> bool:
     try:
         float(text.replace(",", ""))
