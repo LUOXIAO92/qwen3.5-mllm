@@ -375,7 +375,7 @@ def run_vllm(args, model: dict, bench, requests: list, prompter: Prompter, job_d
         llm_bridge = {
             "base_url": args.llm_base_url,
             "model": args.llm_model,
-            "api_key": args.llm_api_key,
+            "api_key": args.llm_api_key or (os.environ.get(args.llm_api_key_env) if args.llm_api_key_env else None),
             "reasoning_effort": args.llm_reasoning_effort,
             "workers": args.llm_workers,
         }
@@ -1077,6 +1077,11 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--llm-base-url", default = None, help = "判定模型的 OpenAI 兼容地址（到 /v1 为止）")
     parser.add_argument("--llm-api-key", default = None, help = "判定模型的 API key（可选，本地模型可以不给）")
+    parser.add_argument(
+        "--llm-api-key-env",
+        default = None,
+        help = "从这个环境变量读判定模型的 API key（代替 --llm-api-key，免得 key 出现在进程的命令行里）",
+    )
     parser.add_argument("--llm-model", default = None, help = "判定模型名")
     parser.add_argument("--llm-reasoning-effort", default = None, help = "给判定模型的 reasoning_effort（可选，不给就不传）")
     parser.add_argument("--llm-start", default = 32768, type = int, help = "第一次判定时已生成的 token 数")
