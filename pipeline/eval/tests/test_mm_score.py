@@ -300,6 +300,9 @@ class LocalTest(unittest.TestCase):
             # 汇总时加上结果目录中已有的模型与评测集，另存的 mmmu.cap16384 不读
             labels, benches = mm_local.discovered(out_root = out, labels = ["ref"], benches = ["mmau"])
             self.assertEqual(labels, ["ref", "proj-only-2b@317483"])
+            # 单独评测只训练 projector 的模型时，列的顺序仍是 ref 在前
+            labels, _ = mm_local.discovered(out_root = out, labels = ["proj-only-2b@317483"], benches = ["mmau"])
+            self.assertEqual(labels, ["ref", "proj-only-2b@317483"])
             self.assertEqual(benches, ["mmmu", "mmau"])
             # 两个模型的结果所用上限不同时逐个写出，旧的上限注明
             (out / "run@1" / "mmmu").mkdir(parents = True)

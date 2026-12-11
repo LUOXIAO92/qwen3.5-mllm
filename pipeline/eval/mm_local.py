@@ -797,7 +797,8 @@ def summary_table(out_root: Path, labels: list, benches: list) -> tuple:
 
 def discovered(out_root: Path, labels: list, benches: list) -> tuple:
     """汇总用的模型与评测集：本次指定的，加上结果目录中已有 <标签>/<评测集>/summary.json 的（另存的 <评测集>.cap<上限>
-    目录不读）。模型按本次指定的顺序，其余按名称；评测集按 BENCHES 的顺序。"""
+    目录不读）。模型的顺序为 ref、其他运行、只训练 projector 的模型（同一类中本次指定的在前，其余按名称），与本次指定的
+    顺序无关，单独评测一个模型后汇总表的列不变；评测集按 BENCHES 的顺序。"""
     found_labels = []
     found_benches = set()
     root = Path(out_root)
@@ -810,6 +811,7 @@ def discovered(out_root: Path, labels: list, benches: list) -> tuple:
                 found_labels.append(directory.name)
                 found_benches.update(names)
     all_labels = list(labels) + [label for label in found_labels if label not in labels]
+    all_labels.sort(key = lambda label: 0 if label == "ref" else 2 if audio_only(label = label) else 1)
     all_benches = [name for name in BENCHES if name in benches or name in found_benches]
     return all_labels, all_benches
 
