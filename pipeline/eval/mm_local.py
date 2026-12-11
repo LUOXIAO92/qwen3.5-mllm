@@ -8,17 +8,20 @@
 模式，不做笛卡儿积；--models、--benches、--modes 在计划中再筛选。各模式的采样都取自 Qwen3.5-2B 模型卡（mm_bench.SAMPLING：
 识图与视频用模型卡识图、视频评测的设置，语音与音视频用模型卡「文本任务」的设置），生成上限统一 81,920（模型卡建议）。
 
-生成中检测循环（两种模式都启用，--loop-check-every，0 为不检测）：规则与回放数据筛掉循环的规则相同
-（pipeline/replay/degeneration.py 的 degeneration_onset，按 token id 判定原样循环与近似循环），每条每多生成
---loop-check-every 个 token 判定一次，判定出循环时中止，finish_reason 记为 loop、loop_onset 记为判定出的起点
+生成中检测循环（两种模式都启用，--loop-check-every，0 为不检测）：判定用回放数据筛掉循环的规则
+（pipeline/replay/degeneration.py，参数用那里的默认值，按 token id 判定原样循环与近似循环），每条每多生成
+--loop-check-every 个 token 判定一次。原样循环判出即停；近似循环判出后再生成 --loop-near-wait（N）个 token，到那时最新的
+窗口仍达阈值才停（N = 1024，用户 12-11 确定；N 为 0 时判出即停）。写到上限的回答结束时按同样的规则再判定一次。
+停下的回答 finish_reason 记为 loop，loop_kind 为 exact（原样）或 near（近似），loop_onset 为判定出的起点
 （pipeline/eval/loop_stop.py）。这些回答照常打分：思考模式没写完思考的按答错，非思考模式从截断处之前的文字中抽答案；
 是否本可以在之后答完无法判断。
 
 流程：
 1. 准备（只用 CPU、不拿 GPU 锁）：还没准备好的评测集交给一个后台的 pipeline/eval/mm_prepare.py 进程，把题目和媒体
    整理到 --prep-root（各模型、两种模式共用，已准备的跳过），日志 <out-root>/prepare.log；GPU 先做已经准备好的评测集。
-2. 评测：评测集在外层（顺序见 mm_bench.DEFAULT_ORDER），每个评测集内先非思考、后思考，同一模式内按模型的顺序（ref、其他
-   运行、只训练 projector 的模型），把计划中的项目做完再做下一个评测集。结果目录 <out-root>/<模型标签>/<评测集>@<模式>/，
+2. 评测：分两个阶段，先做全部评测集的非思考模式，再做全部评测集的思考模式（用户 12-11 定）。每个阶段内评测集按
+   mm_bench.DEFAULT_ORDER，每个评测集把计划中各模型（顺序为 ref、其他运行、只训练 projector 的模型）这一模式的项目做完，
+   再做下一个评测集。结果目录 <out-root>/<模型标签>/<评测集>@<模式>/，
    已有 summary.json 时跳过（可续跑），单项失败记下原因、继续下一项。每一项开始前在 <工作目录>/gpu.lock 上排队（与 flock
    命令同一种锁），拿到锁后等上一个任务的显存降到 --busy-mib 以下，结束后释放。四类评测（image、video、audio、av）都用
    vLLM：载入完整的融合模型（树外模型 pipeline/eval/vllm_mllm.py，语言模型与视觉塔是 vLLM 原生的 Qwen3.5，音频塔、
@@ -72,9 +75,10 @@ CPT_PROJ_STEPS = 317483
 BUSY_POLL_SECONDS = 300
 RELEASE_WAIT_SECONDS = 180
 PREP_RANK = {"belebele": -1, "videomme": 1, "dailyomni": 2, "worldsense": 3}
-# 生成中每多生成这么多 token 判定一次循环（degeneration_onset 在 8 万 token 上约 13 毫秒，见 pipeline/eval/loop_stop.py）。
-# 512 是 #72 报告中的建议值，等用户确认
+# 生成中每多生成这么多 token 判定一次循环（用户 12-11 确认；一次判定在 8 万 token 上约 13 毫秒，见 pipeline/eval/loop_stop.py）
 LOOP_CHECK_EVERY = 512
+# 近似循环判出后再生成这么多 token，到那时最新的窗口仍达阈值才停（N，用户 12-11 确定）
+LOOP_NEAR_WAIT = 1024
 # 每个（模型，评测集，模式）的 GPU 时间估计（分钟，含约 1.5 分钟的载入），只用于 --dry-run。非思考以 2026-12-11 正式评测
 # 第一轮（RTX 5090）的用时为底；思考按每题数千 token 的思考与约 2,000–8,000 token/s 的整体吞吐估计。生成上限 81,920 下，
 # 写到上限的回答单条约 200–290 token/s，最后几条单独写完的尾部约 5–7 分钟。生成中检测循环后（冒烟：MMMU 思考的循环在
@@ -361,6 +365,7 @@ def run_vllm(args, model: dict, bench, requests: list, prompter: Prompter, job_d
         "skip_mm_profiling": not profiled,
         "return_prompt_ids": check,
         "loop_check_every": 0 if check else args.loop_check_every,
+        "loop_near_wait": None if check else args.loop_near_wait,
         **sampling,
     }
     if check:
@@ -514,8 +519,11 @@ def evaluate(args, model: dict, name: str, mode: str, prompter: Prompter, log) -
         raw = decode(prompter = prompter, ids = row["token_ids"])
         texts[request["rid"]] = response_text(bench = bench, raw = raw)
         extra = {"new_tokens": len(row.get("token_ids") or []), "finish_reason": row.get("finish_reason")}
-        if row.get("loop_onset") is not None:
+        if row.get("loop_kind") is not None:
+            extra["loop_kind"] = row["loop_kind"]
             extra["loop_onset"] = row["loop_onset"]
+            if row.get("loop_armed_at") is not None:
+                extra["loop_armed_at"] = row["loop_armed_at"]
         if bench.thinking and not bench.RAW_THINKING:
             extra["finished_thinking"] = "</think>" in raw
         records.append(unfinished_wrong(record = mm_bench.record_of(
@@ -543,7 +551,10 @@ def evaluate(args, model: dict, name: str, mode: str, prompter: Prompter, log) -
         "capped": sum(1 for record in records if record.get("finish_reason") == "length"),
         "responses": len(records),
         "loop_check_every": args.loop_check_every,
+        "loop_near_wait": args.loop_near_wait if args.loop_check_every > 0 else None,
         "loop_stopped": sum(1 for record in records if record.get("finish_reason") == "loop"),
+        "loop_stopped_exact": sum(1 for record in records if record.get("loop_kind") == "exact"),
+        "loop_stopped_near": sum(1 for record in records if record.get("loop_kind") == "near"),
         "mean_new_tokens": round(number = sum(tokens) / max(len(tokens), 1), ndigits = 1),
         "max_new_tokens": max(tokens, default = 0),
         "prompt_len_mismatch": mismatch,
@@ -747,8 +758,8 @@ def cap_note(name: str, summaries: dict) -> str:
     return f"（{'；'.join(old)}）" if old else ""
 
 
-def settings_text() -> str:
-    """汇总表开头的设置说明：生成上限与各模式的采样。"""
+def settings_text(results: dict | None = None) -> str:
+    """汇总表开头的设置说明：生成上限、各模式的采样、种子与精度、同时生成的条数、循环检测（含结果所用的 N）。"""
     def text(preset):
         values = SAMPLING[preset]
         return (
@@ -760,11 +771,23 @@ def settings_text() -> str:
         f"设置：生成上限统一 {mm_bench.CARD_MAX_TOKENS:,}（模型卡建议）。采样取自 Qwen3.5-2B 模型卡。识图与视频用模型卡识图、视频"
         f"评测的设置：非思考模式 {text(preset = 'card_nothink')}；思考模式识图 {text(preset = 'card_think_image')}，"
         f"视频 {text(preset = 'card_think_video')}。语音与音视频（含 Daily-Omni、WorldSense）用模型卡「文本任务」的设置：非思考模式 "
-        f"{text(preset = 'card_text_nothink')}；思考模式 {text(preset = 'card_text_think')}。每题一个固定种子（1234 + crc32(请求编号)）。\n\n"
-        "生成中检测循环，两种模式都启用：规则与回放数据筛掉循环的规则相同（pipeline/replay/degeneration.py 的 degeneration_onset，"
-        f"按 token id 判定原样循环与近似循环），每条每多生成 {LOOP_CHECK_EVERY} 个 token 判定一次，判定出循环时提前结束。这些回答照常"
-        "打分：思考模式没写完思考的按答错，非思考模式从截断处之前的文字中抽答案；是否本可以在之后答完无法判断。各表下列出提前结束的条数。\n"
+        f"{text(preset = 'card_text_nothink')}；思考模式 {text(preset = 'card_text_think')}。每题采样一次，种子为 1234 + crc32(请求编号)；"
+        "vLLM 推理精度 bfloat16；同时交给 vLLM 的请求最多图片、音频 128 条，视频 24 条，音视频 16 条。\n\n"
+        "生成中检测循环，两种模式都启用：判定用回放数据筛掉循环的规则（pipeline/replay/degeneration.py，参数用默认值：原样循环看"
+        "16-gram，复制长度至少 64 个 token，周期小于 32 时至少 3 份；近似循环看 4-gram 在前 256 个 token 内重复的比例，256 个 token 的"
+        f"窗口中达到 0.75 为判出），按 token id 判定，每条每多生成 {LOOP_CHECK_EVERY} 个 token 判定一次。原样循环判出即停；近似循环判出后"
+        f"再生成 N 个 token，到那时最新的窗口仍达 0.75 才停（{near_wait_text(results = results)}）。写到上限的回答结束时按同样的规则再判定一次。"
+        "停下的回答照常打分：思考模式没写完思考的按答错，非思考模式从截断处之前的文字中抽答案；是否本可以在之后答完无法判断。各表下"
+        "列出原样循环、近似循环各停了多少条。以上设置用户 12-11 确认。\n"
     )
+
+
+def near_wait_text(results: dict | None) -> str:
+    """结果所用的 N（各项可能不同时都列出）。"""
+    values = sorted({str(summary.get("loop_near_wait")) for summary in (results or {}).values() if summary.get("loop_check_every")})
+    if not values or values == [str(LOOP_NEAR_WAIT)]:
+        return f"N = {LOOP_NEAR_WAIT:,}"
+    return f"N 设为 {LOOP_NEAR_WAIT:,}；本表结果所用的 N：" + "、".join(values)
 
 
 # 汇总表分两张：识图与视频（输入不经过 projector）、语音与音视频。原版 Qwen3.5-2B 不能接收音频，ref 在两张表中是不同的
@@ -840,7 +863,7 @@ def label_order(labels) -> list:
 
 
 def loop_table(results: dict, rows: list, labels: list, names: list) -> str:
-    """各（评测集，模式）在各模型上生成中因循环提前结束的条数（格子为「条数 / 回答数」，MMBench 的回答数为 CircularEval
+    """各（评测集，模式）在各模型上生成中因循环提前结束的条数（格子为「条数（原样、近似各几条）/ 回答数」，MMBench 的回答数为 CircularEval
     展开后的请求数；没有结果的为 —，结果中没有这一项的为「未检测」）。没有任何结果时为空。"""
     lines = []
     for name, mode in rows:
@@ -852,7 +875,13 @@ def loop_table(results: dict, rows: list, labels: list, names: list) -> str:
             elif summary.get("loop_stopped") is None:
                 cells.append("未检测")
             else:
-                cells.append(f"{summary['loop_stopped']} / {summary.get('responses', summary.get('n'))}")
+                total = summary.get("responses", summary.get("n"))
+                if "loop_stopped_exact" in summary:
+                    cells.append(
+                        f"{summary['loop_stopped']}（原样 {summary['loop_stopped_exact']}，近似 {summary['loop_stopped_near']}）/ {total}"
+                    )
+                else:
+                    cells.append(f"{summary['loop_stopped']} / {total}")
         if any(cell != "—" for cell in cells):
             lines.append(f"| {name} | {MODE_NAME[mode]} | " + " | ".join(cells) + " |")
     if not lines:
@@ -913,7 +942,7 @@ def bench_table(results: dict, planned: set, group: str) -> tuple:
     text = "\n".join(lines) + "\n\n" + "\n".join(notes) + "\n"
     loops = loop_table(results = results, rows = rows, labels = labels, names = names)
     if loops:
-        text += "\n生成中判定为循环而提前结束的条数（条数 / 回答数；是否本可以在之后答完无法判断）：\n\n" + loops
+        text += "\n生成中判定为循环而提前结束的条数（条数（原样循环、近似循环各几条）/ 回答数；是否本可以在之后答完无法判断）：\n\n" + loops
     return text, data
 
 
@@ -922,7 +951,7 @@ def summary_table(out_root: Path, plan: list) -> tuple:
     模型（结果目录中其他模型的结果不列），行为这些模型在计划中的与已有结果的（评测集，模式）。"""
     results = collect_results(out_root = out_root)
     planned = set(plan)
-    parts = [settings_text()]
+    parts = [settings_text(results = results)]
     data = {}
     text, scores = bench_table(results = results, planned = planned, group = "vision")
     if text:
@@ -990,6 +1019,7 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
     parser.add_argument("--gpu-memory-utilization", default = 0.9, type = float, help = "识图、视频（vLLM 做多模态内存估计）")
     parser.add_argument("--gpu-memory-utilization-unprofiled", default = 0.8, type = float, help = "音频、音视频（不做多模态内存估计，给编码器留出余量）")
     parser.add_argument("--max-num-batched-tokens", default = 16384, type = int)
+    # 同时交给 vLLM 的请求数上限（用户 12-11 确认）
     parser.add_argument("--max-inflight-image", default = 128, type = int)
     parser.add_argument("--max-inflight-video", default = 24, type = int, help = "视频请求同时交给 vLLM 的条数（每条的像素张量在内存中约 0.6 GB）")
     parser.add_argument("--max-inflight-audio", default = 128, type = int)
@@ -998,7 +1028,13 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
         "--loop-check-every",
         default = LOOP_CHECK_EVERY,
         type = int,
-        help = "生成中每多生成这么多 token 判定一次循环，判定出时提前结束（pipeline/eval/loop_stop.py）；0 为不检测",
+        help = "生成中每多生成这么多 token 判定一次循环（pipeline/eval/loop_stop.py）；0 为不检测",
+    )
+    parser.add_argument(
+        "--loop-near-wait",
+        default = LOOP_NEAR_WAIT,
+        type = int,
+        help = "近似循环判出后再生成这么多 token（N），到那时最新的窗口仍达阈值才停（0 为判出即停）；默认为用户 12-11 确定的 1024",
     )
     parser.add_argument("--workers", default = 12, type = int, help = "准备数据的进程数")
     parser.add_argument("--limit", default = None, type = int, help = "每个评测集只做前这么多条请求（冒烟测试）")
@@ -1036,8 +1072,9 @@ def load_plan(path: Path) -> list:
 
 
 def select_plan(plan: list, models: str = "", benches: str = "", modes: str = "") -> list:
-    """按 --models、--benches、--modes（逗号分隔，空为不限）筛选计划，并按执行顺序排列：评测集按 DEFAULT_ORDER，同一评测集
-    内先非思考、后思考，同一模式内按模型的顺序（ref、其他运行、只训练 projector 的模型）。"""
+    """按 --models、--benches、--modes（逗号分隔，空为不限）筛选计划，并按执行顺序排列：先非思考、后思考（全部评测集的
+    非思考做完再做思考），同一模式内评测集按 DEFAULT_ORDER，同一评测集内按模型的顺序（ref、其他运行、只训练 projector 的
+    模型）。"""
     wanted = [{value for value in text.split(",") if value} for text in (models, benches, modes)]
     unknown = [name for name in wanted[1] if name not in BENCHES] + [mode for mode in wanted[2] if mode not in MODES]
     if unknown:
@@ -1047,11 +1084,14 @@ def select_plan(plan: list, models: str = "", benches: str = "", modes: str = ""
         if all(not values or item[index] in values for index, values in enumerate(wanted))
     ]
     labels = label_order(labels = [label for label, _, _ in plan])
-    return sorted(chosen, key = lambda item: (mm_bench.DEFAULT_ORDER.index(item[1]), MODES.index(item[2]), labels.index(item[0])))
+    return sorted(chosen, key = lambda item: (MODES.index(item[2]), mm_bench.DEFAULT_ORDER.index(item[1]), labels.index(item[0])))
 
 
 def plan_text(args, items: list) -> str:
-    lines = ["计划（模型 × 评测集 × 模式，按此顺序；还在准备的评测集往后排；已有 summary.json 的跳过；四类都用 vLLM 树外模型）："]
+    lines = [
+        "计划（模型 × 评测集 × 模式，按此顺序：先全部评测集的非思考，再全部评测集的思考；同一模式内还在准备的评测集往后排；"
+        "已有 summary.json 的跳过；四类都用 vLLM 树外模型）："
+    ]
     total = 0
     for label, name, mode in items:
         done = (item_dir(out_root = args.out_root, label = label, name = name, mode = mode) / "summary.json").exists()
@@ -1103,18 +1143,20 @@ def start_prepare(args, preps: list, limit: int | None, log):
     return subprocess.Popen(args = command, cwd = REPO, stdin = subprocess.DEVNULL, stdout = handle, stderr = subprocess.STDOUT)
 
 
-def next_bench(args, pending: list, limit: int | None, process, log) -> str:
-    """按顺序取第一个已经准备好的评测集，GPU 不必等排在前面、还在准备的评测集。都没准备好时等后台准备；准备进程已经
-    结束时按顺序取第一个（由 wait_prepared 报错，记为失败）。"""
+def next_bench(args, pending: list, limit: int | None, process, log) -> tuple:
+    """pending 为按执行顺序排好的 [(模式, 评测集)]。在与第一个相同的模式中按顺序取第一个已经准备好的评测集，GPU 不必等
+    排在前面、还在准备的评测集（不跨到下一个模式）。都没准备好时等后台准备；准备进程已经结束时按顺序取第一个（由
+    wait_prepared 报错，记为失败）。"""
     announced = False
+    current = [group for group in pending if group[0] == pending[0][0]]
     while True:
-        for name in pending:
-            if args.skip_prepare or prepared(args = args, prep = mm_bench.prep_name(bench = name), limit = limit):
-                return name
+        for group in current:
+            if args.skip_prepare or prepared(args = args, prep = mm_bench.prep_name(bench = group[1]), limit = limit):
+                return group
         if process is None or process.poll() is not None:
-            return pending[0]
+            return current[0]
         if not announced:
-            log(f"等后台准备（还没准备好：{','.join(dict.fromkeys(mm_bench.prep_name(bench = name) for name in pending))}）")
+            log(f"等后台准备（还没准备好：{','.join(dict.fromkeys(mm_bench.prep_name(bench = name) for _, name in current))}）")
             announced = True
         time.sleep(30)
 
@@ -1143,6 +1185,8 @@ def main(argv: list | None = None) -> int:
     if args.summary_only:
         write_summary(args = args, plan = plan)
         return 0
+    if args.loop_check_every > 0 and (args.loop_near_wait is None or args.loop_near_wait < 0):
+        raise SystemExit(f"--loop-near-wait 必须是不小于 0 的整数（现在为 {args.loop_near_wait}）")
     limit = args.check or args.limit
     preps = list(dict.fromkeys(mm_bench.prep_name(bench = name) for _, name, _ in items))
     process = None if args.skip_prepare else start_prepare(args = args, preps = preps, limit = limit, log = log)
@@ -1183,13 +1227,14 @@ def run_all(args, plan: list, items: list, limit: int | None, process, log) -> i
             del models[label]
     # 启动时已经存在的导出目录可能是另一个同时运行的驱动程序在用（例如正式评测旁的冒烟测试），结束时只删除本次新导出的
     existing = {label for label, model in models.items() if Path(model["export"]).exists()}
-    # 评测集在外层：每个评测集把计划中的（模型，模式）都做完再做下一个，做完一个评测集就能比较
-    pending = list(dict.fromkeys(name for _, name, _ in items))
+    # 先全部评测集的非思考、再全部评测集的思考；每个（模式，评测集）把计划中的模型都做完再做下一个，做完就能比较
+    pending = list(dict.fromkeys((mode, name) for _, name, mode in items))
     while pending:
-        name = next_bench(args = args, pending = pending, limit = limit, process = process, log = log)
-        pending.remove(name)
+        group = next_bench(args = args, pending = pending, limit = limit, process = process, log = log)
+        pending.remove(group)
+        name = group[1]
         for label, bench_name, mode in items:
-            if bench_name != name:
+            if (mode, bench_name) != group:
                 continue
             model = models[label]
             out_dir = item_dir(out_root = args.out_root, label = label, name = name, mode = mode)

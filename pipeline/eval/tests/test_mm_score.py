@@ -11,7 +11,7 @@
 - CapTest：各评测集的生成上限（统一为模型卡建议的 81,920）与汇总表中旧上限结果的说明。
 - MMMUFinalTest：MMMU 的「结尾答案优先」准确率。
 - LocalTest：每类评测的多模态数量上限、请求种子与题目顺序无关、首步 logits 的比较、汇总表（开头的设置说明，识图与视频、语音与音视频两张，每个（评测集，模式）一行，各列模型的名称与说明，计划外的「不评测」，MMMU 第二行，旧目录与存档不读）与模型卡列、只列计划中的模型、循环提前结束的条数、模型标签的检查点路径（含只训练 projector 的 cpt-proj-2b@<步数>）与缺检查点的模型、计划表（文件内容、筛选与执行顺序、不允许的组合）、两种模式的采样与打分用的回答、
-  准备状态的判断与演习计划的顺序（评测集在外层）、
+  准备状态的判断与演习计划的顺序（先全部评测集的非思考，再全部评测集的思考）、
   vLLM 插件的入口点文件与容器的 PYTHONPATH。
 """
 
@@ -275,7 +275,7 @@ class LocalTest(unittest.TestCase):
                 (path / "summary.json").write_text(json.dumps({"max_tokens": 81920, **summary}))
 
             write(label = "ref", name = "mmmu", summary = {"mode": "nothink", "score": 60.1, "final_first_acc": 66.0, "n": 900, "loop_stopped": 0})
-            write(label = "ref", name = "mmmu", summary = {"mode": "think", "score": 62.0, "n": 900, "responses": 900, "loop_stopped": 12})
+            write(label = "ref", name = "mmmu", summary = {"mode": "think", "score": 62.0, "n": 900, "responses": 900, "loop_stopped": 12, "loop_stopped_exact": 4, "loop_stopped_near": 8, "loop_check_every": 512, "loop_near_wait": 1024})
             write(label = "cpt-proj-2b@317483", name = "mmau", summary = {"mode": "nothink", "score": 30.5})
             write(label = "old@5", name = "mmar", summary = {"mode": "nothink", "score": 20.0})
             write(label = "run@1", name = "mmau", summary = {"mode": "think", "score": 50.0, "max_tokens": 256, "capped": 2, "n": 1000})
@@ -291,6 +291,8 @@ class LocalTest(unittest.TestCase):
             ]
             table, data = mm_local.summary_table(out_root = out, plan = plan)
             self.assertTrue(table.startswith("设置：生成上限统一 81,920（模型卡建议）。"))
+            self.assertIn("近似循环判出后再生成 N 个 token，到那时最新的窗口仍达 0.75 才停（N = 1,024）", table)
+            self.assertIn("以上设置用户 12-11 确认", table)
             vision, audio = table.split("## 语音与音视频")
             # 识图与视频：ref 为原始 Qwen3.5-2B，只训练 projector 的模型不列；每种模式一行，模型卡取同一模式
             self.assertIn("| 评测集 | 模式 | 主指标 | 原始 Qwen3.5-2B | run 第 1 步 | 模型卡 |", vision)
@@ -302,7 +304,7 @@ class LocalTest(unittest.TestCase):
             # 循环提前结束的条数：条数 / 题数，没有结果的为 —
             self.assertIn("生成中判定为循环而提前结束的条数", vision)
             self.assertIn("| mmmu | 非思考 | 0 / 900 | — |", vision)
-            self.assertIn("| mmmu | 思考 | 12 / 900 | — |", vision)
+            self.assertIn("| mmmu | 思考 | 12（原样 4，近似 8）/ 900 | — |", vision)
             # 语音与音视频：表前注明原版不能接收音频，ref 为 #80 起点；计划中没有的写「不评测」
             self.assertTrue(audio.lstrip().startswith("原版 Qwen3.5-2B 不能接收音频。各 projector 都用续写格式训练"))
             header = "| 评测集 | 模式 | 主指标 | #80 起点（原始语言模型 + 只训练 2,700 步的 projector） | run 第 1 步 | " \
@@ -374,30 +376,32 @@ class LocalTest(unittest.TestCase):
             (root / "out" / "ref" / "mmau@nothink" / "summary.json").write_text("{}")
             plan = [
                 ("run@1", "mmar", "think"), ("ref", "mmar", "nothink"), ("run@1", "mmar", "nothink"),
-                ("ref", "mmau", "nothink"), ("run@1", "mmau", "nothink"),
+                ("ref", "mmau", "nothink"), ("run@1", "mmau", "nothink"), ("ref", "mmau", "think"),
             ]
             items = mm_local.select_plan(plan = plan)
-            # 评测集按 DEFAULT_ORDER，同一评测集内先非思考后思考，同一模式内 ref 在前
+            # 先全部评测集的非思考，再全部评测集的思考；同一模式内评测集按 DEFAULT_ORDER，同一评测集内 ref 在前
             self.assertEqual(items, [
                 ("ref", "mmau", "nothink"), ("run@1", "mmau", "nothink"),
-                ("ref", "mmar", "nothink"), ("run@1", "mmar", "nothink"), ("run@1", "mmar", "think"),
+                ("ref", "mmar", "nothink"), ("run@1", "mmar", "nothink"),
+                ("ref", "mmau", "think"), ("run@1", "mmar", "think"),
             ])
             self.assertEqual(mm_local.select_plan(plan = plan, models = "run@1", modes = "think"), [("run@1", "mmar", "think")])
             with self.assertRaises(SystemExit):
                 mm_local.select_plan(plan = plan, benches = "videomme_nothink")
             text = mm_local.plan_text(args = args, items = items)
-            rows = [line.split() for line in text.splitlines()[1:6]]
+            rows = [line.split() for line in text.splitlines()[1:7]]
             self.assertEqual([tuple(row[:3]) for row in rows], [tuple(item) for item in items])
             self.assertIn("已完成", text.splitlines()[1])
-            self.assertIn("约 10 分钟", text.splitlines()[5])
+            self.assertIn("约 10 分钟", text.splitlines()[6])
             self.assertIn("只准备了前 12 题", text)
+            # 还在准备的评测集往后排，但不跨到下一个模式
             args.skip_prepare = False
             running = SimpleNamespace(poll = lambda: None)
-            name = mm_local.next_bench(args = args, pending = ["videomme", "mmau"], limit = 10, process = running, log = print)
-            self.assertEqual(name, "mmau")
+            pending = [("nothink", "videomme"), ("nothink", "mmau"), ("think", "mmau")]
+            self.assertEqual(mm_local.next_bench(args = args, pending = pending, limit = 10, process = running, log = print), ("nothink", "mmau"))
             finished = SimpleNamespace(poll = lambda: 0)
-            name = mm_local.next_bench(args = args, pending = ["videomme", "mmar"], limit = None, process = finished, log = print)
-            self.assertEqual(name, "videomme")
+            pending = [("nothink", "videomme"), ("think", "mmau")]
+            self.assertEqual(mm_local.next_bench(args = args, pending = pending, limit = 10, process = finished, log = print), ("nothink", "videomme"))
 
     def test_plan_file(self):
         plan = mm_local.load_plan(path = mm_local.REPO / "pipeline" / "eval" / "mm_plan.json")

@@ -4,7 +4,8 @@
   "projector 都用续写格式训练（11-22 起）：音频标记后直接接转写和 <|endoftext|>，不套聊天模板；评测时语音问答照常用对话格式。",
   "ref：识图、视频中是原始 Qwen3.5-2B（输入不经过 projector）；语音、音视频中是 #80 起点：原始语言模型加续写格式、从随机初始化只训练 projector 的检查点（峰值学习率 3e-3、预热 12,000 步，在训练损失突降的临界点第 2,700 步停下，那时还在预热；data/T71l/init/v2b-2b-cpt77-projector/checkpoint-0002700）。全部评测集，两种模式。",
   "c-frmix-kl32tail-lr1e-6-full@317483：#80 最后一步，全部评测集，两种模式。",
-  "cpt-proj-2b@317483：只训练 projector 的整轮 2B（与 #80 同起点、同 projector 设置，语言模型始终冻结）：从 #80 起点的 projector 出发，续写格式，projector 学习率 1e-4、预热 1,000 步、余弦降到 0.1 倍，v2b 一整轮，不加回放（data/T72/v2b-2b-cpt77-projector-only-full）。语音、音视频各项，两种模式。"
+  "cpt-proj-2b@317483：只训练 projector 的整轮 2B（与 #80 同起点、同 projector 设置，语言模型始终冻结）：从 #80 起点的 projector 出发，续写格式，projector 学习率 1e-4、预热 1,000 步、余弦降到 0.1 倍，v2b 一整轮，不加回放（data/T72/v2b-2b-cpt77-projector-only-full）。语音、音视频各项，两种模式。",
+  "评测设置（用户 12-11 确认，写在 mm_local.py 与 mm_bench.py 中，汇总表开头列出）：生成上限 81,920；思考、非思考两种模式；识图与 Video-MME 用模型卡识图、视频的采样，语音与音视频两种模式都用模型卡「文本任务」的采样；每题采样一次，种子 1234 + crc32(请求编号)；vLLM 推理精度 bfloat16；同时交给 vLLM 的请求最多图片、音频 128 条，视频 24 条，音视频 16 条；生成中检测循环，规则用回放数据的 degeneration_onset（参数用默认值），每 512 个 token 判定一次，写到上限的回答结束时再判定一次，原样循环判出即停，近似循环判出后再生成 N 个 token、最新窗口仍达阈值才停（N 由用户确定，启动时用 --loop-near-wait 给出）。"
  ],
  "ref": {
   "mmmu": [

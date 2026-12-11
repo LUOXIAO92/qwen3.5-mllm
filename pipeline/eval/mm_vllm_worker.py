@@ -11,7 +11,8 @@ vllm_generate 的函数（sampling_params、generate_all、inflight_limit）。
 - job.json：vllm_generate 的各项设置，另有 limit_mm_per_prompt（每条最多几张图、几段视频 / 音频 / 音视频）、
   mm_processor_kwargs（交给预处理的参数，例如 cap_pixels_per_frame）、skip_mm_profiling（音频与音视频为真）、
   return_prompt_ids（结果中写出 vLLM 展开后的提示 token id，用来与 transformers 核对）、loop_check_every（大于 0 时生成中
-  检测循环并提前结束，每条每多生成这么多 token 判定一次，见 pipeline/eval/loop_stop.py；不给或为 0 时不检测）；
+  检测循环并提前结束，每条每多生成这么多 token 判定一次，见 pipeline/eval/loop_stop.py；不给或为 0 时不检测）、
+  loop_near_wait（检测循环时必须给：近似循环判出后再等的 token 数 N，由用户确定）；
 - requests.jsonl：每行 {"index", "seed", "prompt_token_ids", "max_tokens"，可选 "images"（图片文件路径的列表，按提示中
   <|image_pad|> 的顺序）、"video"（{"frames": .npy 路径, "meta": 元数据}）、"audio"（16 kHz 单声道 FLAC 路径）、
   "av"（{"frames", "audio", "meta"}，mm_media.prepare_av 写出的文件）、"logprobs"}。图片和视频文件已经缩放好
@@ -19,8 +20,8 @@ vllm_generate 的函数（sampling_params、generate_all、inflight_limit）。
   解码（与宿主机上 soundfile 读出的数组逐个相同）。
 
 输出：results.jsonl（每行 {"index", "token_ids", "finish_reason", "prompt_len"，可选 "prompt_token_ids"、"logprobs"、
-"loop_onset"}；检测循环时 finish_reason 可以是 "loop"）与 engine.json（最后写，有它表示全部完成；检测循环时另有
-loop_check：判定次数、判定用时、判为循环的条数）。
+"loop_kind"、"loop_onset"、"loop_armed_at"}；检测循环时 finish_reason 可以是 "loop"）与 engine.json（最后写，有它表示
+全部完成；检测循环时另有 loop_check：判定间隔、N、判定次数、判定用时、原样循环与近似循环各停了几条）。
 """
 
 from __future__ import annotations
@@ -114,6 +115,7 @@ def run(job_dir: Path, log) -> None:
     if job.get("logprobs_mode"):
         options["logprobs_mode"] = job["logprobs_mode"]
     start = time.perf_counter()
+    # 推理精度 bfloat16（用户 12-11 确认）
     llm = LLM(
         model = job["model"],
         dtype = "bfloat16",
@@ -154,8 +156,15 @@ def run(job_dir: Path, log) -> None:
     if loop_every > 0:
         from pipeline.eval.loop_stop import LoopStopEngine
 
-        generator = LoopStopEngine(engine = llm.llm_engine, every = loop_every, delta = RequestOutputKind.DELTA)
-        log(f"生成中检测循环（degeneration_onset），每多生成 {loop_every} 个 token 判定一次")
+        if job.get("loop_near_wait") is None:
+            raise RuntimeError("job.json 没有 loop_near_wait（近似循环判出后再等的 token 数 N，由用户确定）")
+        generator = LoopStopEngine(
+            engine = llm.llm_engine,
+            every = loop_every,
+            near_wait = int(job["loop_near_wait"]),
+            delta = RequestOutputKind.DELTA,
+        )
+        log(f"生成中检测循环：每多生成 {loop_every} 个 token 判定一次，近似循环判出后再等 {job['loop_near_wait']} 个 token")
     output_kind = RequestOutputKind.DELTA if loop_every > 0 else RequestOutputKind.FINAL_ONLY
 
     def make_params(request):
@@ -181,8 +190,11 @@ def run(job_dir: Path, log) -> None:
         extra = {"prompt_len": len(ids)}
         if return_ids:
             extra["prompt_token_ids"] = ids
-        if getattr(output, "loop_onset", None) is not None:
+        if getattr(output, "loop_kind", None) is not None:
+            extra["loop_kind"] = output.loop_kind
             extra["loop_onset"] = int(output.loop_onset)
+            if output.loop_armed_at is not None:
+                extra["loop_armed_at"] = int(output.loop_armed_at)
         if request.get("logprobs") is not None:
             extra["logprobs"] = logprob_rows(entries = output.outputs[0].logprobs, steps = steps)
         extras[index] = extra

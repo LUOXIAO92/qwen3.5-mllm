@@ -47,7 +47,7 @@ MODE_SAMPLING = {
     "audio": {"nothink": "card_text_nothink", "think": "card_text_think"},
     "av": {"nothink": "card_text_nothink", "think": "card_text_think"},
 }
-SEED = 1234
+SEED = 1234  # 每题的种子为 SEED + crc32(请求编号)，每题采样一次（用户 12-11 确认）
 # Qwen3.5-2B 模型卡（Hugging Face Qwen/Qwen3.5-2B）的数值：思考 / 非思考
 CARD = {
     "mmmu": {"thinking": 64.2, "nothink": 64.2, "note": "MMMU"},
