@@ -26,19 +26,27 @@ from pipeline.eval import mm_score
 # "Experimental settings"："For the Video benchmarks, we used top_p=0.95, top_k=20, presence_penalty=1.5, and temperature=1.0.
 # All other benchmarks adopted the same hyperparameter configuration but with temperature=0.6 under the thinking mode. Under
 # the no-thinking mode, the inference hyperparameters were set to top_p=0.8, top_k=20, presence_penalty=1.5, and
-# temperature=0.7."。语音、音视频没有专门的数值：思考模式用模型卡推荐的通用思考设置（"Thinking mode for text tasks:
-# temperature=1.0, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=1.5, repetition_penalty=1.0"），非思考模式与识图、视频
-# 相同（用户的决定：非思考一律用模型卡的非思考采样）。每题一个固定种子（mm_local.request_seed）。greedy 只用于 --check。
+# temperature=0.7."。语音、音视频（含 Daily-Omni、WorldSense）没有专门的数值，两种模式都用模型卡推荐的「文本任务」设置
+# （用户 12-11 的决定）："Thinking mode for text tasks: temperature=1.0, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=1.5,
+# repetition_penalty=1.0"；"Non-thinking mode for text tasks: temperature=1.0, top_p=1.00, top_k=20, min_p=0.0,
+# presence_penalty=2.0, repetition_penalty=1.0"。每题一个固定种子（mm_local.request_seed）。greedy 只用于 --check。
 SAMPLING = {
     "card_nothink": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5, "repetition_penalty": 1.0},
     "card_think_image": {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5, "repetition_penalty": 1.0},
     "card_think_video": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5, "repetition_penalty": 1.0},
-    "card_think_general": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5, "repetition_penalty": 1.0},
+    "card_text_nothink": {"temperature": 1.0, "top_p": 1.0, "top_k": 20, "min_p": 0.0, "presence_penalty": 2.0, "repetition_penalty": 1.0},
+    "card_text_think": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5, "repetition_penalty": 1.0},
     "greedy": {"temperature": 0.0, "top_p": 1.0, "top_k": 0, "min_p": 0.0, "presence_penalty": 0.0, "repetition_penalty": 1.0},
 }
 # 两种模式：nothink 非思考，think 思考（chat template 的 enable_thinking）。每个（模型，评测集）可以有两种结果
 MODES = ("nothink", "think")
-THINK_SAMPLING = {"image": "card_think_image", "video": "card_think_video", "audio": "card_think_general", "av": "card_think_general"}
+# 各类输入在两种模式下的采样设置名
+MODE_SAMPLING = {
+    "image": {"nothink": "card_nothink", "think": "card_think_image"},
+    "video": {"nothink": "card_nothink", "think": "card_think_video"},
+    "audio": {"nothink": "card_text_nothink", "think": "card_text_think"},
+    "av": {"nothink": "card_text_nothink", "think": "card_text_think"},
+}
 SEED = 1234
 # Qwen3.5-2B 模型卡（Hugging Face Qwen/Qwen3.5-2B）的数值：思考 / 非思考
 CARD = {
@@ -614,7 +622,7 @@ DEFAULT_ORDER = (
 
 def sampling_for(kind: str, mode: str) -> str:
     """一类输入在一种模式下的采样设置名（SAMPLING 的键）。"""
-    return THINK_SAMPLING[kind] if mode == "think" else "card_nothink"
+    return MODE_SAMPLING[kind][mode]
 
 
 def variant(name: str, mode: str) -> Bench:

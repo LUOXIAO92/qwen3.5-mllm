@@ -1,9 +1,10 @@
 {
  "_说明": [
   "#72 多模态评测的计划表：{模型标签: {评测集: [模式]}}，nothink 为非思考、think 为思考，由 pipeline/eval/mm_local.py 读取。",
-  "ref：识图、视频中是原始 Qwen3.5-2B（输入不经过 projector）；语音、音视频中是 #80 起点（原始语言模型 + 只训练 2,700 步的 projector）。全部评测集，两种模式。",
+  "projector 都用续写格式训练（11-22 起）：音频标记后直接接转写和 <|endoftext|>，不套聊天模板；评测时语音问答照常用对话格式。",
+  "ref：识图、视频中是原始 Qwen3.5-2B（输入不经过 projector）；语音、音视频中是 #80 起点：原始语言模型加续写格式、从随机初始化只训练 projector 的检查点（峰值学习率 3e-3、预热 12,000 步，在训练损失突降的临界点第 2,700 步停下，那时还在预热；data/T71l/init/v2b-2b-cpt77-projector/checkpoint-0002700）。全部评测集，两种模式。",
   "c-frmix-kl32tail-lr1e-6-full@317483：#80 最后一步，全部评测集，两种模式。",
-  "proj-only-2b@317483：#61 只训练 projector 的整轮 2B（语言模型为原版），语音、音视频各项，两种模式。"
+  "cpt-proj-2b@317483：只训练 projector 的整轮 2B（与 #80 同起点、同 projector 设置，语言模型始终冻结）：从 #80 起点的 projector 出发，续写格式，projector 学习率 1e-4、预热 1,000 步、余弦降到 0.1 倍，v2b 一整轮，不加回放（data/T72/v2b-2b-cpt77-projector-only-full）。语音、音视频各项，两种模式。"
  ],
  "ref": {
   "mmmu": [
@@ -121,7 +122,7 @@
    "think"
   ]
  },
- "proj-only-2b@317483": {
+ "cpt-proj-2b@317483": {
   "mmau": [
    "nothink",
    "think"

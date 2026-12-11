@@ -10,7 +10,7 @@
   当作缺失的选项、md5 核对）。
 - CapTest：各评测集的生成上限（统一为模型卡建议的 81,920）与汇总表中旧上限结果的说明。
 - MMMUFinalTest：MMMU 的「结尾答案优先」准确率。
-- LocalTest：每类评测的多模态数量上限、请求种子与题目顺序无关、首步 logits 的比较、汇总表（开头的设置说明，识图与视频、语音与音视频两张，每个（评测集，模式）一行，各列模型的名称与说明，计划外的「不评测」，MMMU 第二行，旧目录与存档不读）与模型卡列、模型标签的检查点路径（含只训练 projector 的 proj-only-2b@<步数>）、计划表（文件内容、筛选与执行顺序、不允许的组合）、两种模式的采样与打分用的回答、
+- LocalTest：每类评测的多模态数量上限、请求种子与题目顺序无关、首步 logits 的比较、汇总表（开头的设置说明，识图与视频、语音与音视频两张，每个（评测集，模式）一行，各列模型的名称与说明，计划外的「不评测」，MMMU 第二行，旧目录与存档不读）与模型卡列、只列计划中的模型、循环提前结束的条数、模型标签的检查点路径（含只训练 projector 的 cpt-proj-2b@<步数>）与缺检查点的模型、计划表（文件内容、筛选与执行顺序、不允许的组合）、两种模式的采样与打分用的回答、
   准备状态的判断与演习计划的顺序（评测集在外层）、
   vLLM 插件的入口点文件与容器的 PYTHONPATH。
 """
@@ -274,10 +274,11 @@ class LocalTest(unittest.TestCase):
                 path.mkdir(parents = True)
                 (path / "summary.json").write_text(json.dumps({"max_tokens": 81920, **summary}))
 
-            write(label = "ref", name = "mmmu", summary = {"mode": "nothink", "score": 60.1, "final_first_acc": 66.0})
-            write(label = "ref", name = "mmmu", summary = {"mode": "think", "score": 62.0})
-            write(label = "proj-only-2b@317483", name = "mmau", summary = {"mode": "nothink", "score": 30.5})
-            write(label = "run@1", name = "mmau", summary = {"mode": "think", "score": 50.0, "max_tokens": 256, "capped": 2})
+            write(label = "ref", name = "mmmu", summary = {"mode": "nothink", "score": 60.1, "final_first_acc": 66.0, "n": 900, "loop_stopped": 0})
+            write(label = "ref", name = "mmmu", summary = {"mode": "think", "score": 62.0, "n": 900, "responses": 900, "loop_stopped": 12})
+            write(label = "cpt-proj-2b@317483", name = "mmau", summary = {"mode": "nothink", "score": 30.5})
+            write(label = "old@5", name = "mmar", summary = {"mode": "nothink", "score": 20.0})
+            write(label = "run@1", name = "mmau", summary = {"mode": "think", "score": 50.0, "max_tokens": 256, "capped": 2, "n": 1000})
             # 旧的目录（没有 @模式）与存档目录不读
             (out / "ref" / "mmmu").mkdir()
             (out / "ref" / "mmmu" / "summary.json").write_text(json.dumps({"score": 1.0}))
@@ -286,7 +287,7 @@ class LocalTest(unittest.TestCase):
             plan = [
                 ("ref", "mmmu", "nothink"), ("ref", "mmmu", "think"), ("ref", "mmau", "nothink"),
                 ("run@1", "mmmu", "nothink"), ("run@1", "mmmu", "think"), ("run@1", "mmau", "nothink"), ("run@1", "mmau", "think"),
-                ("proj-only-2b@317483", "mmau", "nothink"),
+                ("cpt-proj-2b@317483", "mmau", "nothink"),
             ]
             table, data = mm_local.summary_table(out_root = out, plan = plan)
             self.assertTrue(table.startswith("设置：生成上限统一 81,920（模型卡建议）。"))
@@ -297,23 +298,33 @@ class LocalTest(unittest.TestCase):
             self.assertIn("| mmmu | 思考 | acc（validation） | 62.0 | — | 64.2 |", vision)
             self.assertIn("| mmmu（结尾答案） | 非思考 | acc（选择题先取回答结尾明确写出的答案，找不到时用官方规则；开放题同官方） | 66.0 | — |  |", vision)
             self.assertIn("- 原始 Qwen3.5-2B（标签 ref）：", vision)
-            self.assertNotIn("proj-only", vision)
+            self.assertNotIn("cpt-proj", vision)
+            # 循环提前结束的条数：条数 / 题数，没有结果的为 —
+            self.assertIn("生成中判定为循环而提前结束的条数", vision)
+            self.assertIn("| mmmu | 非思考 | 0 / 900 | — |", vision)
+            self.assertIn("| mmmu | 思考 | 12 / 900 | — |", vision)
             # 语音与音视频：表前注明原版不能接收音频，ref 为 #80 起点；计划中没有的写「不评测」
-            self.assertTrue(audio.lstrip().startswith("原版 Qwen3.5-2B 不能接收音频。"))
+            self.assertTrue(audio.lstrip().startswith("原版 Qwen3.5-2B 不能接收音频。各 projector 都用续写格式训练"))
             header = "| 评测集 | 模式 | 主指标 | #80 起点（原始语言模型 + 只训练 2,700 步的 projector） | run 第 1 步 | " \
-                "只训练 projector 的整轮 2B（#61 v2b-2b 第 317,483 步，语言模型冻结） |"
+                "只训练 projector 的整轮 2B（与 #80 同起点、同 projector 设置，语言模型始终冻结） |"
             self.assertIn(header, audio)
             self.assertIn("| mmau | 非思考 | acc（string_match） | — | — | 30.5 |", audio)
             self.assertIn("| mmau | 思考 | acc（string_match）（run@1 按旧上限 256 运行，2 条写到上限） | 不评测 | 50.0 | 不评测 |", audio)
-            self.assertIn("（标签 proj-only-2b@317483）：", audio)
+            self.assertIn("（标签 cpt-proj-2b@317483）：", audio)
+            self.assertIn("评测时语音问答照常用对话格式，与 #80 起点相同", audio)
+            self.assertIn("在训练损失突降的临界点第 2,700 步停下（那时还在预热）", audio)
             self.assertNotIn("原始 Qwen3.5-2B（标签 ref）", audio)
+            self.assertIn("| mmau | 思考 | — | 未检测 | — |", audio)
+            # 计划中没有的模型（old@5，mmar 只有它的结果）不列
+            self.assertNotIn("old", table)
+            self.assertNotIn("| mmar |", audio)
             self.assertEqual(
                 data,
                 {
                     "mmmu@nothink": {"ref": 60.1},
                     "mmmu@nothink:final_first_acc": {"ref": 66.0},
                     "mmmu@think": {"ref": 62.0},
-                    "mmau@nothink": {"proj-only-2b@317483": 30.5},
+                    "mmau@nothink": {"cpt-proj-2b@317483": 30.5},
                     "mmau@think": {"run@1": 50.0},
                 },
             )
@@ -323,13 +334,23 @@ class LocalTest(unittest.TestCase):
             tmp_root = Path("/t"),
             ref_projector = Path("/p.safetensors"),
             runs_root = Path("/runs"),
-            proj_only_root = Path("/T61/v2b-2b"),
+            cpt_proj_root = Path("/T72/v2b-2b-cpt77-projector-only-full"),
         )
-        proj = mm_local.resolve_model(label = "proj-only-2b@317483", args = args)
+        proj = mm_local.resolve_model(label = "cpt-proj-2b@317483", args = args)
         self.assertIsNone(proj["language_model"])
-        self.assertEqual(proj["projector"], Path("/T61/v2b-2b/checkpoint-0317483/projector.safetensors"))
-        self.assertEqual(proj["export"], Path("/t/vllm-full/proj-only-2b-317483"))
-        self.assertTrue(mm_local.audio_only(label = "proj-only-2b@317483"))
+        self.assertEqual(proj["projector"], Path("/T72/v2b-2b-cpt77-projector-only-full/checkpoint-0317483/projector.safetensors"))
+        self.assertEqual(proj["export"], Path("/t/vllm-full/cpt-proj-2b-317483"))
+        self.assertTrue(mm_local.audio_only(label = "cpt-proj-2b@317483"))
+        # 检查点文件不存在的模型：列出缺的文件（驱动程序据此跳过这个模型）
+        self.assertEqual(mm_local.missing_files(model = proj), [proj["projector"]])
+        with tempfile.TemporaryDirectory() as root:
+            projector = Path(root) / "projector.safetensors"
+            projector.write_bytes(b"x")
+            self.assertEqual(mm_local.missing_files(model = {**proj, "projector": projector}), [])
+            self.assertEqual(
+                mm_local.missing_files(model = {**proj, "projector": projector, "language_model": Path(root) / "lm.safetensors"}),
+                [Path(root) / "lm.safetensors"],
+            )
         self.assertFalse(mm_local.audio_only(label = "ref"))
         ref = mm_local.resolve_model(label = "ref", args = args)
         self.assertIsNone(ref["language_model"])
@@ -368,7 +389,7 @@ class LocalTest(unittest.TestCase):
             rows = [line.split() for line in text.splitlines()[1:6]]
             self.assertEqual([tuple(row[:3]) for row in rows], [tuple(item) for item in items])
             self.assertIn("已完成", text.splitlines()[1])
-            self.assertIn("约 15 分钟", text.splitlines()[5])
+            self.assertIn("约 10 分钟", text.splitlines()[5])
             self.assertIn("只准备了前 12 题", text)
             args.skip_prepare = False
             running = SimpleNamespace(poll = lambda: None)
@@ -389,30 +410,41 @@ class LocalTest(unittest.TestCase):
 
         self.assertEqual(modes(label = "ref", names = set(mm_bench.BENCHES)), {name: both for name in mm_bench.BENCHES})
         self.assertEqual(modes(label = "c-frmix-kl32tail-lr1e-6-full@317483", names = set(mm_bench.BENCHES)), {name: both for name in mm_bench.BENCHES})
-        self.assertEqual(modes(label = "proj-only-2b@317483", names = audio), {name: both for name in audio})
-        self.assertFalse([item for item in plan if item[0] == "proj-only-2b@317483" and item[1] in vision])
+        # 语音基线：只训练 projector 的整轮 2B（与 #80 同起点、同 projector 设置），只评测语音、音视频
+        self.assertEqual(modes(label = "cpt-proj-2b@317483", names = audio), {name: both for name in audio})
+        self.assertFalse([item for item in plan if item[0] == "cpt-proj-2b@317483" and item[1] in vision])
+        self.assertEqual({label for label, _, _ in plan}, {"ref", "c-frmix-kl32tail-lr1e-6-full@317483", "cpt-proj-2b@317483"})
         self.assertEqual(len(plan), 28 + 28 + 18)
         with tempfile.TemporaryDirectory() as root:
             bad = Path(root) / "bad.json"
-            bad.write_text(json.dumps({"proj-only-2b@317483": {"mmmu": ["nothink"]}}))
+            bad.write_text(json.dumps({"cpt-proj-2b@317483": {"mmmu": ["nothink"]}}))
             with self.assertRaises(SystemExit):
                 mm_local.load_plan(path = bad)
 
     def test_modes(self):
-        # 采样：非思考一律模型卡的非思考设置；思考按输入类型取模型卡的识图、视频或通用设置
+        # 采样：识图与视频用模型卡识图、视频评测的设置；语音与音视频两种模式都用模型卡「文本任务」的设置
         expected = {
             ("image", "nothink"): "card_nothink", ("image", "think"): "card_think_image",
             ("video", "nothink"): "card_nothink", ("video", "think"): "card_think_video",
-            ("audio", "nothink"): "card_nothink", ("audio", "think"): "card_think_general",
-            ("av", "nothink"): "card_nothink", ("av", "think"): "card_think_general",
+            ("audio", "nothink"): "card_text_nothink", ("audio", "think"): "card_text_think",
+            ("av", "nothink"): "card_text_nothink", ("av", "think"): "card_text_think",
         }
         for (kind, mode), preset in expected.items():
             self.assertEqual(mm_bench.sampling_for(kind = kind, mode = mode), preset)
         self.assertEqual(mm_bench.SAMPLING["card_think_image"]["temperature"], 0.6)
         self.assertEqual(mm_bench.SAMPLING["card_think_video"]["temperature"], 1.0)
+        self.assertEqual(
+            mm_bench.SAMPLING["card_text_think"],
+            {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5, "repetition_penalty": 1.0},
+        )
+        self.assertEqual(
+            mm_bench.SAMPLING["card_text_nothink"],
+            {"temperature": 1.0, "top_p": 1.0, "top_k": 20, "min_p": 0.0, "presence_penalty": 2.0, "repetition_penalty": 1.0},
+        )
+        self.assertEqual(mm_bench.variant(name = "worldsense", mode = "nothink").sampling, "card_text_nothink")
         bench = mm_bench.variant(name = "mmau", mode = "think")
         self.assertTrue(bench.thinking)
-        self.assertEqual(bench.sampling, "card_think_general")
+        self.assertEqual(bench.sampling, "card_text_think")
         self.assertFalse(mm_bench.BENCHES["mmau"].thinking)
         self.assertNotIn("videomme_nothink", mm_bench.BENCHES)
         # Video-MME 的提示随模式不同

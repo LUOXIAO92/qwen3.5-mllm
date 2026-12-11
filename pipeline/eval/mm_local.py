@@ -5,8 +5,14 @@
     python -m pipeline.eval.mm_local --models ref --benches mmmu --modes nothink --check 4 --out-root <核对目录>   # 与 transformers 核对
 
 计划表（--plan，JSON）：{模型标签: {评测集: [模式, …]}}，模式为 nothink（非思考）或 think（思考），按模型分别指定评测集与
-模式，不做笛卡儿积；--models、--benches、--modes 在计划中再筛选。各模式的采样都取自 Qwen3.5-2B 模型卡（mm_bench.SAMPLING），
-生成上限统一 81,920（模型卡建议）。
+模式，不做笛卡儿积；--models、--benches、--modes 在计划中再筛选。各模式的采样都取自 Qwen3.5-2B 模型卡（mm_bench.SAMPLING：
+识图与视频用模型卡识图、视频评测的设置，语音与音视频用模型卡「文本任务」的设置），生成上限统一 81,920（模型卡建议）。
+
+生成中检测循环（两种模式都启用，--loop-check-every，0 为不检测）：规则与回放数据筛掉循环的规则相同
+（pipeline/replay/degeneration.py 的 degeneration_onset，按 token id 判定原样循环与近似循环），每条每多生成
+--loop-check-every 个 token 判定一次，判定出循环时中止，finish_reason 记为 loop、loop_onset 记为判定出的起点
+（pipeline/eval/loop_stop.py）。这些回答照常打分：思考模式没写完思考的按答错，非思考模式从截断处之前的文字中抽答案；
+是否本可以在之后答完无法判断。
 
 流程：
 1. 准备（只用 CPU、不拿 GPU 锁）：还没准备好的评测集交给一个后台的 pipeline/eval/mm_prepare.py 进程，把题目和媒体
@@ -20,17 +26,19 @@
    pipeline/eval/mm_vllm.py）。音频与音视频的任务不做 vLLM 的多模态内存估计（skip_mm_profiling），显存占用比例用
    --gpu-memory-utilization-unprofiled。思考模式只拿 </think> 之后的回答打分，没写完思考的按答错算（Video-MME 自己处理）。
 3. 汇总：<out-root>/summary.md、summary.json，开头写生成上限与采样设置，分「识图与视频」「语音与音视频」两张表，每个
-   （评测集，模式）一行，各模型一列（计划中没有的写「不评测」），识图与视频另加同一模式的模型卡数值；每做完一个评测集
-   重写一次。只读 <标签>/<评测集>@<模式>/ 下的结果，其他目录（例如 first-pass/）不读。
+   （评测集，模式）一行，计划中的各模型一列（计划中没有的格子写「不评测」），识图与视频另加同一模式的模型卡数值，表下
+   列出因循环提前结束的条数；每做完一个评测集重写一次。只读 <标签>/<评测集>@<模式>/ 下的结果，其他目录（例如 first-pass/）不读。
 
 每一项的输出：summary.json（主指标 score 与分项、模式、生成设置、推理引擎与用时、提示长度核对）、summary.md、
 predictions.jsonl（逐条：题号、答案、回答原文、抽出的答案、是否答对）、run.log。
 
 模型标签：ref 为融合模型自带的原始语言模型，projector 用只训练 projector 时第 2,700 步的检查点（识图、视频的输入不经过
 projector，ref 即原始 Qwen3.5-2B；语音、音视频中 ref 是 #80 的起点）；<运行>@<步数> 为 --runs-root/v2b-2b-cpt77-<运行>/
-checkpoint-<7 位步数>/ 中的 language_model.safetensors 与 projector.safetensors；proj-only-2b@<步数> 为只训练 projector 的
-整轮 2B（#61，--proj-only-root/checkpoint-<7 位步数>/projector.safetensors，语言模型为原版），只评测语音、音视频。汇总表的
-列名写明各标签是什么模型（原版 Qwen3.5-2B 不能接收音频），见 model_name。
+checkpoint-<7 位步数>/ 中的 language_model.safetensors 与 projector.safetensors；cpt-proj-2b@<步数> 为只训练 projector 的
+整轮 2B（与 #80 同起点、同 projector 设置，语言模型始终冻结；--cpt-proj-root/checkpoint-<7 位步数>/projector.safetensors，
+语言模型为原版），只评测语音、音视频。projector 都用续写格式训练（音频标记后直接接转写和 <|endoftext|>，不套聊天模板）；
+评测时语音问答照常用对话格式。检查点文件不存在的模型（例如还没有训练完的 cpt-proj-2b）记为失败并跳过，其他模型照常做。
+汇总表只列计划中的模型，列名写明各标签是什么模型（原版 Qwen3.5-2B 不能接收音频），见 model_name。
 
 --check K：对每个评测集取前 K 条，同一份提示与媒体分别用 vLLM（贪心、首步 logits）与 transformers（融合模型自己的
 forward / generate，pipeline/eval/mm_hf.py，贪心、首步 logits）生成，比较展开后的提示 token、首步 logits 最大的 5 个 token
@@ -57,29 +65,36 @@ from pipeline.eval.gpqa_vllm import Stop
 from pipeline.eval.mm_bench import BENCHES, CARD, MODES, SAMPLING, SEED
 
 REPO = Path(__file__).resolve().parents[2]
-# 只训练 projector 的整轮 2B（#61 v2b-2b）的模型标签前缀：proj-only-2b@<步数>
-PROJ_ONLY_PREFIX = "proj-only-2b@"
+# 只训练 projector 的整轮 2B（与 #80 同起点、同 projector 设置，语言模型始终冻结）的模型标签前缀：cpt-proj-2b@<步数>
+CPT_PROJ_PREFIX = "cpt-proj-2b@"
+# v2b 训练清单一整轮的步数
+CPT_PROJ_STEPS = 317483
 BUSY_POLL_SECONDS = 300
 RELEASE_WAIT_SECONDS = 180
 PREP_RANK = {"belebele": -1, "videomme": 1, "dailyomni": 2, "worldsense": 3}
+# 生成中每多生成这么多 token 判定一次循环（degeneration_onset 在 8 万 token 上约 13 毫秒，见 pipeline/eval/loop_stop.py）。
+# 512 是 #72 报告中的建议值，等用户确认
+LOOP_CHECK_EVERY = 512
 # 每个（模型，评测集，模式）的 GPU 时间估计（分钟，含约 1.5 分钟的载入），只用于 --dry-run。非思考以 2026-12-11 正式评测
 # 第一轮（RTX 5090）的用时为底；思考按每题数千 token 的思考与约 2,000–8,000 token/s 的整体吞吐估计。生成上限 81,920 下，
-# 写到上限的回答（多为循环）单条约 200–290 token/s，最后几条单独写完的尾部约 5–7 分钟，已算进各项；循环的条数多时会更长。
+# 写到上限的回答单条约 200–290 token/s，最后几条单独写完的尾部约 5–7 分钟。生成中检测循环后（冒烟：MMMU 思考的循环在
+# 1,536 与 3,584 个 token 处停下，判定本身每 20 秒的生成只占约 0.02 秒），能判定出的循环不再写到上限；规则判定不出的长回答
+# 仍会写到上限，所以思考各项只按每项少一条写到上限的尾部（约 5 分钟）估计。
 MINUTES = {
-    ("mmmu", "nothink"): 15, ("mmmu", "think"): 30,
-    ("mmbench", "nothink"): 12, ("mmbench", "think"): 40,
-    ("ocrbench", "nothink"): 8, ("ocrbench", "think"): 15,
-    ("mathvista", "nothink"): 12, ("mathvista", "think"): 30,
-    ("mmau", "nothink"): 6, ("mmau", "think"): 15,
-    ("mmar", "nothink"): 6, ("mmar", "think"): 15,
-    ("mmsu", "nothink"): 10, ("mmsu", "think"): 40,
-    ("vb_openbookqa", "nothink"): 10, ("vb_openbookqa", "think"): 12,
-    ("vb_mmsu", "nothink"): 20, ("vb_mmsu", "think"): 35,
-    ("vb_ifeval", "nothink"): 10, ("vb_ifeval", "think"): 15,
-    ("videomme", "nothink"): 60, ("videomme", "think"): 100,
-    ("belebele", "nothink"): 20, ("belebele", "think"): 45,
-    ("dailyomni", "nothink"): 40, ("dailyomni", "think"): 60,
-    ("worldsense", "nothink"): 120, ("worldsense", "think"): 150,
+    ("mmmu", "nothink"): 15, ("mmmu", "think"): 25,
+    ("mmbench", "nothink"): 12, ("mmbench", "think"): 35,
+    ("ocrbench", "nothink"): 8, ("ocrbench", "think"): 10,
+    ("mathvista", "nothink"): 12, ("mathvista", "think"): 25,
+    ("mmau", "nothink"): 6, ("mmau", "think"): 10,
+    ("mmar", "nothink"): 6, ("mmar", "think"): 10,
+    ("mmsu", "nothink"): 10, ("mmsu", "think"): 35,
+    ("vb_openbookqa", "nothink"): 10, ("vb_openbookqa", "think"): 7,
+    ("vb_mmsu", "nothink"): 20, ("vb_mmsu", "think"): 30,
+    ("vb_ifeval", "nothink"): 10, ("vb_ifeval", "think"): 10,
+    ("videomme", "nothink"): 60, ("videomme", "think"): 95,
+    ("belebele", "nothink"): 20, ("belebele", "think"): 40,
+    ("dailyomni", "nothink"): 40, ("dailyomni", "think"): 55,
+    ("worldsense", "nothink"): 120, ("worldsense", "think"): 145,
 }
 METRIC = {
     "mmmu": "acc（validation）",
@@ -129,9 +144,9 @@ def resolve_model(label: str, args) -> dict:
         return {"label": label, "projector": Path(args.ref_projector), "language_model": None, "export": export}
     run, _, step = label.partition("@")
     if not step:
-        raise ValueError(f"模型标签 {label} 不是 ref、{PROJ_ONLY_PREFIX}<步数> 或 <运行>@<步数>")
-    if label.startswith(PROJ_ONLY_PREFIX):
-        projector = Path(args.proj_only_root) / f"checkpoint-{int(step):07d}" / "projector.safetensors"
+        raise ValueError(f"模型标签 {label} 不是 ref、{CPT_PROJ_PREFIX}<步数> 或 <运行>@<步数>")
+    if label.startswith(CPT_PROJ_PREFIX):
+        projector = Path(args.cpt_proj_root) / f"checkpoint-{int(step):07d}" / "projector.safetensors"
         return {"label": label, "projector": projector, "language_model": None, "export": export}
     checkpoint = Path(args.runs_root) / f"v2b-2b-cpt77-{run}" / f"checkpoint-{int(step):07d}"
     return {
@@ -345,6 +360,7 @@ def run_vllm(args, model: dict, bench, requests: list, prompter: Prompter, job_d
         "mm_processor_kwargs": {"cap_pixels_per_frame": True} if bench.kind == "video" else {},
         "skip_mm_profiling": not profiled,
         "return_prompt_ids": check,
+        "loop_check_every": 0 if check else args.loop_check_every,
         **sampling,
     }
     if check:
@@ -498,6 +514,8 @@ def evaluate(args, model: dict, name: str, mode: str, prompter: Prompter, log) -
         raw = decode(prompter = prompter, ids = row["token_ids"])
         texts[request["rid"]] = response_text(bench = bench, raw = raw)
         extra = {"new_tokens": len(row.get("token_ids") or []), "finish_reason": row.get("finish_reason")}
+        if row.get("loop_onset") is not None:
+            extra["loop_onset"] = row["loop_onset"]
         if bench.thinking and not bench.RAW_THINKING:
             extra["finished_thinking"] = "</think>" in raw
         records.append(unfinished_wrong(record = mm_bench.record_of(
@@ -523,6 +541,9 @@ def evaluate(args, model: dict, name: str, mode: str, prompter: Prompter, log) -
         "max_tokens": bench.max_tokens,
         "limit": args.limit,
         "capped": sum(1 for record in records if record.get("finish_reason") == "length"),
+        "responses": len(records),
+        "loop_check_every": args.loop_check_every,
+        "loop_stopped": sum(1 for record in records if record.get("finish_reason") == "loop"),
         "mean_new_tokens": round(number = sum(tokens) / max(len(tokens), 1), ndigits = 1),
         "max_new_tokens": max(tokens, default = 0),
         "prompt_len_mismatch": mismatch,
@@ -731,14 +752,18 @@ def settings_text() -> str:
     def text(preset):
         values = SAMPLING[preset]
         return (
-            f"temperature {values['temperature']}、top_p {values['top_p']}、top_k {values['top_k']}、"
+            f"temperature {values['temperature']}、top_p {values['top_p']}、top_k {values['top_k']}、min_p {values['min_p']}、"
             f"presence_penalty {values['presence_penalty']}"
         )
 
     return (
-        f"设置：生成上限统一 {mm_bench.CARD_MAX_TOKENS:,}（模型卡建议）。采样取自 Qwen3.5-2B 模型卡：非思考模式 {text(preset = 'card_nothink')}；"
-        f"思考模式识图 {text(preset = 'card_think_image')}，视频 {text(preset = 'card_think_video')}，"
-        f"语音与音视频用模型卡通用的思考设置 {text(preset = 'card_think_general')}。每题一个固定种子（1234 + crc32(请求编号)）。\n"
+        f"设置：生成上限统一 {mm_bench.CARD_MAX_TOKENS:,}（模型卡建议）。采样取自 Qwen3.5-2B 模型卡。识图与视频用模型卡识图、视频"
+        f"评测的设置：非思考模式 {text(preset = 'card_nothink')}；思考模式识图 {text(preset = 'card_think_image')}，"
+        f"视频 {text(preset = 'card_think_video')}。语音与音视频（含 Daily-Omni、WorldSense）用模型卡「文本任务」的设置：非思考模式 "
+        f"{text(preset = 'card_text_nothink')}；思考模式 {text(preset = 'card_text_think')}。每题一个固定种子（1234 + crc32(请求编号)）。\n\n"
+        "生成中检测循环，两种模式都启用：规则与回放数据筛掉循环的规则相同（pipeline/replay/degeneration.py 的 degeneration_onset，"
+        f"按 token id 判定原样循环与近似循环），每条每多生成 {LOOP_CHECK_EVERY} 个 token 判定一次，判定出循环时提前结束。这些回答照常"
+        "打分：思考模式没写完思考的按答错，非思考模式从截断处之前的文字中抽答案；是否本可以在之后答完无法判断。各表下列出提前结束的条数。\n"
     )
 
 
@@ -758,7 +783,7 @@ KNOWN_RUNS = {
 
 def audio_only(label: str) -> bool:
     """只评测语音、音视频的模型标签：语言模型为原版、只换 projector 的模型在识图、视频上与原始 Qwen3.5-2B 相同。"""
-    return label.startswith(PROJ_ONLY_PREFIX)
+    return label.startswith(CPT_PROJ_PREFIX)
 
 
 def model_name(label: str, group: str) -> tuple:
@@ -768,15 +793,21 @@ def model_name(label: str, group: str) -> tuple:
             return "原始 Qwen3.5-2B", "原始的 Qwen3.5-2B（语言模型与视觉塔都是原版；识图、视频的输入不经过 projector）"
         return (
             "#80 起点（原始语言模型 + 只训练 2,700 步的 projector）",
-            "原始 Qwen3.5-2B 的语言模型（冻结），加上以续写格式只训练 projector 2,700 步的检查点（#71 的 v2b-2b-cpt77-projector），"
-            "即 #80 放开语言模型时的起点",
+            "原始 Qwen3.5-2B 的语言模型（冻结），加上用续写格式从随机初始化只训练 projector 的检查点：峰值学习率 3e-3、预热 12,000 步，"
+            "在训练损失突降的临界点第 2,700 步停下（那时还在预热），即 #80 放开语言模型时的起点"
+            "（data/T71l/init/v2b-2b-cpt77-projector/checkpoint-0002700）",
         )
     run, _, step = label.partition("@")
-    if label.startswith(PROJ_ONLY_PREFIX):
+    if label.startswith(CPT_PROJ_PREFIX):
+        name = "只训练 projector 的整轮 2B（与 #80 同起点、同 projector 设置，语言模型始终冻结）"
+        if int(step) != CPT_PROJ_STEPS:
+            name += f"第 {int(step):,} 步"
         return (
-            f"只训练 projector 的整轮 2B（#61 v2b-2b 第 {int(step):,} 步，语言模型冻结）",
-            f"原始 Qwen3.5-2B 的语言模型（冻结，不换），projector 为 #61 用 v2b 训练清单只训练 projector 一整轮的第 {int(step):,} 步"
-            "（对话格式：用户回合为音频加指令 \"Transcribe the audio.\"，助手回合为转写）",
+            name,
+            "原始 Qwen3.5-2B 的语言模型（始终冻结），projector 从 #80 的起点（上面的 2,700 步检查点）出发，设置与 #80 相同："
+            f"续写格式，projector 学习率 1e-4、预热 1,000 步、余弦降到 0.1 倍，在 v2b 训练清单上训练一整轮（{CPT_PROJ_STEPS:,} 步），"
+            f"不加回放，取第 {int(step):,} 步（data/T72/v2b-2b-cpt77-projector-only-full）；与 #80 唯一的差别是语言模型不解冻。"
+            "它只学过续写格式；评测时语音问答照常用对话格式，与 #80 起点相同",
         )
     name, description = KNOWN_RUNS.get(run, (run, f"--runs-root 下 v2b-2b-cpt77-{run} 的运行"))
     name = f"{name}第 {int(step):,} 步" if name.endswith("）") else f"{name} 第 {int(step):,} 步"
@@ -808,11 +839,36 @@ def label_order(labels) -> list:
     return sorted(labels, key = lambda label: 0 if label == "ref" else 2 if audio_only(label = label) else 1)
 
 
+def loop_table(results: dict, rows: list, labels: list, names: list) -> str:
+    """各（评测集，模式）在各模型上生成中因循环提前结束的条数（格子为「条数 / 回答数」，MMBench 的回答数为 CircularEval
+    展开后的请求数；没有结果的为 —，结果中没有这一项的为「未检测」）。没有任何结果时为空。"""
+    lines = []
+    for name, mode in rows:
+        cells = []
+        for label in labels:
+            summary = results.get((label, name, mode))
+            if summary is None:
+                cells.append("—")
+            elif summary.get("loop_stopped") is None:
+                cells.append("未检测")
+            else:
+                cells.append(f"{summary['loop_stopped']} / {summary.get('responses', summary.get('n'))}")
+        if any(cell != "—" for cell in cells):
+            lines.append(f"| {name} | {MODE_NAME[mode]} | " + " | ".join(cells) + " |")
+    if not lines:
+        return ""
+    header = "| 评测集 | 模式 | " + " | ".join(names) + " |"
+    return "\n".join([header, "|" + " --- |" * (len(labels) + 2)] + lines) + "\n"
+
+
 def bench_table(results: dict, planned: set, group: str) -> tuple:
-    """一张表：每个（评测集，模式）一行，各模型一列（列名为 model_name 的名称），识图与视频另加模型卡一列。格子中为主指标；
-    计划中有、还没有结果的为 —，计划中没有的为「不评测」。返回 (文字, 分数)。"""
+    """一张表：每个（评测集，模式）一行，计划中的各模型一列（列名为 model_name 的名称），识图与视频另加模型卡一列。格子中为
+    主指标；计划中有、还没有结果的为 —，计划中没有的为「不评测」。表下另有生成中因循环提前结束的条数。计划中没有的模型
+    不列。返回 (文字, 分数)。"""
     vision = group == "vision"
     kinds = VISION_KINDS if vision else AUDIO_KINDS
+    planned_labels = {key[0] for key in planned}
+    results = {key: value for key, value in results.items() if key[0] in planned_labels}
     keys = set(planned) | set(results)
     rows = [
         (name, mode)
@@ -854,12 +910,16 @@ def bench_table(results: dict, planned: set, group: str) -> tuple:
     for label in labels:
         name, description = model_name(label = label, group = group)
         notes.append(f"- {name}（标签 {label}）：{description}。")
-    return "\n".join(lines) + "\n\n" + "\n".join(notes) + "\n", data
+    text = "\n".join(lines) + "\n\n" + "\n".join(notes) + "\n"
+    loops = loop_table(results = results, rows = rows, labels = labels, names = names)
+    if loops:
+        text += "\n生成中判定为循环而提前结束的条数（条数 / 回答数；是否本可以在之后答完无法判断）：\n\n" + loops
+    return text, data
 
 
 def summary_table(out_root: Path, plan: list) -> tuple:
-    """两张表：识图与视频（只测语音、音视频的标签不列），语音与音视频（表前注明原版 Qwen3.5-2B 不能接收音频）。行为计划中
-    的与结果目录中已有的（评测集，模式），列为对应的模型。"""
+    """两张表：识图与视频（只测语音、音视频的标签不列），语音与音视频（表前注明原版 Qwen3.5-2B 不能接收音频）。列为计划中的
+    模型（结果目录中其他模型的结果不列），行为这些模型在计划中的与已有结果的（评测集，模式）。"""
     results = collect_results(out_root = out_root)
     planned = set(plan)
     parts = [settings_text()]
@@ -870,7 +930,8 @@ def summary_table(out_root: Path, plan: list) -> tuple:
         data.update(scores)
     text, scores = bench_table(results = results, planned = planned, group = "audio")
     if text:
-        parts.append("## 语音与音视频\n\n原版 Qwen3.5-2B 不能接收音频。\n\n" + text)
+        parts.append("## 语音与音视频\n\n原版 Qwen3.5-2B 不能接收音频。各 projector 都用续写格式训练（音频标记后直接接转写和 <|endoftext|>，不套聊天"
+            "模板）；评测时语音问答照常用对话格式。\n\n" + text)
         data.update(scores)
     return "\n".join(parts), data
 
@@ -879,7 +940,7 @@ def write_summary(args, plan: list) -> None:
     table, data = summary_table(out_root = args.out_root, plan = plan)
     Path(args.out_root).mkdir(parents = True, exist_ok = True)
     (Path(args.out_root) / "summary.md").write_text(data = "# 多模态评测汇总（任务 #72）\n\n" + table, encoding = "utf-8")
-    labels = label_order(labels = [label for label, _, _ in plan] + [key[0] for key in collect_results(out_root = args.out_root)])
+    labels = label_order(labels = [label for label, _, _ in plan])
     models = {}
     for group in ("vision", "audio"):
         shown = [label for label in labels if group == "audio" or not audio_only(label = label)]
@@ -900,7 +961,7 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
         "--plan",
         default = REPO / "pipeline" / "eval" / "mm_plan.json",
         type = Path,
-        help = "计划文件：{模型标签: {评测集: [模式]}}（模型标签：ref、<运行>@<步数>、proj-only-2b@<步数>；模式：nothink、think）",
+        help = "计划文件：{模型标签: {评测集: [模式]}}（模型标签：ref、<运行>@<步数>、cpt-proj-2b@<步数>；模式：nothink、think）",
     )
     parser.add_argument("--models", default = "", help = "只做计划中的这些模型（逗号分隔，默认全部）")
     parser.add_argument("--benches", default = "", help = "只做计划中的这些评测集（逗号分隔，默认全部）：" + ",".join(BENCHES))
@@ -908,10 +969,10 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
     parser.add_argument("--model-dir", default = REPO / "qwen3.5-2b-mllm", type = Path, help = "融合模型目录")
     parser.add_argument("--runs-root", default = Path("/mnt/f/models/qwen3.5-asr/c71-runs"), type = Path)
     parser.add_argument(
-        "--proj-only-root",
-        default = work / "data" / "T61" / "v2b-2b",
+        "--cpt-proj-root",
+        default = work / "data" / "T72" / "v2b-2b-cpt77-projector-only-full",
         type = Path,
-        help = "proj-only-2b@<步数> 的检查点目录（#61 只训练 projector 的整轮 2B）",
+        help = "cpt-proj-2b@<步数> 的检查点目录（只训练 projector 的整轮 2B：与 #80 同起点、同 projector 设置，语言模型始终冻结）",
     )
     parser.add_argument("--ref-projector", default = work / "data" / "T71l" / "init" / "v2b-2b-cpt77-projector" / "checkpoint-0002700" / "projector.safetensors", type = Path)
     parser.add_argument("--data-root", default = Path("/mnt/f/models/qwen3.5-asr/dataset/eval"), type = Path, help = "评测集镜像目录（只读）")
@@ -933,6 +994,12 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
     parser.add_argument("--max-inflight-video", default = 24, type = int, help = "视频请求同时交给 vLLM 的条数（每条的像素张量在内存中约 0.6 GB）")
     parser.add_argument("--max-inflight-audio", default = 128, type = int)
     parser.add_argument("--max-inflight-av", default = 16, type = int)
+    parser.add_argument(
+        "--loop-check-every",
+        default = LOOP_CHECK_EVERY,
+        type = int,
+        help = "生成中每多生成这么多 token 判定一次循环，判定出时提前结束（pipeline/eval/loop_stop.py）；0 为不检测",
+    )
     parser.add_argument("--workers", default = 12, type = int, help = "准备数据的进程数")
     parser.add_argument("--limit", default = None, type = int, help = "每个评测集只做前这么多条请求（冒烟测试）")
     parser.add_argument("--check", default = 0, type = int, help = "大于 0 时只做 vLLM 与 transformers 的核对（每个评测集前这么多条）")
@@ -1090,6 +1157,12 @@ def main(argv: list | None = None) -> int:
         return 128 + stop.signum
 
 
+def missing_files(model: dict) -> list:
+    """模型要用的检查点文件中不存在的（projector，以及要替换时的语言模型）。"""
+    paths = [model["projector"], model["language_model"]]
+    return [Path(path) for path in paths if path is not None and not Path(path).exists()]
+
+
 def run_all(args, plan: list, items: list, limit: int | None, process, log) -> int:
     def on_signal(signum, frame):
         raise Stop(signum = signum)
@@ -1099,9 +1172,17 @@ def run_all(args, plan: list, items: list, limit: int | None, process, log) -> i
     prompter = Prompter(model_dir = args.model_dir)
     labels = list(dict.fromkeys(label for label, _, _ in items))
     models = {label: resolve_model(label = label, args = args) for label in labels}
+    failures = []
+    for label in labels:
+        missing = missing_files(model = models[label])
+        if missing:
+            skipped = [item for item in items if item[0] == label]
+            log(f"{label} 的检查点文件不存在：{'、'.join(str(path) for path in missing)}；跳过它的 {len(skipped)} 项，其他模型照常做")
+            failures += [(label, f"{name}@{mode}", f"检查点文件不存在：{missing[0]}") for _, name, mode in skipped]
+            items = [item for item in items if item[0] != label]
+            del models[label]
     # 启动时已经存在的导出目录可能是另一个同时运行的驱动程序在用（例如正式评测旁的冒烟测试），结束时只删除本次新导出的
     existing = {label for label, model in models.items() if Path(model["export"]).exists()}
-    failures = []
     # 评测集在外层：每个评测集把计划中的（模型，模式）都做完再做下一个，做完一个评测集就能比较
     pending = list(dict.fromkeys(name for _, name, _ in items))
     while pending:
