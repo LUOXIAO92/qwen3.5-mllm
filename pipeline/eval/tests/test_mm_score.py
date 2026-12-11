@@ -11,7 +11,7 @@
 - CapTest：各评测集的生成上限（官方的值或模型卡建议的 81,920）。
 - RedoTest：--redo 的另存目录名、整个目录改名、已是现在设置时跳过、另存目录已存在时报错。
 - MMMUFinalTest：MMMU 的「结尾答案优先」准确率。
-- LocalTest：每类评测的多模态数量上限、请求种子与题目顺序无关、首步 logits 的比较、汇总表（生成上限说明、MMMU 第二行）与模型卡列、模型标签的检查点路径、
+- LocalTest：每类评测的多模态数量上限、请求种子与题目顺序无关、首步 logits 的比较、汇总表（识图与视频、语音与音视频两张，各列模型的名称与说明，生成上限说明、MMMU 第二行，汇总时加上已有结果的模型与评测集）与模型卡列、模型标签的检查点路径（含只训练 projector 的 proj-only-2b@<步数>，它不评测识图、视频）、
   准备状态的判断与演习计划的顺序（评测集在外层）、
   vLLM 插件的入口点文件与容器的 PYTHONPATH。
 """
@@ -273,12 +273,34 @@ class LocalTest(unittest.TestCase):
             (out / "ref" / "mmmu" / "summary.json").write_text(json.dumps({"score": 60.1, "max_tokens": 81920, "final_first_acc": 66.0}))
             (out / "ref" / "mmmu.cap16384").mkdir(parents = True)
             (out / "ref" / "mmmu.cap16384" / "summary.json").write_text(json.dumps({"score": 50.0, "max_tokens": 16384}))
-            table, data = mm_local.summary_table(out_root = out, labels = ["ref", "run@1"], benches = ["mmmu", "mmau", "vb_mmsu"])
-            self.assertIn("| mmmu | acc（validation）；生成上限 81,920（模型卡建议） | 60.1 | — | 64.2 / 64.2 |", table)
-            self.assertIn("| mmmu（结尾答案） | acc（选择题先取回答结尾明确写出的答案，找不到时用官方规则；开放题同官方） | 66.0 | — |  |", table)
-            self.assertIn("| mmau | acc（string_match）；生成上限 81,920（模型卡建议） | — | — |  |", table)
-            self.assertIn("| vb_mmsu | acc；生成上限 2,048（官方） | — | — |  |", table)
-            self.assertEqual(data, {"mmmu": {"ref": 60.1}, "mmmu:final_first_acc": {"ref": 66.0}})
+            (out / "proj-only-2b@317483" / "mmau").mkdir(parents = True)
+            (out / "proj-only-2b@317483" / "mmau" / "summary.json").write_text(json.dumps({"score": 30.5, "max_tokens": 81920}))
+            labels = ["ref", "run@1", "proj-only-2b@317483"]
+            table, data = mm_local.summary_table(out_root = out, labels = labels, benches = ["mmmu", "mmau", "vb_mmsu"])
+            vision, audio = table.split("## 语音与音视频")
+            # 识图与视频：ref 为原始 Qwen3.5-2B，只训练 projector 的模型不列
+            self.assertIn("| 评测集 | 主指标 | 原始 Qwen3.5-2B | run第 1 步 | 模型卡（思考 / 非思考） |", vision)
+            self.assertIn("| mmmu | acc（validation）；生成上限 81,920（模型卡建议） | 60.1 | — | 64.2 / 64.2 |", vision)
+            self.assertIn("| mmmu（结尾答案） | acc（选择题先取回答结尾明确写出的答案，找不到时用官方规则；开放题同官方） | 66.0 | — |  |", vision)
+            self.assertIn("- 原始 Qwen3.5-2B（标签 ref）：", vision)
+            self.assertNotIn("proj-only", vision)
+            # 语音与音视频：表前注明原版不能接收音频，ref 为 #80 起点
+            self.assertTrue(audio.lstrip().startswith("原版 Qwen3.5-2B 不能接收音频。"))
+            header = "| 评测集 | 主指标 | #80 起点（原始语言模型 + 只训练 2,700 步的 projector） | run第 1 步 | " \
+                "只训练 projector 的整轮 2B（#61 v2b-2b 第 317,483 步，语言模型冻结） |"
+            self.assertIn(header, audio)
+            self.assertIn("| mmau | acc（string_match）；生成上限 81,920（模型卡建议） | — | — | 30.5 |", audio)
+            self.assertIn("| vb_mmsu | acc；生成上限 2,048（官方） | — | — | — |", audio)
+            self.assertIn("（标签 proj-only-2b@317483）：", audio)
+            self.assertNotIn("原始 Qwen3.5-2B（标签 ref）", audio)
+            self.assertEqual(
+                data,
+                {"mmmu": {"ref": 60.1}, "mmmu:final_first_acc": {"ref": 66.0}, "mmau": {"proj-only-2b@317483": 30.5}},
+            )
+            # 汇总时加上结果目录中已有的模型与评测集，另存的 mmmu.cap16384 不读
+            labels, benches = mm_local.discovered(out_root = out, labels = ["ref"], benches = ["mmau"])
+            self.assertEqual(labels, ["ref", "proj-only-2b@317483"])
+            self.assertEqual(benches, ["mmmu", "mmau"])
             # 两个模型的结果所用上限不同时逐个写出，旧的上限注明
             (out / "run@1" / "mmmu").mkdir(parents = True)
             (out / "run@1" / "mmmu" / "summary.json").write_text(json.dumps({"score": 40.0, "max_tokens": 16384}))
@@ -286,7 +308,18 @@ class LocalTest(unittest.TestCase):
             self.assertIn("生成上限 ref 81,920（模型卡建议），run@1 16,384（旧上限）", table)
 
     def test_resolve_model(self):
-        args = SimpleNamespace(tmp_root = Path("/t"), ref_projector = Path("/p.safetensors"), runs_root = Path("/runs"))
+        args = SimpleNamespace(
+            tmp_root = Path("/t"),
+            ref_projector = Path("/p.safetensors"),
+            runs_root = Path("/runs"),
+            proj_only_root = Path("/T61/v2b-2b"),
+        )
+        proj = mm_local.resolve_model(label = "proj-only-2b@317483", args = args)
+        self.assertIsNone(proj["language_model"])
+        self.assertEqual(proj["projector"], Path("/T61/v2b-2b/checkpoint-0317483/projector.safetensors"))
+        self.assertEqual(proj["export"], Path("/t/vllm-full/proj-only-2b-317483"))
+        self.assertTrue(mm_local.audio_only(label = "proj-only-2b@317483"))
+        self.assertFalse(mm_local.audio_only(label = "ref"))
         ref = mm_local.resolve_model(label = "ref", args = args)
         self.assertIsNone(ref["language_model"])
         run = mm_local.resolve_model(label = "c-frmix-kl32tail-lr1e-6-full@317483", args = args)
@@ -310,6 +343,9 @@ class LocalTest(unittest.TestCase):
             text = mm_local.plan_text(args = args, labels = ["ref", "run@1"], benches = ["mmau", "mmar"])
             rows = [line.split() for line in text.splitlines()[1:5]]
             self.assertEqual([(row[0], row[1]) for row in rows], [("ref", "mmau"), ("run@1", "mmau"), ("ref", "mmar"), ("run@1", "mmar")])
+            plan = mm_local.plan_text(args = args, labels = ["proj-only-2b@317483"], benches = ["mmmu", "mmau"])
+            self.assertIn("不评测（只测语音、音视频）", plan.splitlines()[1])
+            self.assertIn("约 4 分钟", plan.splitlines()[2])
             self.assertIn("已完成", text.splitlines()[1])
             self.assertIn("只准备了前 12 题", text)
             args.skip_prepare = False

@@ -20,7 +20,10 @@
 predictions.jsonl（逐条：题号、答案、回答原文、抽出的答案、是否答对）、run.log。
 
 模型标签：ref 为参考模型（融合模型自带的原始语言模型，projector 用只训练 projector 时第 2,700 步的检查点）；<运行>@<步数>
-为 --runs-root/v2b-2b-cpt77-<运行>/checkpoint-<7 位步数>/ 中的 language_model.safetensors 与 projector.safetensors。
+为 --runs-root/v2b-2b-cpt77-<运行>/checkpoint-<7 位步数>/ 中的 language_model.safetensors 与 projector.safetensors；
+proj-only-2b@<步数> 为只训练 projector 的整轮 2B（#61，--proj-only-root/checkpoint-<7 位步数>/projector.safetensors，
+语言模型为原版），只评测语音、音视频（识图、视频不经过 projector，与原始 Qwen3.5-2B 相同，跳过）。汇总表分识图与视频、
+语音与音视频两张，列名写明各标签是什么模型（原版 Qwen3.5-2B 不能接收音频，ref 在两张表中名称不同），见 model_name。
 
 --check K：对每个评测集取前 K 条，同一份提示与媒体分别用 vLLM（贪心、首步 logits）与 transformers（融合模型自己的
 forward / generate，pipeline/eval/mm_hf.py，贪心、首步 logits）生成，比较展开后的提示 token、首步 logits 最大的 5 个 token
@@ -53,6 +56,8 @@ from pipeline.eval.gpqa_vllm import Stop
 from pipeline.eval.mm_bench import BENCHES, CARD, SAMPLING, SEED
 
 REPO = Path(__file__).resolve().parents[2]
+# 只训练 projector 的整轮 2B（#61 v2b-2b）的模型标签前缀：proj-only-2b@<步数>
+PROJ_ONLY_PREFIX = "proj-only-2b@"
 BUSY_POLL_SECONDS = 300
 RELEASE_WAIT_SECONDS = 180
 PREP_RANK = {"belebele": -1, "videomme": 1, "dailyomni": 2, "worldsense": 3}
@@ -110,13 +115,16 @@ def request_seed(rid: str) -> int:
 
 
 def resolve_model(label: str, args) -> dict:
-    """模型标签对应的 projector、language_model（参考模型为 None）与导出目录。"""
+    """模型标签对应的 projector、language_model（语言模型为原版时为 None）与导出目录。"""
     export = Path(args.tmp_root) / "vllm-full" / label.replace("@", "-")
     if label == "ref":
         return {"label": label, "projector": Path(args.ref_projector), "language_model": None, "export": export}
     run, _, step = label.partition("@")
     if not step:
-        raise ValueError(f"模型标签 {label} 不是 ref 或 <运行>@<步数>")
+        raise ValueError(f"模型标签 {label} 不是 ref、{PROJ_ONLY_PREFIX}<步数> 或 <运行>@<步数>")
+    if label.startswith(PROJ_ONLY_PREFIX):
+        projector = Path(args.proj_only_root) / f"checkpoint-{int(step):07d}" / "projector.safetensors"
+        return {"label": label, "projector": projector, "language_model": None, "export": export}
     checkpoint = Path(args.runs_root) / f"v2b-2b-cpt77-{run}" / f"checkpoint-{int(step):07d}"
     return {
         "label": label,
@@ -683,9 +691,55 @@ def cap_note(name: str, summaries: dict) -> str:
     return "生成上限 " + "，".join(f"{label} {text(value = value)}" for label, value in caps.items())
 
 
-def summary_table(out_root: Path, labels: list, benches: list) -> tuple:
-    header = "| 评测集 | 主指标 | " + " | ".join(labels) + " | 模型卡（思考 / 非思考） |"
-    lines = [header, "|" + " --- |" * (len(labels) + 3)]
+# 汇总表分两张：识图与视频（输入不经过 projector）、语音与音视频。原版 Qwen3.5-2B 不能接收音频，ref 在两张表中是不同的
+# 模型，名称分开写清楚；标签名与目录名不变。
+VISION_KINDS = ("image", "video")
+AUDIO_KINDS = ("audio", "av")
+# 已知运行的说明：运行名 → (名称, 说明)
+KNOWN_RUNS = {
+    "c-frmix-kl32tail-lr1e-6-full": (
+        "#80（c-frmix 回放，语言模型峰值学习率 1e-6）",
+        "从 #80 起点出发放开语言模型，混入 c-frmix 回放（KL损失（top-32，replay）加尾部项），语言模型峰值学习率 1e-6，"
+        "在 v2b 训练清单上训练一整轮（317,483 步）",
+    ),
+}
+
+
+def audio_only(label: str) -> bool:
+    """只评测语音、音视频的模型标签：语言模型为原版、只换 projector 的模型在识图、视频上与原始 Qwen3.5-2B 相同。"""
+    return label.startswith(PROJ_ONLY_PREFIX)
+
+
+def model_name(label: str, group: str) -> tuple:
+    """(汇总表中的名称, 表下的说明)。group 为 vision（识图、视频）或 audio（语音、音视频）。"""
+    if label == "ref":
+        if group == "vision":
+            return "原始 Qwen3.5-2B", "原始的 Qwen3.5-2B（语言模型与视觉塔都是原版；识图、视频的输入不经过 projector）"
+        return (
+            "#80 起点（原始语言模型 + 只训练 2,700 步的 projector）",
+            "原始 Qwen3.5-2B 的语言模型（冻结），加上以续写格式只训练 projector 2,700 步的检查点（#71 的 v2b-2b-cpt77-projector），"
+            "即 #80 放开语言模型时的起点",
+        )
+    run, _, step = label.partition("@")
+    if label.startswith(PROJ_ONLY_PREFIX):
+        return (
+            f"只训练 projector 的整轮 2B（#61 v2b-2b 第 {int(step):,} 步，语言模型冻结）",
+            f"原始 Qwen3.5-2B 的语言模型（冻结，不换），projector 为 #61 用 v2b 训练清单只训练 projector 一整轮的第 {int(step):,} 步"
+            "（对话格式：用户回合为音频加指令 \"Transcribe the audio.\"，助手回合为转写）",
+        )
+    name, description = KNOWN_RUNS.get(run, (run, f"--runs-root 下 v2b-2b-cpt77-{run} 的检查点"))
+    name = f"{name}第 {int(step):,} 步"
+    if group == "vision":
+        return name, f"{description}，取第 {int(step):,} 步的检查点；语言模型换成该检查点（识图、视频的输入不经过 projector）"
+    return name, f"{description}，取第 {int(step):,} 步的检查点；语言模型与 projector 都换成该检查点"
+
+
+def bench_table(out_root: Path, labels: list, benches: list, group: str) -> tuple:
+    """一张表：每个评测集一行，各模型一列（列名为 model_name 的名称），识图与视频另加模型卡一列；返回 (文字, 分数)。"""
+    vision = group == "vision"
+    names = [model_name(label = label, group = group)[0] for label in labels]
+    header = "| 评测集 | 主指标 | " + " | ".join(names) + " |" + (" 模型卡（思考 / 非思考） |" if vision else "")
+    lines = [header, "|" + " --- |" * (len(labels) + 2 + (1 if vision else 0))]
     data = {}
     for name in benches:
         summaries = {}
@@ -704,7 +758,7 @@ def summary_table(out_root: Path, labels: list, benches: list) -> tuple:
         card = CARD.get(name)
         card_text = "" if card is None else f"{card['thinking']} / {card['nothink'] if card['nothink'] is not None else '--'}"
         metric = f"{METRIC.get(name, 'acc')}；{cap_note(name = name, summaries = summaries)}"
-        lines.append(f"| {name} | {metric} | " + " | ".join(cells) + f" | {card_text} |")
+        lines.append(f"| {name} | {metric} | " + " | ".join(cells) + " |" + (f" {card_text} |" if vision else ""))
         for key, row_name, row_metric in EXTRA_ROWS.get(name, []):
             if any(key in summary for summary in summaries.values()):
                 values = [summaries[label].get(key) if label in summaries else None for label in labels]
@@ -712,15 +766,64 @@ def summary_table(out_root: Path, labels: list, benches: list) -> tuple:
                     if value is not None:
                         data.setdefault(f"{name}:{key}", {})[label] = value
                 cells = ["—" if value is None else f"{value}" for value in values]
-                lines.append(f"| {row_name} | {row_metric} | " + " | ".join(cells) + " |  |")
-    return "\n".join(lines) + "\n", data
+                lines.append(f"| {row_name} | {row_metric} | " + " | ".join(cells) + " |" + ("  |" if vision else ""))
+    notes = []
+    for label in labels:
+        name, description = model_name(label = label, group = group)
+        notes.append(f"- {name}（标签 {label}）：{description}。")
+    return "\n".join(lines) + "\n\n" + "\n".join(notes) + "\n", data
+
+
+def summary_table(out_root: Path, labels: list, benches: list) -> tuple:
+    """两张表：识图与视频（只测语音、音视频的标签不列），语音与音视频（表前注明原版 Qwen3.5-2B 不能接收音频）。"""
+    parts = []
+    data = {}
+    vision = [name for name in benches if BENCHES[name].kind in VISION_KINDS]
+    audio = [name for name in benches if BENCHES[name].kind in AUDIO_KINDS]
+    if vision:
+        vision_labels = [label for label in labels if not audio_only(label = label)]
+        text, scores = bench_table(out_root = out_root, labels = vision_labels, benches = vision, group = "vision")
+        parts.append("## 识图与视频\n\n" + text)
+        data.update(scores)
+    if audio:
+        text, scores = bench_table(out_root = out_root, labels = labels, benches = audio, group = "audio")
+        parts.append("## 语音与音视频\n\n原版 Qwen3.5-2B 不能接收音频。\n\n" + text)
+        data.update(scores)
+    return "\n".join(parts), data
+
+
+def discovered(out_root: Path, labels: list, benches: list) -> tuple:
+    """汇总用的模型与评测集：本次指定的，加上结果目录中已有 <标签>/<评测集>/summary.json 的（另存的 <评测集>.cap<上限>
+    目录不读）。模型按本次指定的顺序，其余按名称；评测集按 BENCHES 的顺序。"""
+    found_labels = []
+    found_benches = set()
+    root = Path(out_root)
+    if root.exists():
+        for directory in sorted(root.iterdir()):
+            if not directory.is_dir():
+                continue
+            names = [name for name in BENCHES if (directory / name / "summary.json").exists()]
+            if names:
+                found_labels.append(directory.name)
+                found_benches.update(names)
+    all_labels = list(labels) + [label for label in found_labels if label not in labels]
+    all_benches = [name for name in BENCHES if name in benches or name in found_benches]
+    return all_labels, all_benches
 
 
 def write_summary(args, labels: list, benches: list) -> None:
+    labels, benches = discovered(out_root = args.out_root, labels = labels, benches = benches)
     table, data = summary_table(out_root = args.out_root, labels = labels, benches = benches)
     Path(args.out_root).mkdir(parents = True, exist_ok = True)
     (Path(args.out_root) / "summary.md").write_text(data = "# 多模态评测汇总（任务 #72）\n\n" + table, encoding = "utf-8")
-    write_json(path = Path(args.out_root) / "summary.json", data = {"labels": labels, "benches": benches, "scores": data, "card": CARD})
+    models = {}
+    for group in ("vision", "audio"):
+        shown = [label for label in labels if group == "audio" or not audio_only(label = label)]
+        models[group] = {label: model_name(label = label, group = group)[0] for label in shown}
+    write_json(
+        path = Path(args.out_root) / "summary.json",
+        data = {"labels": labels, "benches": benches, "models": models, "scores": data, "card": CARD},
+    )
 
 
 # ---------------------------------------------------------------- 入口
@@ -729,10 +832,16 @@ def write_summary(args, labels: list, benches: list) -> None:
 def parse_args(argv: list | None = None) -> argparse.Namespace:
     work = Path(os.environ.get("WORK_DIR", "/home/luoxiao/workspace/qwen3.5-asr-work"))
     parser = argparse.ArgumentParser(description = __doc__, formatter_class = argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--models", required = True, help = "逗号分隔的模型标签：ref、<运行>@<步数>")
+    parser.add_argument("--models", required = True, help = "逗号分隔的模型标签：ref、<运行>@<步数>、proj-only-2b@<步数>")
     parser.add_argument("--benches", default = ",".join(mm_bench.DEFAULT_ORDER), help = "逗号分隔：" + ",".join(BENCHES))
     parser.add_argument("--model-dir", default = REPO / "qwen3.5-2b-mllm", type = Path, help = "融合模型目录")
     parser.add_argument("--runs-root", default = Path("/mnt/f/models/qwen3.5-asr/c71-runs"), type = Path)
+    parser.add_argument(
+        "--proj-only-root",
+        default = work / "data" / "T61" / "v2b-2b",
+        type = Path,
+        help = "proj-only-2b@<步数> 的检查点目录（#61 只训练 projector 的整轮 2B）",
+    )
     parser.add_argument("--ref-projector", default = work / "data" / "T71l" / "init" / "v2b-2b-cpt77-projector" / "checkpoint-0002700" / "projector.safetensors", type = Path)
     parser.add_argument("--data-root", default = Path("/mnt/f/models/qwen3.5-asr/dataset/eval"), type = Path, help = "评测集镜像目录（只读）")
     parser.add_argument("--prep-root", default = Path("/mnt/virtualDisk/tmp/T72/prep"), type = Path)
@@ -819,6 +928,9 @@ def plan_text(args, labels: list, benches: list) -> str:
     total = 0
     for name in benches:
         for label in labels:
+            if audio_only(label = label) and BENCHES[name].kind in VISION_KINDS:
+                lines.append(f"  {label:<40} {name:<16} {BENCHES[name].kind:<6} 不评测（只测语音、音视频）")
+                continue
             out_dir = Path(args.out_root) / label / name
             done = (out_dir / "summary.json").exists()
             if done and getattr(args, "redo", False):
@@ -952,6 +1064,9 @@ def run_all(args, labels: list, benches: list, limit: int | None, process, log) 
         for label in labels:
             model = models[label]
             out_dir = Path(args.out_root) / label / name
+            if audio_only(label = label) and BENCHES[name].kind in VISION_KINDS:
+                log(f"{label} {name}：只训练 projector 的模型只评测语音、音视频，跳过")
+                continue
             if args.redo:
                 move_for_redo(out_dir = out_dir, name = name, limit = limit, log = log)
             marker = out_dir / ("check.json" if args.check else "summary.json")

@@ -205,12 +205,15 @@ WORK_DIR=<工作目录> nohup setsid <工作目录>/envs/mllm-eval/bin/python -m
     --models ref,c-frmix-kl32tail-lr1e-6-full@317483 >> <工作目录>/data/T72/logs/run_mm.log 2>&1 < /dev/null &
 ```
 
-生成上限（`mm_bench.py` 中各评测集的 `max_tokens`）的原则：评测集作者自己发布的推理代码设了上限的用官方的值（VoiceBench 2,048，Daily-Omni 按 Qwen3-Omni 的 2,560；OCRBench 官方为 100，沿用更宽的 1,024），没有设的一律用 Qwen3.5-2B 模型卡对复杂基准建议的最大输出长度 81,920，各评测集的核对记在 `BENCHES` 前的注释里。汇总表的指标说明写出每项结果所用的上限与来源。改了上限之后用 `--redo` 整项重跑：已有结果的上限或题数范围与现在的设置不同时，先把整个结果目录改名另存为 `<评测集>.cap<旧上限>`（汇总时不读，同名目录已存在时报错退出），再照常评测；重跑中断后再运行同一条命令只做剩下的项目。MMMU 的汇总另列「结尾答案优先」的准确率：官方的 parse_multi_choice_response 只要在推理中见到带括号的选项字母，就忽略结尾写明的答案，这一项先取回答结尾明确写出的答案（`mm_score.final_answer_letter`），找不到时再用官方规则，主指标仍为官方抽取。
+生成上限（`mm_bench.py` 中各评测集的 `max_tokens`）的原则：评测集作者自己发布的推理代码设了上限的用官方的值（VoiceBench 2,048，Daily-Omni 按 Qwen3-Omni 的 2,560；OCRBench 官方为 100，沿用更宽的 1,024），没有设的一律用 Qwen3.5-2B 模型卡对复杂基准建议的最大输出长度 81,920，各评测集的核对记在 `BENCHES` 前的注释里。汇总表的指标说明写出每项结果所用的上限与来源。汇总表分「识图与视频」「语音与音视频」两张，列名写明各标签是什么模型，表下逐个说明：原版 Qwen3.5-2B 不能接收音频，识图、视频的输入不经过 projector，所以 `ref` 在识图与视频一表中是原始 Qwen3.5-2B，在语音与音视频一表中是 #80 的起点（原始语言模型加只训练 2,700 步的 projector）。`proj-only-2b@<步数>` 为 #61 只训练 projector 的整轮 2B（`data/T61/v2b-2b` 的 projector，语言模型为原版），只评测语音、音视频。汇总时除了本次指定的模型与评测集，结果目录中已有结果的也一并列出。改了上限之后用 `--redo` 整项重跑：已有结果的上限或题数范围与现在的设置不同时，先把整个结果目录改名另存为 `<评测集>.cap<旧上限>`（汇总时不读，同名目录已存在时报错退出），再照常评测；重跑中断后再运行同一条命令只做剩下的项目。MMMU 的汇总另列「结尾答案优先」的准确率：官方的 parse_multi_choice_response 只要在推理中见到带括号的选项字母，就忽略结尾写明的答案，这一项先取回答结尾明确写出的答案（`mm_score.final_answer_letter`），找不到时再用官方规则，主指标仍为官方抽取。
 
 ```bash
 WORK_DIR=<工作目录> nohup setsid <工作目录>/envs/mllm-eval/bin/python -m pipeline.eval.mm_local \
-    --models ref,c-frmix-kl32tail-lr1e-6-full@317483 --benches mmmu,mathvista,videomme --redo \
+    --models ref,c-frmix-kl32tail-lr1e-6-full@317483 --benches mmmu,mathvista,videomme,mmsu --redo \
     >> <工作目录>/data/T72/logs/redo.log 2>&1 < /dev/null &
+WORK_DIR=<工作目录> nohup setsid <工作目录>/envs/mllm-eval/bin/python -m pipeline.eval.mm_local --models proj-only-2b@317483 \
+    --benches mmau,mmar,mmsu,vb_openbookqa,vb_mmsu,vb_ifeval,belebele,dailyomni,worldsense \
+    >> <工作目录>/data/T72/logs/proj_only.log 2>&1 < /dev/null &
 ```
 
 ## 8. 在 Google Colab 上训练
