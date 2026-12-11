@@ -233,8 +233,12 @@ def run_mm_job(
     log,
     image: str = IMAGE,
     keep_job: bool = False,
+    llm_bridge: dict | None = None,
 ) -> tuple:
     """写任务目录，在容器中运行 mm_vllm_worker，读回结果。返回 (results {index: 行}, engine.json 的内容)。
+
+    llm_bridge（可选）：LLM 重复判定的连接设置 {base_url, model, api_key, reasoning_effort, workers}；给出时容器运行期间在
+    宿主机上转发判定请求（pipeline/eval/llm_repeat.Bridge）。这些设置不写进任务目录，API key 不进容器。
 
     收到 SIGTERM / SIGINT 时抛出 gpqa_vllm.Stop（容器已结束）；成功且没有 keep_job 时删除任务目录。
     """
@@ -262,7 +266,23 @@ def run_mm_job(
             mounts = mounts,
         )
         log(f"启动生成程序（容器 {name}），{len(requests)} 条请求")
-        code = gpqa_vllm.run_worker(command = command, name = name, log = log)
+        bridge = None
+        if llm_bridge is not None:
+            from pipeline.eval.llm_repeat import Bridge, Checker
+
+            checker = Checker(
+                base_url = llm_bridge["base_url"],
+                model = llm_bridge["model"],
+                api_key = llm_bridge.get("api_key"),
+                reasoning_effort = llm_bridge.get("reasoning_effort"),
+            )
+            bridge = Bridge(checker = checker, llm_dir = Path(job_dir) / "llm", workers = int(llm_bridge.get("workers", 8)), log = log)
+            bridge.start()
+        try:
+            code = gpqa_vllm.run_worker(command = command, name = name, log = log)
+        finally:
+            if bridge is not None:
+                bridge.stop()
         if code != 0:
             raise RuntimeError(f"生成程序退出码 {code}，任务目录 {job_dir} 保留")
         results, engine = read_results(job_dir = job_dir, indices = [request["index"] for request in requests])
