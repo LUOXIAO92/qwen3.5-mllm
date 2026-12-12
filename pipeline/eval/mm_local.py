@@ -378,6 +378,7 @@ def run_vllm(args, model: dict, bench, requests: list, prompter: Prompter, job_d
             "api_key": args.llm_api_key or (os.environ.get(args.llm_api_key_env) if args.llm_api_key_env else None),
             "reasoning_effort": args.llm_reasoning_effort,
             "workers": args.llm_workers,
+            "prompt_version": llm_prompt_version(args = args),
         }
     if check:
         settings.update(max_logprobs = 5, logprobs_mode = "raw_logits", logprob_steps = 1)
@@ -571,7 +572,12 @@ def evaluate(args, model: dict, name: str, mode: str, prompter: Prompter, log) -
         "loop_stopped_near": sum(1 for record in records if record.get("loop_kind") == "near"),
         "loop_stopped_llm": sum(1 for record in records if record.get("loop_kind") == "llm"),
         "llm_repeat": (
-            {"start": args.llm_start, "every": args.llm_every, **((engine.get("loop_check") or {}).get("llm") or {})}
+            {
+                "start": args.llm_start,
+                "every": args.llm_every,
+                "prompt_version": llm_prompt_version(args = args),
+                **((engine.get("loop_check") or {}).get("llm") or {}),
+            }
             if args.llm_repeat_detection else None
         ),
         "mean_new_tokens": round(number = sum(tokens) / max(len(tokens), 1), ndigits = 1),
@@ -802,15 +808,25 @@ def settings_text(results: dict | None = None) -> str:
     )
 
 
+def llm_prompt_version(args) -> int:
+    """本次运行所用的判定提示词版本（没有指定时用 llm_repeat.PROMPT_VERSION）。"""
+    from pipeline.eval.llm_repeat import PROMPT_VERSION
+
+    return int(args.llm_prompt_version) if args.llm_prompt_version is not None else PROMPT_VERSION
+
+
 def llm_repeat_text(results: dict | None) -> str:
     """用了 LLM 重复判定的项目：判定点与停下的条数说明（不写判定模型与服务的名字）。"""
     used = [summary for summary in (results or {}).values() if summary.get("llm_repeat")]
     if not used:
         return ""
     first = used[0]["llm_repeat"]
+    # 12-12 之前的结果没有记版本，用的都是第 1 版
+    versions = sorted({int(summary["llm_repeat"].get("prompt_version") or 1) for summary in used})
     return (
         f"\n另加 LLM 重复判定（{len(used)} 项启用；之前做完的项目没有）：回答生成到 {first['start']:,} 个 token 起，每多 {first['every']:,} 个 token "
-        "把已生成的全文交给一个外部 LLM，只回答 is_repeating: yes / no，yes 时中止（记为循环，表下的「LLM」）；判定失败时继续生成。\n"
+        "把已生成的全文交给一个外部 LLM，只回答 is_repeating: yes / no，yes 时中止（记为循环，表下的「LLM」）；判定失败时继续生成。"
+        f"判定提示词的版本：{'、'.join(f'第 {version} 版' for version in versions)}（第 2 版另把退化成无意义输出的回答也算作重复）。\n"
     )
 
 
@@ -1084,6 +1100,12 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--llm-model", default = None, help = "判定模型名")
     parser.add_argument("--llm-reasoning-effort", default = None, help = "给判定模型的 reasoning_effort（可选，不给就不传）")
+    parser.add_argument(
+        "--llm-prompt-version",
+        default = None,
+        type = int,
+        help = "判定所用 system 提示词的版本（见 pipeline/eval/llm_repeat.py 的 SYSTEM_PROMPTS；默认为其中的 PROMPT_VERSION）",
+    )
     parser.add_argument("--llm-start", default = 32768, type = int, help = "第一次判定时已生成的 token 数")
     parser.add_argument("--llm-every", default = 16384, type = int, help = "之后每多生成这么多 token 再判定一次")
     parser.add_argument("--llm-workers", default = 8, type = int, help = "宿主机上同时进行的判定请求数")

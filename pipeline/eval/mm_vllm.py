@@ -275,6 +275,7 @@ def run_mm_job(
                 model = llm_bridge["model"],
                 api_key = llm_bridge.get("api_key"),
                 reasoning_effort = llm_bridge.get("reasoning_effort"),
+                **({"prompt_version": llm_bridge["prompt_version"]} if llm_bridge.get("prompt_version") is not None else {}),
             )
             bridge = Bridge(checker = checker, llm_dir = Path(job_dir) / "llm", workers = int(llm_bridge.get("workers", 8)), log = log)
             bridge.start()

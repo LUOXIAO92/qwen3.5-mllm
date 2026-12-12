@@ -359,3 +359,19 @@ class LlmCheckTest(unittest.TestCase):
         self.assertEqual(parse_verdict(content = "is_repeating: yes"), "yes")
         self.assertEqual(parse_verdict(content = "**is_repeating:** No"), "no")
         self.assertIsNone(parse_verdict(content = ""))
+
+
+class PromptVersionTest(unittest.TestCase):
+    def test_versions(self):
+        from pipeline.eval.llm_repeat import PROMPT_VERSION, SYSTEM_PROMPTS, Checker
+
+        self.assertEqual(PROMPT_VERSION, 2)
+        self.assertTrue(SYSTEM_PROMPTS[2].startswith(SYSTEM_PROMPTS[1].rsplit("Reply with", 1)[0]))
+        self.assertIn("random digits", SYSTEM_PROMPTS[2])
+        self.assertNotIn("random digits", SYSTEM_PROMPTS[1])
+        for prompt in SYSTEM_PROMPTS.values():
+            self.assertTrue(prompt.endswith("is_repeating: yes  or  is_repeating: no"))
+        self.assertEqual(Checker(base_url = "http://x/v1", model = "m").messages(text = "t")[0]["content"], SYSTEM_PROMPTS[2])
+        self.assertEqual(Checker(base_url = "http://x/v1", model = "m", prompt_version = 1).messages(text = "t")[0]["content"], SYSTEM_PROMPTS[1])
+        with self.assertRaises(ValueError):
+            Checker(base_url = "http://x/v1", model = "m", prompt_version = 9)
