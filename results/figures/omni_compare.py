@@ -32,6 +32,9 @@ OURS = {
     "start_think": ("#80 start (thinking)", "#6250d6"),
 }
 OTHER = "#bdbcb7"
+# 图三的点：我们用 #80 最后一步的蓝色，其他模型用比条形深一些的灰色，点要在浅色网格上看得清
+SERIES_OURS = "#2a78d6"
+OTHER_DOT = "#8f8e89"
 
 # 图一的评测：（#72 的评测名，图中标题）
 AUDIO_BENCHES = [
@@ -330,6 +333,151 @@ def forgetting_figure(t72: Path, text_bench: Path, out: Path) -> None:
     )
 
 
+# 图三（v2-omni-data-volume.png）：训练数据量。我们的数字来自 #80 的统计（工作目录 data/T80/data_cost，#80 评论）：
+# 第二段送进模型的 token 约 6.06 亿（ASR 一侧 5.49 亿、自回放 0.57 亿），加第一段按比例估算的约 0.05 亿；外部音频 9,044 小时。
+# 其他模型按各自报告原文（工作目录 data/T72/omni_data_cost_survey.csv），未换算、未估算；只报了部分阶段的标「≥」：
+# - MiMo-Audio-7B：预训练 2.6T + 5T，SFT 100B
+# - Qwen3-Omni-30B-A3B：只有 S2 约 2T（S1、S3、后训练未报告）；AuT 编码器另用 2,000 万小时有监督音频
+# - Step-Audio 2：持续预训练 1.356T + SFT 4B；全部训练共 800 万小时音频
+# - WeMM-Video：全家族共用约 1.2T，未按阶段、尺寸拆分
+# - Qwen2.5-Omni-7B：只有 Stage 2 的 300B + 100B + 800B（文本与其他阶段未报告）
+# - Kimi-Audio-7B：预训练 585B 音频 + 585B 文本，约 1,300 万小时；SFT 约 30 万小时未给 token
+# - Eureka-Audio：对齐约 100B + 联合预训练 "up to approximately 1T" + SFT 约 30B
+# - LFM3-Omni-2B：projector 预热 20B + 全模态中训 530B + SFT 42B，起点 LFM3-Audio 的音频中训未给 token
+# - LFM3-Audio-2B：中训与 SFT 共 1,125,388 小时（去重）；VITA-1.5：音频对齐 11,000 小时（同文另一处写 110,000 小时）
+OUR_TOKENS = 6.1e8
+OUR_HOURS = 9044.1
+TOKENS = [
+    ("LFM3-Omni-2B", 5.92e11, True),
+    ("Eureka-Audio-1.7B", 1.13e12, False),
+    ("Kimi-Audio-7B", 1.17e12, True),
+    ("WeMM-Video (2B / 4B / 9B)", 1.2e12, False),
+    ("Qwen2.5-Omni-7B", 1.2e12, True),
+    ("Step-Audio 2", 1.36e12, False),
+    ("Qwen3-Omni-30B-A3B", 2.0e12, True),
+    ("MiMo-Audio-7B", 7.7e12, False),
+]
+HOURS = [
+    ("VITA-1.5", 11000.0, False),
+    ("LFM3-Audio-2B", 1125388.0, False),
+    ("Step-Audio 2", 8.0e6, False),
+    ("Kimi-Audio-7B", 1.3e7, True),
+    ("Qwen3-Omni-30B-A3B (encoder)", 2.0e7, True),
+]
+
+
+def amount(value: float, unit: str) -> str:
+    """把数量写成 0.61B、1.2T 或 9,044 h 这样的短写法。"""
+    if unit == "h":
+        return f"{value / 1e6:.3g}M h" if value >= 1e6 else f"{value:,.0f} h"
+    if 1e8 <= value < 1e9:
+        return f"{value / 1e9:.2g}B"
+    for size, suffix in ((1e12, "T"), (1e9, "B"), (1e6, "M")):
+        if value >= size:
+            return f"{value / size:.3g}{suffix}"
+    return f"{value:.3g}"
+
+
+def dot_panel(axis, title: str, ours: tuple, others: list, unit: str, xlim: tuple, xlabel: str) -> None:
+    """对数横轴上的点图：第一行是我们（蓝色），下面是其他模型（灰色），按数量从小到大；点旁写数量和是我们的几倍。"""
+    rows = [(ours[0], ours[1], False, SERIES_OURS)] + [(name, value, partial, OTHER_DOT) for name, value, partial in sorted(others, key = lambda row: row[1])]
+    positions = list(range(len(rows)))[::-1]
+    axis.set_facecolor(color = SURFACE)
+    axis.set_xscale(value = "log")
+    for position, (name, value, partial, color) in zip(positions, rows):
+        axis.scatter(
+            x = [value],
+            y = [position],
+            s = 90,
+            color = color,
+            edgecolors = SURFACE,
+            linewidths = 1.5,
+            zorder = 3,
+        )
+        ratio = value / ours[1]
+        times = "" if color == SERIES_OURS else f"  (~{ratio:,.1f}\u00d7 ours)" if ratio < 10 else f"  (~{ratio:,.0f}\u00d7 ours)"
+        axis.text(
+            x = value * 1.35,
+            y = position,
+            s = ("\u2265 " if partial else "") + amount(value = value, unit = unit) + times,
+            va = "center",
+            ha = "left",
+            fontsize = 9,
+            color = TEXT_PRIMARY,
+        )
+    axis.set_yticks(
+        ticks = positions,
+        labels = [row[0] for row in rows],
+        fontsize = 9.5,
+        color = TEXT_PRIMARY,
+    )
+    axis.set_xlim(left = xlim[0], right = xlim[1])
+    axis.set_ylim(bottom = -0.6, top = len(rows) - 0.4)
+    axis.grid(
+        visible = True,
+        axis = "x",
+        color = GRID,
+        linewidth = 0.8,
+    )
+    axis.set_axisbelow(b = True)
+    axis.tick_params(axis = "x", colors = TEXT_SECONDARY, labelsize = 9)
+    axis.tick_params(axis = "y", length = 0)
+    for side in ("top", "right"):
+        axis.spines[side].set_visible(b = False)
+    for side in ("left", "bottom"):
+        axis.spines[side].set_color(c = GRID)
+    axis.set_xlabel(xlabel = xlabel, color = TEXT_SECONDARY, fontsize = 9.5)
+    axis.set_title(
+        label = title,
+        loc = "left",
+        color = TEXT_PRIMARY,
+        fontsize = 11,
+        fontweight = "bold",
+    )
+
+
+def data_figure(out: Path) -> None:
+    figure, axes = plt.subplots(
+        nrows = 1,
+        ncols = 2,
+        figsize = (20, 6.2),
+        facecolor = SURFACE,
+        gridspec_kw = {"width_ratios": [1.15, 1.0]},
+    )
+    dot_panel(
+        axis = axes[0],
+        title = "Training tokens reported",
+        ours = ("Ours: #80 (all tokens, incl. self-replay)", OUR_TOKENS),
+        others = TOKENS,
+        unit = "tokens",
+        xlim = (1e8, 3e14),
+        xlabel = "Tokens (log scale)",
+    )
+    dot_panel(
+        axis = axes[1],
+        title = "Audio hours reported",
+        ours = ("Ours: #80 (external audio)", OUR_HOURS),
+        others = HOURS,
+        unit = "h",
+        xlim = (3e3, 2e9),
+        xlabel = "Hours of audio (log scale)",
+    )
+    note = (
+        "Ours: #80 stage 2 (one v2b epoch) 0.606B tokens = ASR side 0.549B (audio 0.437B, transcripts 0.102B, markers 0.010B) + self-generated replay 0.057B; "
+        "stage 1 adds ~0.005B. No external SFT, no image or video data.\n"
+        "Others: numbers as written in each report, summed over the stages that report them; \u2265 = some stages unreported. "
+        "Token counts mix audio, text, image and video, and audio token rates differ (e.g. 6.25 Hz vs. ~13 Hz), so compare orders of magnitude only.\n"
+        "Qwen3-Omni hours = supervised audio for its audio encoder; Kimi-Audio = pretraining audio; VITA-1.5 = audio alignment stage (the paper also states 110,000 h)."
+    )
+    finish(
+        figure = figure,
+        title = "Training data volume: our 2B model vs. published audio / omni models",
+        note = note,
+        bottom = 0.14,
+        out = out,
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description = __doc__.split(sep = "\n")[0])
     parser.add_argument(
@@ -349,6 +497,7 @@ def main() -> None:
     args.out_dir.mkdir(parents = True, exist_ok = True)
     audio_figure(t72 = args.t72, out = args.out_dir / "v2-omni-audio-compare.png")
     forgetting_figure(t72 = args.t72, text_bench = args.text_bench, out = args.out_dir / "v2-omni-forgetting-compare.png")
+    data_figure(out = args.out_dir / "v2-omni-data-volume.png")
 
 
 if __name__ == "__main__":
