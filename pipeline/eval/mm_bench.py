@@ -611,17 +611,28 @@ class MakeSenseTS(Bench):
     变体（同样的片段、窗口与两条提问，打分相同）：makesense_ts_json 把音频换成词级时间戳的 JSON（只有文字），
     makesense_ts_audiojson 在音频之后加上同样的词级时间戳 JSON。
 
-    打分（与 instruct_probe 的 timestamps 相同）：按 instruct_probe 的规则把每条回答归为 segment（问的这一段：与窗口内文字的
-    字符错误率低于 0.3，且不高于与整段转写的字符错误率）、whole（整段片段的转写：与整段转写的字符错误率低于 0.3，且低于与
-    窗口内文字的字符错误率）或 other；字符错误率在基础规范化、去掉空白后按字符计算，所有语言相同。主指标为只答该段的比例 segment_share
-    （各语言的比例取平均，%，越高越好；用户 12-13 定）。另统计：转写整段（whole_share）、其他（other_share）、回答为空
-    （empty_share）与逐字（verbatim_share：与窗口内文字的字符错误率低于 0.3）的比例；回答对窗口内的词的 WER / CER
-    （pipeline/eval/scoring.py，中文、日语、韩语用 CER，英语用 WER；基础规范化与数词统一两种），基础规范化的语料级错误率
-    在各语言上的平均作为次要指标 rate（%，越低越好）。by_window 把窗口比例在范围内且不含全部词的片段与其余片段（只有
-    一两个词、比例在范围外或只能问整段）分开统计；有训练中见过的片段时 by_split 分开统计没见过的与见过的。"""
+    打分用边界容差规则（用户 2026-12-13 确定，pipeline/eval/makesense_ts.py 的 judge）：每条回答归为 ok（只答出该段）、
+    leak（答出该段，也答出了窗口外紧邻的词）或 miss（没答出该段，含空回答），记在预测的 boundary_rule 中。词级时间戳超出
+    音频长度 0.5 秒以上的片段不计分（excluded）。主指标 score 为窗口不含全部词（proper）、计分的题中 ok 的比例（ok_share_proper，
+    按条数合计，%，越高越好）；另列全部计分的题中三类的比例，以及按语言、提问、是否在训练清单中分开的比例（每组都另附
+    proper 的比例）。summary.json 的 score_rule 记下规则的版本与设置。
 
-    # 主指标：summary.json 中 score 取 block() 的这一项（score_metric 记下它；旧结果没有时由 mm_local 按预测重算汇总）
-    SCORE_METRIC = "segment_share"
+    旧的严格规则（instruct_probe 的 timestamps，改用边界容差规则之前的主指标）放在 old_strict_rule 中作为参考：按与窗口内
+    文字、与整段转写的字符错误率（基础规范化、去掉空白后按字符）把回答归为 segment（与窗口内文字的错误率低于 0.3，且不高于
+    与整段的）、whole（与整段的错误率低于 0.3，且低于与窗口内文字的）或 other；比例为各语言的比例取平均（segment_share、
+    whole_share、other_share、empty_share，以及 verbatim_share：与窗口内文字的错误率低于 0.3）；rate 为回答对窗口内的词的
+    WER / CER（pipeline/eval/scoring.py，英语 WER，其余 CER；基础规范化的语料级错误率在各语言上的平均，%，越低越好）。
+    旧规则的各项包含不计分的片段，与改用新规则之前的数值相同。"""
+
+    # 主指标：summary.json 中 score 取窗口不含全部词的题中 ok 的比例（score_metric 记下它；mm_local 汇总时，主指标或规则版本
+    # 不是现在的写法的结果按预测重新打分）
+    SCORE_METRIC = "ok_share_proper"
+    OUTCOMES = ("ok", "leak", "miss")
+    # 改用边界容差规则之前 summarize 写出的字段：重算汇总时先从 summary.json 中去掉，再写入新的汇总
+    LEGACY_SUMMARY_KEYS = (
+        "score", "score_metric", "n", "clips", "rate", "rate_numeric", "segment_share", "whole_share", "other_share",
+        "verbatim_share", "empty_share", "by_lang", "by_instruction", "windows", "verbatim_threshold", "by_window", "by_split",
+    )
 
     def requests(self, items):
         out = []
@@ -658,11 +669,43 @@ class MakeSenseTS(Bench):
             "outcome": segment_outcome(segment_rate = segment, whole_rate = whole, threshold = VERBATIM_THRESHOLD),
             "empty": not "".join(text.split()),
             "window": {key: q[key] for key in ("start", "end", "coverage", "in_range", "proper")},
+            "boundary_rule": self.boundary_fields(item = request["item"], text = text),
         }
 
     @staticmethod
+    def boundary_fields(item: dict, text: str) -> dict:
+        """一条回答按边界容差规则的判定（makesense_ts.judge）：规则版本、outcome（ok / leak / miss）、leak_side、检查了的一侧、
+        必须答出的词是否退回窗口的全部词，以及片段是否不计分（excluded：词级时间戳超出音频长度）。"""
+        from pipeline.eval import makesense_ts
+
+        q = item["q"]
+        if q.get("tokens") is None:
+            raise ValueError(f"{item['id']}：准备的题目中没有词级时间戳 tokens（旧的准备结果，重新准备 makesense_ts）")
+        verdict = makesense_ts.judge(q = q, lang = q["lang"], hypothesis = text)
+        return {
+            "version": makesense_ts.SCORE_RULE_VERSION,
+            **verdict,
+            "excluded": makesense_ts.overflows(q = q, duration = item["media"]["audio"]["duration"]),
+        }
+
+    @classmethod
+    def shares(cls, records: list) -> dict:
+        """一组计分的回答中 ok、leak、miss 的比例（按条数合计，%）。"""
+        if not records:
+            return {"n": 0}
+        counts = collections.Counter(record["boundary_rule"]["outcome"] for record in records)
+        return {"n": len(records), **{f"{outcome}_share": percent(value = counts[outcome] / len(records)) for outcome in cls.OUTCOMES}}
+
+    @classmethod
+    def rule_block(cls, records: list) -> dict:
+        """一组计分的回答：全部的比例，另附窗口不含全部词的题（proper）的比例。"""
+        block = cls.shares(records = records)
+        block["proper"] = cls.shares(records = [record for record in records if record["window"]["proper"]])
+        return block
+
+    @staticmethod
     def block(records: list) -> dict:
-        """一组回答的错误率与比例：各语言的语料级错误率与比例，以及它们在各语言上的平均（%）。"""
+        """旧的严格规则：一组回答的错误率与比例，各语言的语料级错误率与比例，以及它们在各语言上的平均（%）。"""
         from pipeline.eval.scoring import LANGS, score_corpus
 
         if not records:
@@ -698,18 +741,39 @@ class MakeSenseTS(Bench):
         return out
 
     def summarize(self, records):
-        overall = self.block(records = records)
+        """汇总：边界容差规则的主指标与分项（只用计分的回答），旧的严格规则放在 old_strict_rule（用全部回答）。每条记录要有
+        boundary_rule（score 写出；旧的预测由 mm_local 按准备的题目补上）。"""
+        from pipeline.eval import makesense_ts
+        from pipeline.eval.scoring import LANGS
+
+        scored = [record for record in records if not record["boundary_rule"]["excluded"]]
+        excluded = sorted({record["item_id"] for record in records if record["boundary_rule"]["excluded"]})
+        overall = self.rule_block(records = scored)
         items = {record["item_id"]: record for record in records}
         windows = [record["window"] for record in items.values()]
+        langs = {record["lang"] for record in scored}
         summary = {
-            "score": overall[self.SCORE_METRIC],
+            "score": overall["proper"].get("ok_share"),
             "score_metric": self.SCORE_METRIC,
+            "score_n": overall["proper"]["n"],
+            "score_rule": dict(makesense_ts.SCORE_RULE),
             "n": len(records),
             "clips": len(items),
-            **{key: overall[key] for key in ("rate", "rate_numeric", "segment_share", "whole_share", "other_share", "verbatim_share", "empty_share")},
-            "by_lang": overall["by_lang"],
+            "scored": len(scored),
+            "excluded": {
+                "clips": len(excluded),
+                "answers": len(records) - len(scored),
+                "item_ids": excluded,
+            },
+            **{key: overall.get(key) for key in ("ok_share", "leak_share", "miss_share")},
+            "empty_answers": sum(1 for record in scored if record["empty"]),
+            "proper": overall["proper"],
+            "by_lang": {
+                lang: self.rule_block(records = [record for record in scored if record["lang"] == lang])
+                for lang in [code for code in LANGS if code in langs] + sorted(langs - set(LANGS))
+            },
             "by_instruction": {
-                instruction["id"]: self.block(records = [record for record in records if record["instruction_id"] == instruction["id"]])
+                instruction["id"]: self.rule_block(records = [record for record in scored if record["instruction_id"] == instruction["id"]])
                 for instruction in TIMESTAMP_INSTRUCTIONS
             },
             "windows": {
@@ -718,7 +782,28 @@ class MakeSenseTS(Bench):
                 "whole_clip_window": sum(1 for meta in windows if not meta.get("proper", True)),
                 "mean_coverage": round(number = statistics.mean(data = [meta["coverage"] for meta in windows]), ndigits = 4) if windows else None,
             },
+        }
+        if any(record["seen"] for record in records):
+            # held_out 为不在 v2b 训练清单中的片段，seen 为训练清单中的片段
+            summary["by_split"] = {
+                "held_out": self.rule_block(records = [record for record in scored if not record["seen"]]),
+                "seen": self.rule_block(records = [record for record in scored if record["seen"]]),
+            }
+        summary["old_strict_rule"] = self.strict_summary(records = records)
+        return summary
+
+    def strict_summary(self, records: list) -> dict:
+        """旧的严格规则（改用边界容差规则之前的主指标与分项，见类的说明），用全部回答（含不计分的片段）。"""
+        overall = self.block(records = records)
+        summary = {
+            "rule": "旧的严格规则：与窗口内文字的字符错误率低于 0.3、且不高于与整段转写的为只答该段（segment）；比例为各语言的比例取平均；含不计分的片段",
+            **{key: overall.get(key) for key in ("segment_share", "whole_share", "other_share", "verbatim_share", "empty_share", "rate", "rate_numeric")},
             "verbatim_threshold": VERBATIM_THRESHOLD,
+            "by_lang": overall.get("by_lang", {}),
+            "by_instruction": {
+                instruction["id"]: self.block(records = [record for record in records if record["instruction_id"] == instruction["id"]])
+                for instruction in TIMESTAMP_INSTRUCTIONS
+            },
             # 按窗口分开：比例在范围内且不含全部词的片段，与其余片段（只有一两个词、比例在范围外或只能问整段）
             "by_window": {
                 "in_range_proper": self.block(records = [record for record in records if record["window"]["in_range"] and record["window"]["proper"]]),

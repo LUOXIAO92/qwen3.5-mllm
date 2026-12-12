@@ -53,9 +53,10 @@ pipeline/eval/speech_ifeval（--py-ifeval），chain_of_thought 部分只在给�
 
 时间段提问另有两种输入（同样的片段、窗口、提问与打分，共用 makesense_ts 的准备结果）：makesense_ts_json（只有文字：词级
 时间戳的 JSON 加提问，ref 即原始 Qwen3.5-2B）与 makesense_ts_audiojson（kind 为 audio：音频与 makesense_ts 相同，后面接与
-makesense_ts_json 相同的文字）。三者的主指标都是只答该段的比例（segment_share，越高越好），汇总表另有一张把三种输入放在
-一起的表。汇总前，主指标还是旧写法（该段错误率）的 makesense_ts 结果按 predictions.jsonl 重算汇总、改写
-summary.json 与 summary.md（不重新生成），--summary-only 同样会做。
+makesense_ts_json 相同的文字）。三者都用边界容差规则打分（pipeline/eval/makesense_ts.py 的 judge，用户 12-13 确定），主指标
+为窗口不含全部词的题中只答出该段的比例（ok_share_proper，越高越好）；汇总表另有一张把各模型与输入放在一起的表。汇总前，
+主指标或规则版本不是现在的写法的时间段提问结果按 predictions.jsonl 中的回答与 --prep-root 下准备的题目重新打分、改写
+summary.json 与 summary.md（不重新生成，不改 predictions.jsonl；已经是现在的写法的跳过），--summary-only 同样会做。
 
 --check K：对每个评测集取前 K 条，同一份提示与媒体分别用 vLLM（贪心、首步 logits）与 transformers（融合模型自己的
 forward / generate，pipeline/eval/mm_hf.py，贪心、首步 logits）生成，比较展开后的提示 token、首步 logits 最大的 5 个 token
@@ -145,9 +146,7 @@ METRIC = {
     "ifeval": "prompt 级 strict（%）",
     "speech_ifeval": "IFrate（已打分部分遵循率的平均，%）",
     "speech_ifeval_cascade": "IFrate（已打分部分遵循率的平均，%）",
-    "makesense_ts": "只答该段的比例（各语言平均，%，越高越好）",
-    "makesense_ts_json": "只答该段的比例（各语言平均，%，越高越好）",
-    "makesense_ts_audiojson": "只答该段的比例（各语言平均，%，越高越好）",
+    **{name: "只答出该段的比例（边界容差规则；窗口不含全部词的题，%，越高越好）" for name in mm_bench.MAKESENSE_BENCHES},
 }
 
 
@@ -895,16 +894,18 @@ SPEECH_IFEVAL_ROWS = [
     ("parts.creative_writing", "（creative_writing）", "遵循率（%，官方规则判定）"),
     ("parts.chain_of_thought", "（chain_of_thought）", "遵循率（%，LLM 判定）"),
 ]
-# 时间段提问（每种输入相同）的分项：主指标为只答该段的比例，这里列其余几类的比例、按提问与窗口分开的只答该段比例，以及
-# 次要指标该段错误率
+# 时间段提问（每种输入相同）的分项：主指标为边界容差规则下窗口不含全部词的题中只答出该段的比例，这里列全部计分的题中三类的
+# 比例、按提问与是否在训练清单中分开的主指标，以及旧的严格规则的只答该段比例与该段错误率（参考）
 MAKESENSE_ROWS = [
-    ("whole_share", "（转写整段）", "回答为整段片段转写的比例（%）"),
-    ("other_share", "（其他）", "既不是该段也不是整段转写的回答的比例（%，含空回答）"),
-    ("by_instruction.segment_en.segment_share", "（英文提问）", "只答该段的比例（%）"),
-    ("by_instruction.segment_zh.segment_share", "（中文提问）", "只答该段的比例（%）"),
-    ("by_window.in_range_proper.segment_share", "（窗口正常的片段）", "只答该段的比例（%；窗口比例在范围内且不含全部词）"),
-    ("verbatim_share", "（逐字）", "与该段转写的字符错误率低于 0.3 的比例（%）"),
-    ("rate", "（该段错误率）", "该段 WER / CER（各语言平均，%，越低越好；次要指标）"),
+    ("ok_share", "（全部计分的题：只答出该段）", "只答出该段的比例（%）"),
+    ("leak_share", "（全部计分的题：多答窗口外）", "答出该段、也答出窗口外紧邻的词的比例（%）"),
+    ("miss_share", "（全部计分的题：没答出该段）", "没答出该段的比例（%，含空回答）"),
+    ("by_instruction.segment_en.proper.ok_share", "（英文提问）", "只答出该段的比例（窗口不含全部词的题，%）"),
+    ("by_instruction.segment_zh.proper.ok_share", "（中文提问）", "只答出该段的比例（窗口不含全部词的题，%）"),
+    ("by_split.held_out.proper.ok_share", "（不在训练清单中的片段）", "只答出该段的比例（窗口不含全部词的题，%）"),
+    ("by_split.seen.proper.ok_share", "（训练清单中的片段）", "只答出该段的比例（窗口不含全部词的题，%）"),
+    ("old_strict_rule.segment_share", "（旧的严格规则：只答该段）", "与窗口内文字的字符错误率低于 0.3 且不高于与整段的比例（各语言平均，%）"),
+    ("old_strict_rule.rate", "（旧的严格规则：该段错误率）", "回答对窗口内文字的 WER / CER（各语言平均，%，越低越好）"),
 ]
 EXTRA_ROWS = {
     "mmmu": [("final_first_acc", "mmmu（结尾答案）", "acc（选择题先取回答结尾明确写出的答案，找不到时用官方规则；开放题同官方）")],
@@ -1032,6 +1033,20 @@ KNOWN_RUNS = {
         "在 v2b 训练清单上训练一整轮（317,483 步）",
     ),
 }
+
+
+# 已知运行在时间段提问对比表中的简称：运行名 → 简称
+KNOWN_RUN_SHORT = {"c-frmix-kl32tail-lr1e-6-full": "#80"}
+
+
+def short_name(label: str, group: str) -> str:
+    """时间段提问对比表中模型的简称（全称与说明见 model_name）。ref 在只有文字或识图、视频的输入中为原始 Qwen3.5-2B，有音频时
+    为 #80 起点；运行取到一整轮（CPT_PROJ_STEPS 步）的检查点为「<简称> 最后一步」，否则为「<简称> 第 N 步」。"""
+    if label == "ref":
+        return "#80 起点" if group == "audio" else "原始 Qwen3.5-2B"
+    run, _, step = label.partition("@")
+    base = "只训练 projector 的整轮 2B" if label.startswith(CPT_PROJ_PREFIX) else KNOWN_RUN_SHORT.get(run, run)
+    return f"{base} 最后一步" if int(step) == CPT_PROJ_STEPS else f"{base} 第 {int(step):,} 步"
 
 
 def audio_only(label: str) -> bool:
@@ -1211,69 +1226,144 @@ def summary_table(out_root: Path, plan: list) -> tuple:
     return "\n".join(parts), data
 
 
-# 时间段提问三种输入的说明与对比表的列：(summary 中的字段, 列名)
+# 时间段提问的三种输入在对比表中的写法（接在模型的简称后面）
 MAKESENSE_INPUTS = {
-    "makesense_ts": "只有音频，没有时间戳",
-    "makesense_ts_json": "只有词级时间戳 JSON，没有音频",
-    "makesense_ts_audiojson": "音频加词级时间戳 JSON",
+    "makesense_ts": "只听音频",
+    "makesense_ts_json": "只读词级时间戳 JSON（没有音频）",
+    "makesense_ts_audiojson": "听音频并读词级时间戳 JSON",
 }
+# 对比表的列：(summary 中的字段, 列名)
 MAKESENSE_COLUMNS = [
-    ("score", "只答该段（主指标）"),
-    ("whole_share", "转写整段"),
-    ("other_share", "其他"),
-    ("empty_share", "其中空回答"),
-    ("rate", "该段错误率"),
+    ("score", "主指标：只答出该段（窗口不含全部词的题，%）"),
+    ("ok_share", "只答出该段（全部计分的题，%）"),
+    ("leak_share", "多答窗口外（全部计分的题，%）"),
+    ("miss_share", "没答出该段（全部计分的题，%）"),
 ]
 
 
+def makesense_rule_text(results: dict) -> str:
+    """对比表前的打分规则说明（数值取自 makesense_ts 的设置），以及结果中不计分的片段数。"""
+    from pipeline.eval import makesense_ts
+
+    rule = makesense_ts.SCORE_RULE
+    counts = sorted({
+        (summary["excluded"]["clips"], summary["excluded"]["answers"])
+        for (_, name, _), summary in results.items()
+        if name in mm_bench.MAKESENSE_BENCHES and isinstance(summary.get("excluded"), dict)
+    })
+    if len(counts) == 1:
+        excluded = f"，这些结果中有 {counts[0][0]} 个片段、{counts[0][1]} 条回答"
+    elif counts:
+        excluded = "，各项的数目见各自的 summary.json"
+    else:
+        excluded = ""
+    return (
+        f"打分用边界容差规则（第 {rule['version']} 版，用户 12-13 确定，pipeline/eval/makesense_ts.py）。只看回答（思考模式取 </think> "
+        f"之后的部分），回答为空算没答出。提问中的 X、Y 是窗口起止取一位小数，与词级时间戳有取整误差，容差 τ = {rule['tau']} 秒。比较前"
+        "做 NFKC 规范化、转小写，把标点、符号与数字换成空格；中文、日语、韩语按字比较，英语按词比较。必须答出的词是时间区间完全落在 "
+        "(X + τ, Y − τ) 内的词（没有时用窗口的全部词）；时间区间与 [X − τ, X + τ] 或 [Y − τ, Y + τ] 相交的边界词答不答都可以；"
+        f"不能答出的词是窗口每一侧完全在 [X − τ, Y + τ] 之外、离窗口最近的 {rule['forbidden_words']} 个词，一侧合起来不到 "
+        f"{rule['min_side_units']} 个字或词时不检查这一侧。「答出」一段词指回答中有一段能与它对齐，编辑距离除以它的字数或词数低于 "
+        f"{rule['contain_threshold']}，只认原文，改写或翻译不算。每条回答归为三类：没答出该段（必须答出的词没有答出）、多答窗口外（答出了"
+        "该段，也答出了某一侧不能答出的词）、只答出该段（其余）。主指标为窗口不含全部词的题中只答出该段的比例，另三列为全部计分的题中"
+        f"三类的比例，比例都按回答条数合计（不按语言取平均）。词级时间戳超出音频长度 {rule['overflow_seconds']} 秒以上的片段不计分{excluded}。"
+    )
+
+
 def makesense_table(results: dict, planned: set) -> str:
-    """时间段提问三种输入的对比表：每个（输入，模型，模式）一行（计划中有的与已有结果的），列为各类回答的比例与该段错误率。
-    模型名按输入取：只有文字的输入中 ref 为原始 Qwen3.5-2B，音频输入中为 #80 起点。没有任何时间段提问时为空。"""
+    """时间段提问的对比表：每个（模型，输入，模式）一行（计划中有的与已有结果的），行名写明是哪个模型、读什么输入（简称见
+    short_name，表下列出全称与说明），列为主指标与全部计分的题中三类回答的比例。行的顺序：只读词级时间戳 JSON 的各模型、训练
+    过的运行的音频输入、#80 起点的音频输入。没有任何时间段提问时为空。"""
     planned_labels = {key[0] for key in planned}
     keys = {key for key in set(planned) | set(results) if key[1] in mm_bench.MAKESENSE_BENCHES and key[0] in planned_labels}
     if not keys:
         return ""
     labels = label_order(labels = [key[0] for key in sorted(keys, key = str)])
+
+    def group_of(name):
+        return "text" if BENCHES[name].kind in TEXT_KINDS else "audio"
+
+    def rank(key):
+        label, name, mode = key
+        tier = 0 if group_of(name = name) == "text" else 2 if label == "ref" else 1
+        return (tier, labels.index(label), mm_bench.MAKESENSE_BENCHES.index(name), MODES.index(mode))
+
     lines = [
-        "| 输入 | 模型 | 模式 | " + " | ".join(title for _, title in MAKESENSE_COLUMNS) + " |",
+        "| 模型与输入 | 评测集 | 模式 | " + " | ".join(title for _, title in MAKESENSE_COLUMNS) + " |",
         "|" + " --- |" * (len(MAKESENSE_COLUMNS) + 3),
     ]
-    for name in mm_bench.MAKESENSE_BENCHES:
-        group = "text" if BENCHES[name].kind in TEXT_KINDS else "audio"
-        for label in labels:
-            for mode in MODES:
-                if (label, name, mode) not in keys:
-                    continue
-                summary = results.get((label, name, mode))
-                if summary is None:
-                    cells = ["—"] * len(MAKESENSE_COLUMNS)
-                else:
-                    values = [summary.get(key) for key, _ in MAKESENSE_COLUMNS]
-                    cells = ["—" if value is None else f"{value}" for value in values]
-                lines.append(
-                    f"| {name}：{MAKESENSE_INPUTS[name]} | {model_name(label = label, group = group)[0]} | {MODE_NAME[mode]} | " + " | ".join(cells) + " |"
-                )
+    groups = {}
+    for label, name, mode in sorted(keys, key = rank):
+        short = short_name(label = label, group = group_of(name = name))
+        groups.setdefault((short, label), set()).add(group_of(name = name))
+        summary = results.get((label, name, mode))
+        if summary is None:
+            cells = ["—"] * len(MAKESENSE_COLUMNS)
+        elif summary.get("score_metric") != mm_bench.MakeSenseTS.SCORE_METRIC:
+            # 还没有按现在的规则重算汇总的结果（例如找不到准备的题目），不与新规则的数值混在一起
+            cells = [f"旧写法（{summary.get('score_metric') or 'rate'}），未重算"] + ["—"] * (len(MAKESENSE_COLUMNS) - 1)
+        else:
+            cells = ["—" if summary.get(key) is None else f"{summary.get(key)}" for key, _ in MAKESENSE_COLUMNS]
+        separator = " " if short[-1].isascii() else ""
+        lines.append(f"| {short}{separator}{MAKESENSE_INPUTS[name]} | {name} | {MODE_NAME[mode]} | " + " | ".join(cells) + " |")
+    notes = []
+    for (short, label), used in groups.items():
+        full, description = model_name(label = label, group = "audio" if "audio" in used else "text")
+        alias = "" if full == short else f"即「{full}」"
+        notes.append(f"- {short}（标签 {label}）{alias}：{description}。")
     return (
         "## 时间段提问（三种输入）\n\n"
-        "同样的片段、时间窗口与两条提问（\"What is said between X and Y seconds?\" / \"第 X 秒到第 Y 秒之间说了什么？\"），只有输入不同："
-        "makesense_ts 为音频；makesense_ts_json 只有文字，用户回合为片段的词级时间戳（MakeSense 转写的 tokens 字段原样写成 JSON）、"
-        "一个空行与提问；makesense_ts_audiojson 先是音频（与 makesense_ts 相同），后面接与 makesense_ts_json 相同的文字。每条回答按与窗口内文字、与整段转写的字符错误率（基础规范化、去掉空白后按字符）归为三类："
-        "只答该段（与窗口内文字的错误率低于 0.3，且不高于与整段转写的错误率）、转写整段（与整段转写的错误率低于 0.3，且低于与"
-        "窗口内文字的错误率）、"
-        "其他（含空回答）。主指标为只答该段的比例（%，越高越好）；比例都是各语言（中、英、日、韩）的比例取平均。该段错误率为回答对"
-        "窗口内文字的 WER / CER（英语 WER，其余 CER；基础规范化的语料级错误率在各语言上的平均，%，越低越好），作为次要指标。\n\n"
-        + "\n".join(lines) + "\n"
+        "同样的片段、时间窗口与两条提问（\"What is said between X and Y seconds?\" / \"第 X 秒到第 Y 秒之间说了什么？\"），输入有三种："
+        "只听音频（makesense_ts）；只读词级时间戳 JSON、没有音频（makesense_ts_json：用户回合为片段的词级时间戳，即 MakeSense 转写的 "
+        "tokens 字段原样写成 JSON，再接一个空行与提问）；听音频并读词级时间戳 JSON（makesense_ts_audiojson：先是与 makesense_ts 相同的"
+        "音频，后面接与 makesense_ts_json 相同的文字）。\n\n"
+        + makesense_rule_text(results = results) + "\n\n"
+        + "\n".join(lines) + "\n\n" + "\n".join(notes) + "\n"
     )
 
 
-def refresh_makesense(out_root: Path, log = None) -> list:
-    """主指标还是旧写法（该段错误率）的时间段提问结果：按 predictions.jsonl 重算汇总（mm_bench.MakeSenseTS.summarize，不重新
-    生成），把汇总的各项写回 summary.json（生成设置、用时等其余字段不变，另记 rebuilt：重算的时间与原来的 score）并重写
-    summary.md。只看 <标签>/<时间段提问>@<模式>/。返回改写过的结果目录。"""
+def makesense_current(summary: dict) -> bool:
+    """时间段提问的 summary.json 是否已经是现在的打分写法（主指标与规则版本都相同）。"""
+    from pipeline.eval import makesense_ts
+
+    rule = summary.get("score_rule") or {}
+    return summary.get("score_metric") == mm_bench.MakeSenseTS.SCORE_METRIC and rule.get("version") == makesense_ts.SCORE_RULE_VERSION
+
+
+def rescore_makesense(records: list, items: dict) -> list:
+    """按准备的题目（{题号: 题目}）给预测补上（或换成）现在规则的判定 boundary_rule，打分的回答为预测中的 hypothesis（思考
+    模式为 </think> 之后的部分）。题目的窗口或语言与预测记下的不同时报错（准备结果在评测之后变过）。"""
+    for record in records:
+        item = items.get(record["item_id"])
+        if item is None:
+            raise ValueError(f"准备的题目中没有 {record['item_id']}")
+        q = item["q"]
+        window = record.get("window") or {}
+        if (window.get("start"), window.get("end"), record.get("lang")) != (q["start"], q["end"], q["lang"]):
+            raise ValueError(f"{record['item_id']} 的窗口或语言与准备的题目不同（准备结果在评测之后变过）")
+        record["boundary_rule"] = mm_bench.MakeSenseTS.boundary_fields(item = item, text = record["hypothesis"])
+    return records
+
+
+def refresh_makesense(out_root: Path, prep_root: Path | None, log = None) -> list:
+    """时间段提问的结果按现在的打分写法重算汇总：summary.json 的主指标或规则版本（score_rule.version）不是现在的写法时，用
+    predictions.jsonl 中的回答与 prep_root 下准备的题目（词级时间戳与音频时长）重新打分（rescore_makesense），不重新生成，
+    也不改 predictions.jsonl。summary.json 先去掉旧写法的打分字段，再写入新的汇总（生成设置、用时等其余字段不变），另记
+    rebuilt：重算的时间、规则版本、原来的主指标与 score（之前重算过时，那次的记录放在 earlier 中）；summary.md 随之重写。
+    已经是现在的写法的跳过，所以重复运行不会再改动。准备的题目读不到或对不上时记下原因、这一项保持原样。只看
+    <标签>/<时间段提问>@<模式>/。返回改写过的结果目录。"""
+    from pipeline.eval import makesense_ts
+
     changed = []
     root = Path(out_root)
     if not root.exists():
         return changed
+    cache = {}
+
+    def report(message):
+        if log is not None:
+            log(message)
+
     for directory in sorted(root.iterdir()):
         if not directory.is_dir():
             continue
@@ -1285,25 +1375,45 @@ def refresh_makesense(out_root: Path, log = None) -> list:
                 if not path.exists() or not predictions.exists():
                     continue
                 summary = json.loads(s = path.read_text(encoding = "utf-8"))
-                bench = mm_bench.variant(name = name, mode = mode)
-                if summary.get("score_metric") == bench.SCORE_METRIC:
+                if makesense_current(summary = summary):
                     continue
-                with open(file = predictions, encoding = "utf-8") as handle:
-                    records = [json.loads(s = line) for line in handle if line.strip()]
-                previous = summary.get("score")
-                summary.update(bench.summarize(records = records))
-                summary["rebuilt"] = {
-                    "at": time.strftime("%Y-%m-%d %H:%M:%S"),
-                    "from": "predictions.jsonl",
-                    "previous_score": previous,
-                    # 旧写法的 score 是该段错误率（现在的 rate）
-                    "previous_metric": "rate",
+                bench = mm_bench.variant(name = name, mode = mode)
+                try:
+                    if prep_root is None:
+                        raise ValueError("没有给出准备目录（--prep-root）")
+                    prep_dir = Path(prep_root) / mm_bench.prep_name(bench = name)
+                    if prep_dir not in cache:
+                        cache[prep_dir] = {item["id"]: item for item in mm_prepare.read_items(prep_dir = prep_dir)}
+                    with open(file = predictions, encoding = "utf-8") as handle:
+                        records = [json.loads(s = line) for line in handle if line.strip()]
+                    rescore_makesense(records = records, items = cache[prep_dir])
+                    fresh = bench.summarize(records = records)
+                except (OSError, KeyError, ValueError) as error:
+                    report(f"{directory.name} {name}@{mode}：没有按现在的规则重算汇总，保持原样（{type(error).__name__}: {error}）")
+                    continue
+                head = {key: summary[key] for key in ("bench", "mode", "model") if key in summary}
+                rest = {
+                    key: value for key, value in summary.items()
+                    if key not in head and key not in fresh and key not in mm_bench.MakeSenseTS.LEGACY_SUMMARY_KEYS and key != "rebuilt"
                 }
+                rebuilt = {
+                    "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "from": "predictions.jsonl 中的回答与准备的题目（词级时间戳、音频时长）",
+                    "score_rule_version": makesense_ts.SCORE_RULE_VERSION,
+                    "previous_score": summary.get("score"),
+                    # 最早的写法没有 score_metric，score 是该段错误率（现在 old_strict_rule 中的 rate）
+                    "previous_metric": summary.get("score_metric") or "rate",
+                }
+                if summary.get("rebuilt"):
+                    rebuilt["earlier"] = summary["rebuilt"]
+                summary = {**head, **fresh, **rest, "rebuilt": rebuilt}
                 write_json(path = path, data = summary)
                 (out_dir / "summary.md").write_text(data = bench_markdown(summary = summary), encoding = "utf-8")
                 changed.append(out_dir)
-                if log is not None:
-                    log(f"{directory.name} {name}@{mode}：主指标改为 {bench.SCORE_METRIC}，按 predictions.jsonl 重算汇总（原 score {previous}，现 {summary['score']}）")
+                report(
+                    f"{directory.name} {name}@{mode}：按边界容差规则（第 {makesense_ts.SCORE_RULE_VERSION} 版）重新打分、重算汇总"
+                    f"（原主指标 {rebuilt['previous_metric']} {rebuilt['previous_score']}，现 {bench.SCORE_METRIC} {summary['score']}）"
+                )
     return changed
 
 
@@ -1355,7 +1465,8 @@ def forgetting_table(results: dict, planned: set) -> tuple:
 
 
 def write_summary(args, plan: list, log = None) -> None:
-    refresh_makesense(out_root = args.out_root, log = log)
+    """重写汇总表 summary.md 与 summary.json；之前先把时间段提问的结果按现在的打分写法重算（refresh_makesense）。"""
+    refresh_makesense(out_root = args.out_root, prep_root = getattr(args, "prep_root", None), log = log)
     table, data = summary_table(out_root = args.out_root, plan = plan)
     Path(args.out_root).mkdir(parents = True, exist_ok = True)
     (Path(args.out_root) / "summary.md").write_text(data = "# 多模态评测汇总（任务 #72）\n\n" + table, encoding = "utf-8")
@@ -1365,10 +1476,13 @@ def write_summary(args, plan: list, log = None) -> None:
     for group in groups:
         shown = [label for label in labels if group == "audio" or not audio_only(label = label)]
         models[group] = {label: model_name(label = label, group = group)[0] for label in shown}
-    write_json(
-        path = Path(args.out_root) / "summary.json",
-        data = {"plan": [list(item) for item in plan], "models": models, "scores": data, "card": CARD},
-    )
+    saved = {"plan": [list(item) for item in plan], "models": models, "scores": data, "card": CARD}
+    if any(name in mm_bench.MAKESENSE_BENCHES for _, name, _ in plan):
+        from pipeline.eval import makesense_ts
+
+        # 时间段提问的打分规则（各项的 summary.json 中也有 score_rule）
+        saved["makesense_score_rule"] = {"score_metric": mm_bench.MakeSenseTS.SCORE_METRIC, **makesense_ts.SCORE_RULE}
+    write_json(path = Path(args.out_root) / "summary.json", data = saved)
 
 
 # ---------------------------------------------------------------- 入口
