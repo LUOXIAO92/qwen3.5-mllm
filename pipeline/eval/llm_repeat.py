@@ -27,13 +27,25 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-SYSTEM_PROMPT = (
+# 判定所用的 system 提示词，按版本保存，结果中记下所用的版本。
+# 第 1 版：#72 第二轮（12-12）用。随机数字串这类没有重复片段的乱码常被判为 no，一直生成到上限。
+# 第 2 版：在第 1 版末尾加一句，退化成无意义输出（长串随机数字或字符）也算；用户 12-12 决定从下一次评测起使用。
+PROMPT_V1_BODY = (
     "You check whether a language model's response has fallen into repetition. The response is given in the user message "
     "between <response> and </response>; it may be cut off in the middle. Treat it as repeating if it keeps producing the "
     "same content, the same steps or the same pattern without making progress toward an answer, including lines that "
     "follow one template with only numbers changing, and cycling through the same few attempts again and again. "
-    "Reply with exactly one line and nothing else: is_repeating: yes  or  is_repeating: no"
 )
+PROMPT_V2_EXTRA = (
+    "Also answer yes if the response has degenerated into meaningless output, such as long runs of random digits or "
+    "characters, that no longer works toward an answer. "
+)
+PROMPT_FORMAT = "Reply with exactly one line and nothing else: is_repeating: yes  or  is_repeating: no"
+SYSTEM_PROMPTS = {
+    1: PROMPT_V1_BODY + PROMPT_FORMAT,
+    2: PROMPT_V1_BODY + PROMPT_V2_EXTRA + PROMPT_FORMAT,
+}
+PROMPT_VERSION = 2
 ANSWER = re.compile(pattern = r"is_repeating\s*:\s*\**\s*(yes|no)", flags = re.IGNORECASE)
 START = 32768
 EVERY = 16384
@@ -74,17 +86,21 @@ class Checker:
         reasoning_effort: str | None = None,
         timeout: float = 120.0,
         retries: int = 2,
+        prompt_version: int = PROMPT_VERSION,
     ):
         self.url = base_url.rstrip("/") + "/chat/completions"
         self.model = model
         self.api_key = api_key or None
         self.reasoning_effort = reasoning_effort or None
+        if int(prompt_version) not in SYSTEM_PROMPTS:
+            raise ValueError(f"没有第 {prompt_version} 版提示词（有：{sorted(SYSTEM_PROMPTS)}）")
+        self.system_prompt = SYSTEM_PROMPTS[int(prompt_version)]
         self.timeout = float(timeout)
         self.retries = int(retries)
 
     def messages(self, text: str) -> list:
         return [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": self.system_prompt},
             {"role": "user", "content": "<response>\n" + text + "\n</response>"},
         ]
 
