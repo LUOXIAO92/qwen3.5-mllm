@@ -129,8 +129,10 @@ MINUTES = {
     # 音频加词级时间戳：12-13 冒烟（#80 最后一步，每项 8 条）每条的平均生成长度（非思考约 230、思考约 8,600 token），乘 608 条；
     # 提示与纯文字变体一样带整段 JSON，吞吐按纯文字变体正式评测的约 6,800 token/s，另加约 1 分钟的载入与写到上限的尾部
     ("makesense_ts_audiojson", "nothink"): 3, ("makesense_ts_audiojson", "think"): 18,
-    # 音频、词级时间戳加参考答案：暂按音频加词级时间戳估计，冒烟后改为实测
-    ("makesense_ts_audiojson_answer", "nothink"): 3, ("makesense_ts_audiojson_answer", "think"): 18,
+    # 音频、词级时间戳加参考答案：12-13 冒烟（#80 最后一步，每项 8 条）每条的平均生成长度（非思考约 240、思考约 6,100 token）与
+    # 音频加词级时间戳的冒烟相当或更短；按音频加词级时间戳正式评测的实测（非思考 3.4 分钟；思考 16.7 分钟，每条平均约 11,800
+    # token，约 7,600 token/s）按比例估计
+    ("makesense_ts_audiojson_answer", "nothink"): 4, ("makesense_ts_audiojson_answer", "think"): 13,
 }
 # 时间段提问（边界容差规则）主指标的名称与「找到」的说明（用户 12-13 定的写法），汇总表与对比表都用它们
 MAKESENSE_SCORE_LABEL = "找到该段的比例（窗口正常的题）"
