@@ -12,9 +12,10 @@ real-makesense_emilia-<语言>-<uid>，uid 按 pipeline/realspeech/select.py 的
 （默认 0.3–0.6）之内。优先选不含全部词的窗口（问的这一段与整段转写不同）；没有落在范围内的窗口时（例如只有一两个词的
 片段），取比例离范围最近的窗口，记下 in_range = False。同样条件的候选中按「种子-uid」固定随机选一个，结果只由参数决定。
 
-三种输入（提问与打分见 pipeline/eval/mm_bench.py 的 MakeSenseTS）：makesense_ts 为音频加提问；makesense_ts_json 只有文字，
+四种输入（提问与打分见 pipeline/eval/mm_bench.py 的 MakeSenseTS）：makesense_ts 为音频加提问；makesense_ts_json 只有文字，
 用户回合为片段的词级时间戳（转写文件 tokens 字段的原样，timestamps_json）、一个空行与提问；makesense_ts_audiojson 为音频，
-后面接与 makesense_ts_json 相同的文字。
+后面接与 makesense_ts_json 相同的文字；makesense_ts_audiojson_answer 与 makesense_ts_audiojson 相同，文字最后再接一个空行与
+参考答案（窗口内的文字）。
 
 打分（边界容差规则，用户 2026-12-13 确定，见 judge）：提问中的时间 X、Y 是窗口起止取一位小数，与时间戳有取整误差，所以
 离 X、Y 不到容差 τ（0.15 秒）的词答不答都可以。回答要答出完全落在 (X + τ, Y − τ) 内的词，不能答出窗口两侧紧邻的词，

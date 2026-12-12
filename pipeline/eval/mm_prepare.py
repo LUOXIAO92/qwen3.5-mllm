@@ -15,9 +15,9 @@ q（题目的原始字段，按评测集不同）、answer、meta（分类等）
 题目的提示与打分见 pipeline/eval/mm_bench.py。
 
 第三批：ifeval（只有文字，media 为空）、speech_ifeval（题目来自 --speech-ifeval-data，音频来自镜像的 audios.tar）、
-makesense_ts（来自 --makesense-root 与 --train-manifest，选题与时间窗口见 pipeline/eval/makesense_ts.py；三种输入的
-makesense_ts、makesense_ts_json、makesense_ts_audiojson 共用这一份）。后两个的设置记进 done.json 的 config，与这次的选项
-不同时重新准备（已转换的音频沿用）。
+makesense_ts（来自 --makesense-root 与 --train-manifest，选题与时间窗口见 pipeline/eval/makesense_ts.py；四种输入的
+makesense_ts、makesense_ts_json、makesense_ts_audiojson、makesense_ts_audiojson_answer 共用这一份）。后两个的设置记进
+done.json 的 config，与这次的选项不同时重新准备（已转换的音频沿用）。
 """
 
 from __future__ import annotations
@@ -826,8 +826,8 @@ def prepare_makesense_ts(
     """时间段提问（MakeSense 整理的 Emilia 中英日韩片段，词级时间戳；选题与时间窗口见 pipeline/eval/makesense_ts.py）。
     默认只取 uid 不在训练清单（--train-manifest）中的片段，另可每种语言抽 --makesense-seen-per-lang 个见过的片段。音频转成
     16 kHz 单声道 FLAC，窗口比例按转换后的时长计算。词级时间戳中没有长度为正的词的片段问不出时间段，不评测，记在
-    skipped.json。四种语言轮流排列。q 中另存片段的词级时间戳 tokens（转写文件中的原样，makesense_ts_json 与
-    makesense_ts_audiojson 用）。"""
+    skipped.json。四种语言轮流排列。q 中另存片段的词级时间戳 tokens（转写文件中的原样，makesense_ts_json、
+    makesense_ts_audiojson 与 makesense_ts_audiojson_answer 用）。"""
     from pipeline.eval import makesense_ts
 
     if makesense_root is None or train_manifest is None:
@@ -884,7 +884,7 @@ def prepare_makesense_ts(
                     "window_text": makesense_ts.join_words(words = words[window["first"]:window["last"] + 1], lang = lang),
                     "words": len(words),
                     **window,
-                    # 词级时间戳原样保留（makesense_ts_json 与 makesense_ts_audiojson 把它写进提示）
+                    # 词级时间戳原样保留（makesense_ts_json、makesense_ts_audiojson 与 makesense_ts_audiojson_answer 把它写进提示）
                     "tokens": row["tokens"],
                 },
                 "answer": None,

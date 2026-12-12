@@ -51,10 +51,11 @@ pipeline/eval/speech_ifeval（--py-ifeval），chain_of_thought 部分只在给�
 模型打分（pipeline/eval/speech_ifeval/cot_judge.py，也可以事后补判），没有判定时 IFrate 只计规则部分并注明；makesense_ts
 在本进程中按 pipeline/eval/scoring.py 打分。汇总表另有「纯文字」一张表与 Speech-IFEval 的遗忘率表。
 
-时间段提问另有两种输入（同样的片段、窗口、提问与打分，共用 makesense_ts 的准备结果）：makesense_ts_json（只有文字：词级
-时间戳的 JSON 加提问，ref 即原始 Qwen3.5-2B）与 makesense_ts_audiojson（kind 为 audio：音频与 makesense_ts 相同，后面接与
-makesense_ts_json 相同的文字）。三者都用边界容差规则打分（pipeline/eval/makesense_ts.py 的 judge，用户 12-13 确定），主指标
-为窗口不含全部词的题中只答出该段的比例（ok_share_proper，越高越好）；汇总表另有一张把各模型与输入放在一起的表。汇总前，
+时间段提问另有三种输入（同样的片段、窗口、提问与打分，共用 makesense_ts 的准备结果）：makesense_ts_json（只有文字：词级
+时间戳的 JSON 加提问，ref 即原始 Qwen3.5-2B）、makesense_ts_audiojson（kind 为 audio：音频与 makesense_ts 相同，后面接与
+makesense_ts_json 相同的文字）与 makesense_ts_audiojson_answer（kind 为 audio：与 makesense_ts_audiojson 相同，文字最后再接
+一个空行与参考答案，英文提问为 "Reference answer: …"、中文提问为「参考答案：…」）。四者都用边界容差规则打分
+（pipeline/eval/makesense_ts.py 的 judge，用户 12-13 确定），主指标为窗口不含全部词的题中只答出该段的比例（ok_share_proper，越高越好）；汇总表另有一张把各模型与输入放在一起的表。汇总前，
 主指标或规则版本不是现在的写法的时间段提问结果按 predictions.jsonl 中的回答与 --prep-root 下准备的题目重新打分、改写
 summary.json 与 summary.md（不重新生成，不改 predictions.jsonl；已经是现在的写法的跳过），--summary-only 同样会做。
 
@@ -127,6 +128,8 @@ MINUTES = {
     # 音频加词级时间戳：12-13 冒烟（#80 最后一步，每项 8 条）每条的平均生成长度（非思考约 230、思考约 8,600 token），乘 608 条；
     # 提示与纯文字变体一样带整段 JSON，吞吐按纯文字变体正式评测的约 6,800 token/s，另加约 1 分钟的载入与写到上限的尾部
     ("makesense_ts_audiojson", "nothink"): 3, ("makesense_ts_audiojson", "think"): 18,
+    # 音频、词级时间戳加参考答案：暂按音频加词级时间戳估计，冒烟后改为实测
+    ("makesense_ts_audiojson_answer", "nothink"): 3, ("makesense_ts_audiojson_answer", "think"): 18,
 }
 METRIC = {
     "mmmu": "acc（validation）",
@@ -1228,11 +1231,12 @@ def summary_table(out_root: Path, plan: list) -> tuple:
     return "\n".join(parts), data
 
 
-# 时间段提问的三种输入在对比表中的写法（接在模型的简称后面）
+# 时间段提问的四种输入在对比表中的写法（接在模型的简称后面）
 MAKESENSE_INPUTS = {
     "makesense_ts": "只听音频",
     "makesense_ts_json": "只读词级时间戳 JSON（没有音频）",
     "makesense_ts_audiojson": "听音频并读词级时间戳 JSON",
+    "makesense_ts_audiojson_answer": "听音频并读词级时间戳 JSON 和参考答案",
 }
 # 对比表的列：(summary 中的字段, 列名)
 MAKESENSE_COLUMNS = [
@@ -1314,11 +1318,13 @@ def makesense_table(results: dict, planned: set) -> str:
         alias = "" if full == short else f"即「{full}」"
         notes.append(f"- {short}（标签 {label}）{alias}：{description}。")
     return (
-        "## 时间段提问（三种输入）\n\n"
-        "同样的片段、时间窗口与两条提问（\"What is said between X and Y seconds?\" / \"第 X 秒到第 Y 秒之间说了什么？\"），输入有三种："
+        "## 时间段提问（四种输入）\n\n"
+        "同样的片段、时间窗口与两条提问（\"What is said between X and Y seconds?\" / \"第 X 秒到第 Y 秒之间说了什么？\"），输入有四种："
         "只听音频（makesense_ts）；只读词级时间戳 JSON、没有音频（makesense_ts_json：用户回合为片段的词级时间戳，即 MakeSense 转写的 "
         "tokens 字段原样写成 JSON，再接一个空行与提问）；听音频并读词级时间戳 JSON（makesense_ts_audiojson：先是与 makesense_ts 相同的"
-        "音频，后面接与 makesense_ts_json 相同的文字）。\n\n"
+        "音频，后面接与 makesense_ts_json 相同的文字）；听音频并读词级时间戳 JSON 和参考答案（makesense_ts_audiojson_answer：与 "
+        "makesense_ts_audiojson 相同，文字最后再接一个空行与参考答案，即窗口内的文字，英文提问写作 \"Reference answer: …\"，中文提问"
+        "写作「参考答案：…」）。\n\n"
         + makesense_rule_text(results = results) + "\n\n"
         + "\n".join(lines) + "\n\n" + "\n".join(notes) + "\n"
     )
