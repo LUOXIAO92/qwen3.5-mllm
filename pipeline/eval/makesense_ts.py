@@ -15,6 +15,11 @@ real-makesense_emilia-<语言>-<uid>，uid 按 pipeline/realspeech/select.py 的
 三种输入（提问与打分见 pipeline/eval/mm_bench.py 的 MakeSenseTS）：makesense_ts 为音频加提问；makesense_ts_json 只有文字，
 用户回合为片段的词级时间戳（转写文件 tokens 字段的原样，timestamps_json）、一个空行与提问；makesense_ts_audiojson 为音频，
 后面接与 makesense_ts_json 相同的文字。
+
+打分（边界容差规则，用户 2026-12-13 确定，见 judge）：提问中的时间 X、Y 是窗口起止取一位小数，与时间戳有取整误差，所以
+离 X、Y 不到容差 τ（0.15 秒）的词答不答都可以。回答要答出完全落在 (X + τ, Y − τ) 内的词，不能答出窗口两侧紧邻的词，
+都按原文比较（改写或翻译不算答出）。每条回答归为 ok（只答出该段）、leak（答出该段，也答出了窗口外紧邻的词）或 miss
+（没答出该段）。词级时间戳超出音频长度 0.5 秒以上的片段不计分（excluded）。
 """
 
 from __future__ import annotations
@@ -22,6 +27,7 @@ from __future__ import annotations
 import json
 import random
 import re
+import unicodedata
 from pathlib import Path
 
 # 目录名（大写）→ 项目语言代码
@@ -30,6 +36,30 @@ LANG_CODES = {"EN": "en", "JA": "ja", "KO": "ko", "ZH": "zh"}
 SAMPLE_PREFIX = "real-makesense_emilia-"
 SAMPLE_ID = re.compile(pattern = r'"sample_id"\s*:\s*"real-makesense_emilia-([a-z]+)-([^"]+)"')
 DEFAULT_WINDOW = (0.3, 0.6)
+
+# 边界容差规则（用户 2026-12-13 确定）的设置；改动规则时提高 SCORE_RULE_VERSION，mm_local 汇总时会按预测重新打分
+SCORE_RULE_VERSION = 1
+# 容差 τ（秒）：提问时间取一位小数，离 X、Y 不到 τ 的词算边界词，答不答都可以
+BOUNDARY_TOLERANCE = 0.15
+# 「答出」一段词：半全局对齐的编辑距离 / 这段词的单位数低于它
+CONTAIN_THRESHOLD = 0.3
+# 窗口每一侧检查离窗口最近的几个词；这些词合起来至少有几个单位（字或词）时才检查这一侧
+FORBIDDEN_WORDS = 5
+MIN_SIDE_UNITS = 3
+# 最后一个词的终点超出音频长度这么多秒以上的片段不计分（时间戳与音频对不上）
+OVERFLOW_SECONDS = 0.5
+# 按空格分开的词作单位的语言；其余语言（中文、日语、韩语）按字
+WORD_UNIT_LANGS = ("en",)
+# 写进 summary.json 的规则说明
+SCORE_RULE = {
+    "name": "boundary",
+    "version": SCORE_RULE_VERSION,
+    "tau": BOUNDARY_TOLERANCE,
+    "contain_threshold": CONTAIN_THRESHOLD,
+    "forbidden_words": FORBIDDEN_WORDS,
+    "min_side_units": MIN_SIDE_UNITS,
+    "overflow_seconds": OVERFLOW_SECONDS,
+}
 
 
 def safe_id(text: str) -> str:
@@ -151,3 +181,110 @@ def interleave(groups: list) -> list:
     for index in range(max((len(group) for group in groups), default = 0)):
         out.extend(group[index] for group in groups if index < len(group))
     return out
+
+
+def units(text: str, lang: str) -> list:
+    """比较用的单位：NFKC 规范化、转小写，标点、符号与数字（Unicode 类别 P*、S*、N*）换成空格；英语按空白分成词，其余语言
+    （中文、日语、韩语）取去掉空白后的每个字。"""
+    text = unicodedata.normalize("NFKC", str(text)).lower()
+    text = "".join(" " if unicodedata.category(char)[0] in "PSN" else char for char in text)
+    if lang in WORD_UNIT_LANGS:
+        return text.split()
+    return [char for char in text if not char.isspace()]
+
+
+def semiglobal_distance(reference: list, hypothesis: list) -> int:
+    """reference 整段与 hypothesis 中任意一段（可以为空）对齐的最小编辑距离（替换、插入、删除一个单位各算 1）。
+
+    逐行动态规划：第 0 行全为 0（回答中任意位置都可以开始），结果取最后一行的最小值（任意位置都可以结束）。每一行用 numpy
+    一次算完：先算来自上一行的替换与删除，同一行内的插入用累计最小值补上（cur[j] = j + min_{k ≤ j}(cur[k] − k)），与逐格
+    计算的结果相同，回答很长时也快。"""
+    import numpy
+
+    if not reference:
+        return 0
+    codes = {}
+    hyp = numpy.array(object = [codes.setdefault(unit, len(codes)) for unit in hypothesis], dtype = numpy.int64)
+    offsets = numpy.arange(len(hypothesis) + 1, dtype = numpy.int64)
+    previous = numpy.zeros(shape = len(hypothesis) + 1, dtype = numpy.int64)
+    for row, unit in enumerate(reference, start = 1):
+        current = numpy.empty_like(prototype = previous)
+        current[0] = row
+        current[1:] = numpy.minimum(previous[1:] + 1, previous[:-1] + (hyp != codes.get(unit, -1)))
+        previous = numpy.minimum.accumulate(current - offsets) + offsets
+    return int(previous.min())
+
+
+def contains(reference: list, hypothesis: list, threshold: float = CONTAIN_THRESHOLD) -> bool:
+    """回答（单位列表）是否答出了 reference 这段词：半全局对齐的编辑距离 / reference 的单位数低于 threshold。reference 为空时
+    算答出。"""
+    if not reference:
+        return True
+    return semiglobal_distance(reference = reference, hypothesis = hypothesis) / len(reference) < threshold
+
+
+def select_words(q: dict, tau: float = BOUNDARY_TOLERANCE, side_words: int = FORBIDDEN_WORDS) -> dict:
+    """按提问时间把片段的词分组，返回词的序号（tokens 中的位置）。X、Y 为提问中显示的时间（窗口起止取一位小数）。
+
+    - required：必须答出的词，时间区间完全落在 (X + τ, Y − τ) 内（start > X + τ 且 end < Y − τ）；没有这样的词时取窗口的
+      全部词（first 到 last），required_fallback 为 True；
+    - boundary：边界词，时间区间与 [X − τ, X + τ] 或 [Y − τ, Y + τ] 相交（答不答都可以，不检查）；
+    - before、after：不能答出的词，窗口两侧完全在 [X − τ, Y + τ] 之外、又不是边界词的词中离窗口最近的各 side_words 个
+      （before 为 end < X − τ 的最后几个，after 为 start > Y + τ 的最前几个）。"""
+    tokens = q["tokens"]
+    x = round(number = float(q["start"]), ndigits = 1)
+    y = round(number = float(q["end"]), ndigits = 1)
+
+    def near(token, center):
+        return float(token["start"]) <= center + tau and float(token["end"]) >= center - tau
+
+    boundary = [index for index, token in enumerate(tokens) if near(token = token, center = x) or near(token = token, center = y)]
+    required = [index for index, token in enumerate(tokens) if float(token["start"]) > x + tau and float(token["end"]) < y - tau]
+    fallback = not required
+    if fallback:
+        required = list(range(int(q["first"]), int(q["last"]) + 1))
+    before = [index for index, token in enumerate(tokens) if float(token["end"]) < x - tau and index not in boundary]
+    after = [index for index, token in enumerate(tokens) if float(token["start"]) > y + tau and index not in boundary]
+    return {
+        "x": x,
+        "y": y,
+        "required": required,
+        "required_fallback": fallback,
+        "boundary": boundary,
+        "before": before[max(len(before) - side_words, 0):] if side_words > 0 else [],
+        "after": after[:max(side_words, 0)],
+    }
+
+
+def judge(q: dict, lang: str, hypothesis: str, tau: float = BOUNDARY_TOLERANCE) -> dict:
+    """一条回答按边界容差规则的判定（q 为准备的题目，含词级时间戳 tokens）。outcome：
+
+    - miss：回答为空，或没答出必须答出的词；
+    - leak：答出了必须答出的词，也答出了某一侧不能答出的词（leak_side 记下是哪一侧）；
+    - ok：其余，即只答出该段。
+
+    一侧不能答出的词合起来不到 MIN_SIDE_UNITS 个单位时不检查这一侧；checked_sides 为检查了的一侧。都按原文比较，
+    改写或翻译不算答出。"""
+    words = select_words(q = q, tau = tau)
+    tokens = q["tokens"]
+
+    def units_of(indices):
+        return units(text = " ".join(str(tokens[index]["word"]) for index in indices), lang = lang)
+
+    sides = {side: units_of(indices = words[side]) for side in ("before", "after")}
+    checked = [side for side in ("before", "after") if len(sides[side]) >= MIN_SIDE_UNITS]
+    result = {"outcome": "miss", "leak_side": None, "checked_sides": checked, "required_fallback": words["required_fallback"]}
+    if not "".join(str(hypothesis or "").split()):
+        return result
+    answer = units(text = hypothesis, lang = lang)
+    if not contains(reference = units_of(indices = words["required"]), hypothesis = answer):
+        return result
+    for side in checked:
+        if contains(reference = sides[side], hypothesis = answer):
+            return {**result, "outcome": "leak", "leak_side": side}
+    return {**result, "outcome": "ok"}
+
+
+def overflows(q: dict, duration: float) -> bool:
+    """词级时间戳与音频对不上：最后一个词的终点超出音频时长 OVERFLOW_SECONDS 秒以上（这样的片段不计分）。"""
+    return float(q["tokens"][-1]["end"]) > float(duration) + OVERFLOW_SECONDS
