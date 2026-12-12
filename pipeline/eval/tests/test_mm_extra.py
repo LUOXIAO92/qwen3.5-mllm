@@ -1,0 +1,454 @@
+"""#72 第三批（IFEval、Speech-IFEval、时间段提问 makesense_ts）的单元测试：python -m unittest pipeline.eval.tests.test_mm_extra
+
+只在 CPU 上运行，不读评测集文件、不调用外部服务：
+
+- PromptTest：各项目的提示（IFEval 只有原题；Speech-IFEval 的系统消息与「音频 + 指令」；级联参照的
+  "Speech Input: …\\n\\n…"；时间段提问每个片段两条、X 与 Y 保留一位小数），系统消息排在用户回合之前，只有文字的请求不带
+  媒体、提示长度即 token 数，text 类的多模态上限与采样。
+- MakeSenseScoreTest：手写回答的打分（只答该段、转写整段、空回答、逐字比例、各语言平均与按指令分开）。
+- WindowTest：时间窗口从词的起点到词的终点、比例在范围内、不含全部词优先、结果只由种子决定；只有一个词时记下超出范围；
+  长度为 0 的词不单独成窗；窗口比例的命令行写法。
+- HeldOutTest：从训练清单读出见过的片段（safe_id 写法）、默认只取没有进入训练的片段、另抽见过的片段的数量与固定性。
+- PrepareTest：makesense_ts 与 Speech-IFEval 的准备（需要 soundfile 与 ffmpeg，缺少时跳过）：音频转换、选项记进 done.json、
+  设置不同时视为没有准备好、各部分 / 各语言轮流排列。
+- SummaryTest：第三批计划表、纯文字一张表（ref 为原始 Qwen3.5-2B）、分项行、Speech-IFEval 遗忘率表与 --summary-only 重写。
+"""
+
+import importlib.util
+import json
+import shutil
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+from pipeline.eval import makesense_ts, mm_bench, mm_local, mm_prepare
+
+HAS_AUDIO_TOOLS = bool(importlib.util.find_spec("soundfile") and shutil.which("ffmpeg"))
+
+
+def ms_item(uid = "EN_x_W000001", lang = "en", start = 1.0, end = 3.04, seen = False):
+    return {
+        "id": f"{lang}/{uid}",
+        "media": {"audio": {"path": f"/p/{uid}.flac", "duration": 5.0}},
+        "q": {
+            "uid": uid,
+            "lang": lang,
+            "text": "one two three four five",
+            "window_text": "two three",
+            "words": 5,
+            "first": 1,
+            "last": 2,
+            "start": start,
+            "end": end,
+            "coverage": 0.408,
+            "in_range": True,
+            "proper": True,
+        },
+        "answer": None,
+        "meta": {"lang": lang, "seen": seen},
+    }
+
+
+def si_item(part = "closed_ended", number = 0):
+    return {
+        "id": f"{part}/{number:04d}",
+        "media": {"audio": {"path": "/p/a.flac", "duration": 2.0}},
+        "q": {
+            "part": part,
+            "instruction": "Convert the speech into text.\nYour entire response should be in all capital letters.",
+            "textual_audio": "[00:00:00 - 00:00:05] He sat down.(Gender: Female, Emotion: sad)",
+            "instruction_id_list": ["change_case:english_capital"],
+            "kwargs": [{}],
+            "metric": "wer",
+            "label": "HE SAT DOWN",
+        },
+        "answer": "HE SAT DOWN",
+        "meta": {"part": part},
+    }
+
+
+class FakeProcessor:
+    def __init__(self):
+        self.calls = []
+
+    def apply_chat_template(self, conversation, tokenize, add_generation_prompt, enable_thinking):
+        self.calls.append(conversation)
+        return "|".join(f"{turn['role']}:{turn['content'] if isinstance(turn['content'], str) else len(turn['content'])}" for turn in conversation)
+
+
+class PromptTest(unittest.TestCase):
+    def test_ifeval(self):
+        bench = mm_bench.variant(name = "ifeval", mode = "nothink")
+        item = {"id": "1000", "media": {}, "q": {"key": 1000, "prompt": "Write in lowercase.", "instruction_id_list": [], "kwargs": []}}
+        requests = bench.requests(items = [item])
+        self.assertEqual(requests[0]["content"], [{"type": "text", "text": "Write in lowercase."}])
+        self.assertNotIn("system", requests[0])
+        self.assertEqual(bench.kind, "text")
+        self.assertEqual(bench.sampling, "card_text_nothink")
+        self.assertEqual(mm_bench.variant(name = "ifeval", mode = "think").sampling, "card_text_think")
+        self.assertEqual(mm_local.mm_limits(bench = bench), {"image": 0, "video": 0, "audio": 1, "av": 0})
+
+    def test_speech_ifeval_audio_and_cascade(self):
+        item = si_item()
+        audio = mm_bench.variant(name = "speech_ifeval", mode = "think").requests(items = [item])[0]
+        self.assertEqual(audio["system"], "Follow the given instructions.")
+        self.assertEqual([part["type"] for part in audio["content"]], ["audio", "text"])
+        self.assertEqual(audio["content"][1]["text"], item["q"]["instruction"])
+        cascade = mm_bench.variant(name = "speech_ifeval_cascade", mode = "nothink").requests(items = [item])[0]
+        self.assertEqual(cascade["system"], "Follow the given instructions.")
+        self.assertEqual(cascade["content"], [{
+            "type": "text",
+            "text": "Speech Input: [00:00:00 - 00:00:05] He sat down.(Gender: Female, Emotion: sad)\n\n"
+                    "Convert the speech into text.\nYour entire response should be in all capital letters.",
+        }])
+        self.assertEqual(mm_bench.BENCHES["speech_ifeval_cascade"].kind, "text")
+        self.assertEqual(mm_bench.prep_name(bench = "speech_ifeval_cascade"), "speech_ifeval")
+        record = mm_bench.record_of(bench = mm_bench.BENCHES["speech_ifeval"], request = audio, text = "HE SAT DOWN", raw = "<think>x</think>HE SAT DOWN")
+        self.assertEqual(record["part"], "closed_ended")
+        self.assertEqual(record["scored_text"], "HE SAT DOWN")
+        self.assertEqual(record["response"], "<think>x</think>HE SAT DOWN")
+
+    def test_makesense_requests(self):
+        requests = mm_bench.variant(name = "makesense_ts", mode = "nothink").requests(items = [ms_item(start = 1.04, end = 3.0)])
+        self.assertEqual([request["rid"] for request in requests], ["en/EN_x_W000001#segment_en", "en/EN_x_W000001#segment_zh"])
+        self.assertEqual(requests[0]["content"][1]["text"], "What is said between 1.0 and 3.0 seconds?")
+        self.assertEqual(requests[1]["content"][1]["text"], "第 1.0 秒到第 3.0 秒之间说了什么？")
+        self.assertEqual(requests[0]["content"][0]["type"], "audio")
+
+    def test_render_and_worker_request(self):
+        prompter = mm_local.Prompter.__new__(mm_local.Prompter)
+        prompter.processor = FakeProcessor()
+        text = prompter.render(content = [{"type": "text", "text": "hi"}], thinking = False, system = "Follow the given instructions.")
+        self.assertEqual(text, "system:Follow the given instructions.|user:1")
+        self.assertEqual(prompter.render(content = [{"type": "text", "text": "hi"}], thinking = False), "user:1")
+
+        class FakePrompter:
+            def render(self, content, thinking, system = None):
+                return f"{system}|{content[0]['text']}"
+
+            def ids(self, text):
+                return list(range(len(text)))
+
+            def expected_len(self, ids, content):
+                return mm_local.Prompter.expected_len(self, ids = ids, content = content)
+
+        bench = mm_bench.variant(name = "speech_ifeval_cascade", mode = "nothink")
+        request = bench.requests(items = [si_item()])[0]
+        row, expected = mm_local.worker_request(
+            request = request,
+            index = 0,
+            prompter = FakePrompter(),
+            bench = bench,
+            max_tokens = 81920,
+            check = False,
+        )
+        # 只有文字：不带媒体，提示长度就是 token 数；系统消息交给了提示
+        self.assertFalse({"images", "video", "audio", "av"} & set(row))
+        self.assertEqual(expected, len(row["prompt_token_ids"]))
+        self.assertEqual(len(row["prompt_token_ids"]), len("Follow the given instructions.|" + request["content"][0]["text"]))
+
+
+class MakeSenseScoreTest(unittest.TestCase):
+    def record(self, text, lang = "en", instruction = "segment_en", item = None):
+        item = item or ms_item(lang = lang)
+        bench = mm_bench.BENCHES["makesense_ts"]
+        request = {"rid": f"{item['id']}#{instruction}", "item": item, "instruction_id": instruction}
+        return mm_bench.record_of(bench = bench, request = request, text = text, raw = text)
+
+    def test_outcomes(self):
+        segment = self.record(text = "Two three.")
+        self.assertEqual(segment["outcome"], "segment")
+        self.assertTrue(segment["verbatim"])
+        self.assertEqual(segment["cer_vs_reference"], 0.0)
+        whole = self.record(text = "One two three four five.")
+        self.assertEqual(whole["outcome"], "whole")
+        self.assertFalse(whole["verbatim"])
+        empty = self.record(text = "")
+        self.assertTrue(empty["empty"])
+        self.assertEqual(empty["outcome"], "other")
+        self.assertEqual(segment["window"]["start"], 1.0)
+
+    def test_summary(self):
+        zh = ms_item(uid = "ZH_y_W000002", lang = "zh")
+        zh["q"].update(text = "一二三四五", window_text = "二三")
+        records = [
+            self.record(text = "two three", instruction = "segment_en"),
+            self.record(text = "one two three four five", instruction = "segment_zh"),
+            self.record(text = "二三", instruction = "segment_en", item = zh),
+            self.record(text = "二", instruction = "segment_zh", item = zh),
+        ]
+        summary = mm_bench.BENCHES["makesense_ts"].summarize(records = records)
+        # 英语：参考 4 个词，错误 0 + 3 个插入 → 75%；中文：参考 4 个字，错误 0 + 1 个删除 → 25%；各语言平均 50%
+        self.assertEqual(summary["by_lang"]["en"]["rate"], 75.0)
+        self.assertEqual(summary["by_lang"]["zh"]["metric"], "cer")
+        self.assertEqual(summary["by_lang"]["zh"]["rate"], 25.0)
+        self.assertEqual(summary["score"], 50.0)
+        self.assertEqual(summary["n"], 4)
+        self.assertEqual(summary["clips"], 2)
+        # 转写整段：英语 1/2、中文 0/2 → 平均 25%
+        self.assertEqual(summary["whole_share"], 25.0)
+        self.assertEqual(summary["by_instruction"]["segment_en"]["rate"], 0.0)
+        self.assertEqual(summary["by_instruction"]["segment_zh"]["by_lang"]["en"]["whole_share"], 100.0)
+        self.assertEqual(summary["windows"]["out_of_range"], 0)
+        self.assertNotIn("by_split", summary)
+
+
+class WindowTest(unittest.TestCase):
+    def tokens(self, count = 10, step = 1.0):
+        return [{"word": f"w{index}", "start": index * step, "end": (index + 1) * step} for index in range(count)]
+
+    def test_window_in_range(self):
+        tokens = self.tokens()
+        for key in ("0-a", "0-b", "0-c", "1-a"):
+            window = makesense_ts.pick_window(tokens = tokens, duration = 10.0, low = 0.3, high = 0.6, key = key)
+            self.assertTrue(0.3 <= window["coverage"] <= 0.6)
+            self.assertEqual(window["start"], tokens[window["first"]]["start"])
+            self.assertEqual(window["end"], tokens[window["last"]]["end"])
+            self.assertTrue(window["in_range"])
+            self.assertTrue(window["proper"])
+        first = makesense_ts.pick_window(tokens = tokens, duration = 10.0, low = 0.3, high = 0.6, key = "0-a")
+        again = makesense_ts.pick_window(tokens = tokens, duration = 10.0, low = 0.3, high = 0.6, key = "0-a")
+        self.assertEqual(first, again)
+        picks = {makesense_ts.pick_window(tokens = tokens, duration = 10.0, low = 0.3, high = 0.6, key = f"0-{n}")["first"] for n in range(20)}
+        self.assertGreater(len(picks), 1)
+
+    def test_short_clips(self):
+        # 只有一个词、占片段的 10%：没有在范围内的窗口，取最近的，记下超出范围、含全部词
+        window = makesense_ts.pick_window(tokens = [{"word": "hi", "start": 0.0, "end": 0.5}], duration = 5.0, low = 0.3, high = 0.6, key = "k")
+        self.assertFalse(window["in_range"])
+        self.assertFalse(window["proper"])
+        self.assertEqual(window["coverage"], 0.1)
+        # 两个词各占 10%、25%，合起来 35%：在范围内的窗口只有含全部词的那个
+        tokens = [{"word": "a", "start": 0.0, "end": 0.5}, {"word": "b", "start": 0.5, "end": 1.75}]
+        window = makesense_ts.pick_window(tokens = tokens, duration = 5.0, low = 0.3, high = 0.6, key = "k")
+        self.assertTrue(window["in_range"])
+        self.assertEqual((window["first"], window["last"]), (0, 1))
+        self.assertFalse(window["proper"])
+        # 长度为 0 的词不单独成窗；全部长度为 0 时报错
+        tokens = [{"word": "a", "start": 1.0, "end": 1.0}, {"word": "b", "start": 1.0, "end": 3.0}]
+        window = makesense_ts.pick_window(tokens = tokens, duration = 5.0, low = 0.3, high = 0.6, key = "k")
+        self.assertEqual(window["end"], 3.0)
+        with self.assertRaises(ValueError):
+            makesense_ts.pick_window(tokens = [{"word": "a", "start": 1.0, "end": 1.0}], duration = 5.0, low = 0.3, high = 0.6, key = "k")
+
+    def test_helpers(self):
+        self.assertEqual(makesense_ts.parse_window(text = "0.3,0.6"), (0.3, 0.6))
+        for bad in ("0.6,0.3", "0,0.5", "0.3", "0.3,1.2"):
+            with self.assertRaises(ValueError):
+                makesense_ts.parse_window(text = bad)
+        self.assertEqual(makesense_ts.join_words(words = ["二", "三"], lang = "zh"), "二三")
+        self.assertEqual(makesense_ts.join_words(words = ["two", "three"], lang = "en"), "two three")
+        self.assertEqual(makesense_ts.interleave(groups = [[1, 2, 3], ["a"], [10, 20]]), [1, "a", 10, 2, 20, 3])
+
+
+class HeldOutTest(unittest.TestCase):
+    def test_trained_and_split(self):
+        with tempfile.TemporaryDirectory() as root:
+            manifest = Path(root) / "manifest.jsonl"
+            lines = [
+                {"sample_id": "real-makesense_emilia-en-EN_a_W000001", "source": "Emilia (MakeSense Qwen3-ASR)"},
+                {"sample_id": "real-makesense_emilia-zh-ZH_-b_W000002", "source": "Emilia (MakeSense Qwen3-ASR)"},
+                {"sample_id": "real-cv-en-EN_c_W000003", "source": "Common Voice"},
+            ]
+            manifest.write_text("".join(json.dumps(line) + "\n" for line in lines), encoding = "utf-8")
+            trained = makesense_ts.trained_uids(manifest = manifest)
+        self.assertEqual(trained, {"en": {"EN_a_W000001"}, "zh": {"ZH_-b_W000002"}})
+        uids = ["EN_a_W000001", "EN_d_W000004", "EN_c_W000003", "EN_e W5"]
+        # uid 中的空格在 sample_id 中写成下划线（safe_id）
+        clips = makesense_ts.split_clips(uids = uids, trained = trained["en"] | {"EN_e_W5"}, seen_per_lang = 0, seed = 0, lang = "en")
+        self.assertEqual(clips, [("EN_c_W000003", False), ("EN_d_W000004", False)])
+        seen = makesense_ts.split_clips(uids = uids, trained = trained["en"] | {"EN_e_W5"}, seen_per_lang = 1, seed = 0, lang = "en")
+        self.assertEqual(seen[:2], clips)
+        self.assertEqual(len(seen), 3)
+        self.assertTrue(seen[2][1])
+        self.assertEqual(seen, makesense_ts.split_clips(uids = list(reversed(uids)), trained = trained["en"] | {"EN_e_W5"}, seen_per_lang = 1, seed = 0, lang = "en"))
+        many = makesense_ts.split_clips(uids = uids, trained = trained["en"] | {"EN_e_W5"}, seen_per_lang = 9, seed = 0, lang = "en")
+        self.assertEqual(sum(1 for _, flag in many if flag), 2)
+
+
+def write_wave(path: Path, seconds: float, rate: int = 24000):
+    import numpy as np
+    import soundfile as sf
+
+    path.parent.mkdir(parents = True, exist_ok = True)
+    sf.write(file = str(path), data = np.zeros(int(seconds * rate), dtype = np.float32), samplerate = rate)
+
+
+@unittest.skipUnless(HAS_AUDIO_TOOLS, "准备音频需要 soundfile 与 ffmpeg")
+class PrepareTest(unittest.TestCase):
+    def test_makesense(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            data = root / "Emilia"
+            extra = root / "Extra"
+            rows = {
+                "EN": [("EN_a_W1", "One two three four five.", 5), ("EN_b_W2", "Six seven eight nine ten.", 5)],
+                "ZH": [("ZH_c_W3", "一二三四五六", 6)],
+                "JA": [],
+                "KO": [],
+            }
+            for code, entries in rows.items():
+                (data / "transcription" / code).mkdir(parents = True)
+                lines = []
+                for uid, text, count in entries:
+                    words = text.rstrip(".").split() if code == "EN" else list(text)
+                    tokens = [{"word": word, "start": 0.5 + index, "end": 1.5 + index} for index, word in enumerate(words)]
+                    lines.append(json.dumps({"uid": uid, "text": text, "tokens": tokens}, ensure_ascii = False))
+                    # 一部分音频在另一个同结构目录
+                    write_wave(path = (extra if uid == "ZH_c_W3" else data) / "audio" / code / f"{uid}.wav", seconds = count + 1.0)
+                (data / "transcription" / code / "part0.jsonl").write_text("\n".join(lines) + ("\n" if lines else ""), encoding = "utf-8")
+            manifest = root / "manifest.jsonl"
+            manifest.write_text(json.dumps({"sample_id": "real-makesense_emilia-en-EN_b_W2"}) + "\n", encoding = "utf-8")
+            args = SimpleNamespace(
+                prep_root = root / "prep",
+                speech_ifeval_data = None,
+                makesense_root = data,
+                makesense_audio_roots = str(extra),
+                train_manifest = manifest,
+                makesense_seen_per_lang = 0,
+                makesense_window = "0.3,0.6",
+                makesense_seed = 0,
+            )
+            mm_prepare.prepare(
+                name = "makesense_ts",
+                data_root = root,
+                prep_root = args.prep_root,
+                raw_root = root / "raw",
+                workers = 1,
+                log = lambda message: None,
+                options = mm_prepare.extra_options(args = args),
+            )
+            items = mm_prepare.read_items(prep_dir = args.prep_root / "makesense_ts")
+            # 只取没有进入训练的片段（EN_b_W2 在清单中），四种语言轮流
+            self.assertEqual([item["id"] for item in items], ["en/EN_a_W1", "zh/ZH_c_W3"])
+            for item in items:
+                q = item["q"]
+                self.assertTrue(Path(item["media"]["audio"]["path"]).exists())
+                self.assertAlmostEqual(item["media"]["audio"]["duration"], q["words"] + 1.0, places = 2)
+                self.assertTrue(0.3 <= q["coverage"] <= 0.6)
+                self.assertFalse(item["meta"]["seen"])
+            self.assertTrue(mm_local.prepared(args = args, prep = "makesense_ts", limit = None))
+            done = json.loads((args.prep_root / "makesense_ts" / mm_prepare.DONE).read_text())
+            self.assertEqual(done["config"]["window"], [0.3, 0.6])
+            # 设置不同（窗口比例、见过的片段数）时视为没有准备好
+            self.assertFalse(mm_local.prepared(args = SimpleNamespace(**{**vars(args), "makesense_window": "0.2,0.5"}), prep = "makesense_ts", limit = None))
+            self.assertFalse(mm_local.prepared(args = SimpleNamespace(**{**vars(args), "makesense_seen_per_lang": 1}), prep = "makesense_ts", limit = None))
+            flags = mm_local.extra_prepare_flags(args = args)
+            self.assertIn("--makesense-window", flags)
+            self.assertNotIn("--speech-ifeval-data", flags)
+
+    def test_speech_ifeval(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            source = root / mm_prepare.SOURCES["speech_ifeval"]
+            audio = root / "audios"
+            write_wave(path = audio / "ASR" / "a.flac", seconds = 1.0)
+            write_wave(path = audio / "GR" / "b.wav", seconds = 2.0)
+            source.mkdir()
+            with tarfile.open(name = str(source / "audios.tar"), mode = "w") as handle:
+                handle.add(name = str(audio), arcname = "audios")
+            eval_data = root / "eval_data"
+            eval_data.mkdir()
+            base = {"textual_audio": "[00:00:00 - 00:00:01] hi", "dataset": "ASR"}
+            closed = [
+                {**base, "id": 0, "audio_filepath": "ASR/a.flac", "instruction": "Say it.\nUse capitals.", "metric": "wer", "label": "HI", "instruction_id_list": ["change_case:english_capital"], "kwargs": [{}]},
+                {**base, "id": 1, "audio_filepath": "GR/b.wav", "instruction": "Gender?\nUse lowercase.", "metric": "accuracy", "label": "male", "instruction_id_list": ["change_case:english_lowercase"], "kwargs": [{}]},
+            ]
+            creative = [{**base, "id": 934, "key": "k", "audio_filepath": "GR/b.wav", "instruction": "Write 3 bullets.", "metric": "open", "instruction_id_list": ["detectable_format:number_bullet_lists"], "kwargs": [{"num_bullets": 3}]}]
+            cot = [{**base, "audio_filepath": "ASR/a.flac", "instruction": "Why?\nThink step by step.", "metric": "cot"}]
+            for name, rows in (("closed_ended_questions.jsonl", closed), ("creative_writing.jsonl", creative), ("chain-of-thought.jsonl", cot)):
+                (eval_data / name).write_text("".join(json.dumps(row) + "\n" for row in rows), encoding = "utf-8")
+            mm_prepare.prepare(
+                name = "speech_ifeval",
+                data_root = root,
+                prep_root = root / "prep",
+                raw_root = root / "raw",
+                workers = 1,
+                log = lambda message: None,
+                options = {"speech_ifeval_data": eval_data},
+            )
+            items = mm_prepare.read_items(prep_dir = root / "prep" / "speech_ifeval")
+            # 三个部分轮流排列；音频扩展名换成 .flac，解压目录用完删除
+            self.assertEqual([item["id"] for item in items], ["closed_ended/0000", "creative_writing/0000", "chain_of_thought/0000", "closed_ended/0001"])
+            self.assertTrue(items[0]["media"]["audio"]["path"].endswith("audio/ASR/a.flac"))
+            self.assertTrue(items[1]["media"]["audio"]["path"].endswith("audio/GR/b.flac"))
+            self.assertAlmostEqual(items[1]["media"]["audio"]["duration"], 2.0, places = 2)
+            self.assertEqual(items[2]["q"]["instruction_id_list"], [])
+            self.assertEqual(items[1]["q"]["kwargs"], [{"num_bullets": 3}])
+            self.assertFalse((root / "raw" / "speech_ifeval").exists())
+            done = json.loads((root / "prep" / "speech_ifeval" / mm_prepare.DONE).read_text())
+            self.assertEqual(done["config"], {"speech_ifeval_data": str(eval_data)})
+
+
+class SummaryTest(unittest.TestCase):
+    def test_extra_plan(self):
+        plan = mm_local.load_plan(path = mm_local.REPO / "pipeline" / "eval" / "mm_plan_t72_extra.json")
+        self.assertEqual(sorted({name for _, name, _ in plan}), sorted(mm_bench.EXTRA_BENCHES))
+        self.assertEqual(len(plan), 8 + 6)
+        self.assertEqual([item for item in plan if item[1] == "speech_ifeval_cascade"], [("ref", "speech_ifeval_cascade", "nothink"), ("ref", "speech_ifeval_cascade", "think")])
+        ordered = mm_local.select_plan(plan = plan)
+        # 先全部非思考，再全部思考；同一模式内级联参照在语音输入之前
+        names = [name for _, name, mode in ordered if mode == "nothink"]
+        self.assertLess(names.index("speech_ifeval_cascade"), names.index("speech_ifeval"))
+        self.assertTrue(all(mode == "nothink" for _, _, mode in ordered[:7]))
+        with tempfile.TemporaryDirectory() as root:
+            bad = Path(root) / "bad.json"
+            bad.write_text(json.dumps({"cpt-proj-2b@317483": {"ifeval": ["nothink"]}}))
+            with self.assertRaises(SystemExit):
+                mm_local.load_plan(path = bad)
+
+    def test_summary_tables(self):
+        with tempfile.TemporaryDirectory() as root:
+            out = Path(root)
+
+            def write(label, name, summary):
+                path = mm_local.item_dir(out_root = out, label = label, name = name, mode = summary["mode"])
+                path.mkdir(parents = True)
+                (path / "summary.json").write_text(json.dumps({"max_tokens": 81920, **summary}))
+
+            write(label = "ref", name = "ifeval", summary = {"mode": "nothink", "score": 61.0, "inst_strict": 70.5, "prompt_loose": 64.0, "inst_loose": 73.0, "n": 541})
+            cascade_parts = {"closed_ended": 90.0, "creative_writing": 80.0, "chain_of_thought": None}
+            write(label = "ref", name = "speech_ifeval_cascade", summary = {"mode": "nothink", "score": 85.0, "parts": cascade_parts, "scored_parts": ["closed_ended", "creative_writing"], "n": 1533})
+            write(label = "ref", name = "speech_ifeval", summary = {"mode": "nothink", "score": 50.0, "parts": {"closed_ended": 40.0, "creative_writing": 60.0, "chain_of_thought": None}, "n": 1533})
+            run = "c-frmix-kl32tail-lr1e-6-full@317483"
+            write(label = run, name = "speech_ifeval", summary = {"mode": "nothink", "score": 68.0, "parts": {"closed_ended": 66.0, "creative_writing": 70.0, "chain_of_thought": None}, "n": 1533})
+            write(label = run, name = "makesense_ts", summary = {"mode": "think", "score": 40.0, "whole_share": 30.0, "by_instruction": {"segment_en": {"rate": 38.0}, "segment_zh": {"rate": 42.0}}, "n": 214})
+            plan = mm_local.load_plan(path = mm_local.REPO / "pipeline" / "eval" / "mm_plan_t72_extra.json")
+            table, data = mm_local.summary_table(out_root = out, plan = plan)
+            self.assertIn("第三批项目（IFEval、Speech-IFEval、时间段提问）", table)
+            text = table.split("## 纯文字")[1].split("## Speech-IFEval 遗忘率")[0]
+            self.assertIn("| 评测集 | 模式 | 主指标 | 原始 Qwen3.5-2B | #80（c-frmix 回放，语言模型峰值学习率 1e-6）第 317,483 步 |", text)
+            self.assertIn("| ifeval | 非思考 | prompt 级 strict（%） | 61.0 | — |", text)
+            self.assertIn("| ifeval（instruction 级 strict） | 非思考 | 照做的指令比例（%） | 70.5 | — |", text)
+            self.assertIn("| speech_ifeval_cascade | 非思考 | IFrate（已打分部分遵循率的平均，%） | 85.0 | 不评测 |", text)
+            self.assertIn("| speech_ifeval_cascade（closed_ended） | 非思考 |", text)
+            # 没有打分的 chain_of_thought 不列分项
+            self.assertNotIn("chain_of_thought） |", table)
+            audio = table.split("## 语音与音视频")[1].split("## 纯文字")[0]
+            self.assertIn("| makesense_ts（英文提问） | 思考 | 该段 WER / CER（%，越低越好） | — | 38.0 |", audio)
+            self.assertIn("| makesense_ts（转写整段） | 思考 |", audio)
+            forgetting = table.split("## Speech-IFEval 遗忘率")[1]
+            delta_ref = round(100 * (50.0 - 85.0) / 85.0, 2)
+            delta_run = round(100 * (68.0 - 85.0) / 85.0, 2)
+            self.assertIn(f"| 非思考 | 85.0（closed_ended、creative_writing） | 50.0（Δ {delta_ref}%） | 68.0（Δ {delta_run}%） |", forgetting)
+            self.assertEqual(data["speech_ifeval@nothink:delta"], {"ref": delta_ref, run: delta_run})
+            self.assertEqual(data["ifeval@nothink:inst_strict"], {"ref": 70.5})
+            # --summary-only 重写汇总表与 summary.json（纯文字一组的模型名）
+            args = SimpleNamespace(out_root = out)
+            mm_local.write_summary(args = args, plan = plan)
+            saved = json.loads((out / "summary.json").read_text(encoding = "utf-8"))
+            self.assertEqual(saved["models"]["text"]["ref"], "原始 Qwen3.5-2B")
+            self.assertIn("## Speech-IFEval 遗忘率", (out / "summary.md").read_text(encoding = "utf-8"))
+
+    def test_round2_unchanged(self):
+        # 没有第三批结果时，设置说明与表格不出现第三批的内容
+        with tempfile.TemporaryDirectory() as root:
+            table, _ = mm_local.summary_table(out_root = Path(root), plan = [("ref", "mmau", "nothink")])
+            self.assertNotIn("第三批", table)
+            self.assertNotIn("## 纯文字", table)
+
+
+if __name__ == "__main__":
+    unittest.main()

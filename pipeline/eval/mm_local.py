@@ -43,6 +43,14 @@ checkpoint-<7 位步数>/ 中的 language_model.safetensors 与 projector.safete
 评测时语音问答照常用对话格式。检查点文件不存在的模型（例如还没有训练完的 cpt-proj-2b）记为失败并跳过，其他模型照常做。
 汇总表只列计划中的模型，列名写明各标签是什么模型（原版 Qwen3.5-2B 不能接收音频），见 model_name。
 
+第三批（计划表 pipeline/eval/mm_plan_t72_extra.json，结果放在单独的 --out-root，免得改写第二轮的汇总表）：ifeval（只有
+文字）、speech_ifeval（语音输入）与 speech_ifeval_cascade（官方的级联参照：音频的文字描述代替音频，只有文字）、makesense_ts
+（时间段提问）。只有文字的项目（kind 为 text）同样载入完整的融合模型，请求中没有媒体，ref 即原始 Qwen3.5-2B；采样用模型卡
+「文本任务」的设置。打分：ifeval 用 pipeline/eval/ifeval（--py-ifeval）；Speech-IFEval 的两个规则部分用官方版本的
+pipeline/eval/speech_ifeval（--py-ifeval），chain_of_thought 部分只在给了 --cot-judge-base-url、--cot-judge-model 时由判定
+模型打分（pipeline/eval/speech_ifeval/cot_judge.py，也可以事后补判），没有判定时 IFrate 只计规则部分并注明；makesense_ts
+在本进程中按 pipeline/eval/scoring.py 打分。汇总表另有「纯文字」一张表与 Speech-IFEval 的遗忘率表。
+
 --check K：对每个评测集取前 K 条，同一份提示与媒体分别用 vLLM（贪心、首步 logits）与 transformers（融合模型自己的
 forward / generate，pipeline/eval/mm_hf.py，贪心、首步 logits）生成，比较展开后的提示 token、首步 logits 最大的 5 个 token
 与生成结果，写 <out-root>/<模型标签>/<评测集>@<模式>/check.json。transformers 一侧：纯音频用 --py-audio（有 soundfile），
@@ -99,6 +107,11 @@ MINUTES = {
     ("belebele", "nothink"): 20, ("belebele", "think"): 40,
     ("dailyomni", "nothink"): 40, ("dailyomni", "think"): 55,
     ("worldsense", "nothink"): 120, ("worldsense", "think"): 145,
+    # 第三批（按 2026-12-12 冒烟的吞吐估计）
+    ("ifeval", "nothink"): 6, ("ifeval", "think"): 25,
+    ("speech_ifeval_cascade", "nothink"): 8, ("speech_ifeval_cascade", "think"): 30,
+    ("speech_ifeval", "nothink"): 8, ("speech_ifeval", "think"): 30,
+    ("makesense_ts", "nothink"): 3, ("makesense_ts", "think"): 10,
 }
 METRIC = {
     "mmmu": "acc（validation）",
@@ -115,6 +128,10 @@ METRIC = {
     "belebele": "各语言 acc 平均",
     "dailyomni": "acc",
     "worldsense": "acc",
+    "ifeval": "prompt 级 strict（%）",
+    "speech_ifeval": "IFrate（已打分部分遵循率的平均，%）",
+    "speech_ifeval_cascade": "IFrate（已打分部分遵循率的平均，%）",
+    "makesense_ts": "该段 WER / CER（各语言平均，%，越低越好）",
 }
 
 
@@ -174,7 +191,8 @@ class Prompter:
         self.tokenizer = self.processor.tokenizer
         self.stamp_cache = {}
 
-    def render(self, content: list, thinking: bool) -> str:
+    def render(self, content: list, thinking: bool, system: str | None = None) -> str:
+        """展开一条请求的提示：用户回合为 content；system 给出时前面另有一条系统消息（Speech-IFEval）。"""
         parts = []
         for part in content:
             if part["type"] == "text":
@@ -185,8 +203,11 @@ class Prompter:
                 parts.append({"type": "video"})
             elif part["type"] == "audio":
                 parts.append({"type": "audio", "audio": part["path"]})
+        conversation = [{"role": "user", "content": parts}]
+        if system is not None:
+            conversation.insert(0, {"role": "system", "content": system})
         text = self.processor.apply_chat_template(
-            conversation = [{"role": "user", "content": parts}],
+            conversation = conversation,
             tokenize = False,
             add_generation_prompt = True,
             enable_thinking = thinking,
@@ -280,13 +301,14 @@ class GpuLock:
 
 
 def mm_limits(bench) -> dict:
-    """每条请求最多几张图、几段视频 / 音频 / 音视频。av 需要视觉塔，video 至少为 1（vLLM 在 image、video 都为 0 时不建视觉塔）。"""
+    """每条请求最多几张图、几段视频 / 音频 / 音视频。av 需要视觉塔，video 至少为 1（vLLM 在 image、video 都为 0 时不建视觉塔）。
+    只有文字的项目（text）与纯音频相同（载入的模型与纯音频的项目一样，请求中不带媒体）。"""
     limits = {"image": 0, "video": 0, "audio": 0, "av": 0}
     if bench.kind == "image":
         limits["image"] = int(bench.limit_mm.get("image", 1))
     elif bench.kind == "video":
         limits["video"] = 1
-    elif bench.kind == "audio":
+    elif bench.kind in ("audio", "text"):
         limits["audio"] = 1
     else:
         limits["video"] = 1
@@ -296,7 +318,7 @@ def mm_limits(bench) -> dict:
 
 def worker_request(request: dict, index: int, prompter: Prompter, bench, max_tokens: int, check: bool) -> tuple:
     """一条请求交给容器的写法（提示 token、媒体文件）与预期的展开长度。"""
-    text = prompter.render(content = request["content"], thinking = bench.thinking)
+    text = prompter.render(content = request["content"], thinking = bench.thinking, system = request.get("system"))
     ids = prompter.ids(text = text)
     row = {
         "index": index,
@@ -357,7 +379,13 @@ def run_vllm(args, model: dict, bench, requests: list, prompter: Prompter, job_d
         "max_num_seqs": 256,
         "max_num_batched_tokens": args.max_num_batched_tokens,
         "inflight_factor": 1.25,
-        "max_inflight": {"image": args.max_inflight_image, "video": args.max_inflight_video, "audio": args.max_inflight_audio, "av": args.max_inflight_av}[bench.kind],
+        "max_inflight": {
+            "image": args.max_inflight_image,
+            "video": args.max_inflight_video,
+            "audio": args.max_inflight_audio,
+            "av": args.max_inflight_av,
+            "text": args.max_inflight_text,
+        }[bench.kind],
         "seed": SEED,
         "log_every": 60.0,
         "limit_mm_per_prompt": mm_limits(bench = bench),
@@ -431,7 +459,7 @@ def run_hf(args, model: dict, bench, requests: list, prompter: Prompter, work_di
             media["av"] = avs[0]
         rows.append({
             "rid": request["rid"],
-            "prompt": prompter.render(content = content, thinking = bench.thinking),
+            "prompt": prompter.render(content = content, thinking = bench.thinking, system = request.get("system")),
             "media": media,
             "max_tokens": max_tokens,
             "first_logits": 5 if check else 0,
@@ -556,6 +584,10 @@ def evaluate(args, model: dict, name: str, mode: str, prompter: Prompter, log) -
         summary["unfinished_thinking"] = sum(1 for record in records if not record.get("finished_thinking", True))
     if name == "vb_ifeval":
         summary.update(score_ifeval(args = args, requests = requests, records = records, texts = texts, out_dir = out_dir))
+    if name == "ifeval":
+        summary.update(score_text_ifeval(args = args, requests = requests, records = records, texts = texts, out_dir = out_dir))
+    if name in ("speech_ifeval", "speech_ifeval_cascade"):
+        summary.update(score_speech_ifeval(args = args, requests = requests, records = records, texts = texts, out_dir = out_dir, log = log))
     tokens = [record["new_tokens"] for record in records]
     summary.update({
         "kind": bench.kind,
@@ -614,6 +646,19 @@ def score_ifeval(args, requests: list, records: list, texts: dict, out_dir: Path
             "n_new_tokens": record["new_tokens"],
             "capped": record.get("finish_reason") == "length",
         })
+    result = run_ifeval_scorer(args = args, inputs = inputs, responses = responses, out_dir = out_dir)
+    keys = IFEVAL_KEYS
+    return {
+        "score": round(number = 100 * sum(result[key] for key in keys) / 4, ndigits = 2),
+        "ifeval": {key: result[key] for key in keys},
+    }
+
+
+IFEVAL_KEYS = ("prompt_strict", "inst_strict", "prompt_loose", "inst_loose")
+
+
+def run_ifeval_scorer(args, inputs: list, responses: list, out_dir: Path) -> dict:
+    """写 ifeval_input.jsonl 与 ifeval.responses.jsonl，在 --py-ifeval 中运行 pipeline.eval.ifeval.score，返回 ifeval.json 的内容。"""
     input_path = out_dir / "ifeval_input.jsonl"
     responses_path = out_dir / "ifeval.responses.jsonl"
     input_path.write_text(data = "\n".join(json.dumps(obj = row, ensure_ascii = False) for row in inputs) + "\n", encoding = "utf-8")
@@ -628,12 +673,83 @@ def score_ifeval(args, requests: list, records: list, texts: dict, out_dir: Path
         code = subprocess.run(args = command, cwd = REPO, stdin = subprocess.DEVNULL, stdout = handle, stderr = subprocess.STDOUT, check = False).returncode
     if code != 0:
         raise RuntimeError(f"IFEval 打分退出码 {code}，日志 {out_dir / 'ifeval_score.log'}")
-    result = json.loads(s = (out_dir / "ifeval.json").read_text(encoding = "utf-8"))
-    keys = ("prompt_strict", "inst_strict", "prompt_loose", "inst_loose")
+    return json.loads(s = (out_dir / "ifeval.json").read_text(encoding = "utf-8"))
+
+
+def score_text_ifeval(args, requests: list, records: list, texts: dict, out_dir: Path) -> dict:
+    """IFEval（只有文字，google/IFEval）：用 pipeline.eval.ifeval.score 判定，题目字段原样交给官方规则（与 text_bench 相同）。
+    主指标为 prompt 级 strict（%）；instruction 级 strict、prompt 级 loose、instruction 级 loose 另列（%）。"""
+    inputs = []
+    responses = []
+    for request, record in zip(requests, records):
+        q = request["item"]["q"]
+        inputs.append({key: q[key] for key in ("key", "prompt", "instruction_id_list", "kwargs")})
+        responses.append({
+            "key": q["key"],
+            "prompt": q["prompt"],
+            "response": texts[request["rid"]],
+            "n_new_tokens": record["new_tokens"],
+            "capped": record.get("finish_reason") == "length",
+        })
+    result = run_ifeval_scorer(args = args, inputs = inputs, responses = responses, out_dir = out_dir)
     return {
-        "score": round(number = 100 * sum(result[key] for key in keys) / 4, ndigits = 2),
-        "ifeval": {key: result[key] for key in keys},
+        "score": round(number = 100 * result["prompt_strict"], ndigits = 2),
+        **{key: round(number = 100 * result[key], ndigits = 2) for key in IFEVAL_KEYS if key != "prompt_strict"},
+        "ifeval": {key: result[key] for key in IFEVAL_KEYS},
+        "tiers": result.get("tiers"),
     }
+
+
+def score_speech_ifeval(args, requests: list, records: list, texts: dict, out_dir: Path, log) -> dict:
+    """Speech-IFEval（语音输入与级联参照相同）：closed_ended、creative_writing 用官方版本的规则（pipeline.eval.speech_ifeval.score，
+    在 --py-ifeval 中运行）判定，写 speech_ifeval.responses.jsonl、speech_ifeval.json 与逐条的 speech_ifeval.items.jsonl；
+    chain_of_thought 在给了判定模型时由 cot_judge 判定（cot_judge.jsonl），没有时不打分。返回 summary.json 的字段。"""
+    from pipeline.eval import speech_ifeval
+    from pipeline.eval.speech_ifeval import cot_judge
+
+    rows = []
+    for request in requests:
+        q = request["item"]["q"]
+        if q["part"] in speech_ifeval.RULE_PARTS:
+            rows.append({
+                "rid": request["rid"],
+                "part": q["part"],
+                "instruction_id_list": q["instruction_id_list"],
+                "kwargs": q["kwargs"],
+                "response": texts[request["rid"]],
+            })
+    parts = {}
+    rule = {}
+    if rows:
+        responses_path = out_dir / "speech_ifeval.responses.jsonl"
+        responses_path.write_text(data = "\n".join(json.dumps(obj = row, ensure_ascii = False) for row in rows) + "\n", encoding = "utf-8")
+        command = [
+            str(args.py_ifeval), "-m", "pipeline.eval.speech_ifeval.score",
+            "--responses", str(responses_path),
+            "--output", str(out_dir / "speech_ifeval.json"),
+        ]
+        with open(file = out_dir / "speech_ifeval_score.log", mode = "a", encoding = "utf-8") as handle:
+            code = subprocess.run(args = command, cwd = REPO, stdin = subprocess.DEVNULL, stdout = handle, stderr = subprocess.STDOUT, check = False).returncode
+        if code != 0:
+            raise RuntimeError(f"Speech-IFEval 打分退出码 {code}，日志 {out_dir / 'speech_ifeval_score.log'}")
+        rule = json.loads(s = (out_dir / "speech_ifeval.json").read_text(encoding = "utf-8"))["parts"]
+        parts.update({part: value["following_rate"] for part, value in rule.items()})
+    cot = None
+    cot_rows = cot_judge.cot_rows(records = records)
+    if cot_rows and args.cot_judge_base_url:
+        judge = cot_judge.Judge(
+            base_url = args.cot_judge_base_url,
+            model = args.cot_judge_model,
+            api_key = cot_judge.api_key_from(env_name = args.cot_judge_api_key_env),
+        )
+        log(f"chain_of_thought：{len(cot_rows)} 条交给判定模型（{args.cot_judge_workers} 个并发）")
+        results = cot_judge.judge_rows(rows = cot_rows, judge = judge, workers = args.cot_judge_workers)
+        cot_judge.write_results(path = out_dir / "cot_judge.jsonl", results = results)
+        cot = cot_judge.summarize(results = results)
+        parts[cot_judge.PART] = cot["following_rate"]
+    fields = speech_ifeval.summary_fields(parts = parts, cot = cot)
+    fields["rule_parts"] = rule
+    return fields
 
 
 def bench_markdown(summary: dict) -> str:
@@ -757,10 +873,39 @@ def check(args, model: dict, name: str, mode: str, prompter: Prompter, log) -> d
 # ---------------------------------------------------------------- 汇总表
 
 
-# 汇总表中另列的分项（summary.json 有这个字段时才列）：评测集 → [(字段, 行名, 指标说明)]
+# 汇总表中另列的分项（summary.json 有这个字段、且不为空时才列；字段可以用 a.b 指嵌套的值）：评测集 → [(字段, 行名, 指标说明)]
+SPEECH_IFEVAL_ROWS = [
+    ("parts.closed_ended", "（closed_ended）", "遵循率（%，官方规则判定）"),
+    ("parts.creative_writing", "（creative_writing）", "遵循率（%，官方规则判定）"),
+    ("parts.chain_of_thought", "（chain_of_thought）", "遵循率（%，LLM 判定）"),
+]
 EXTRA_ROWS = {
     "mmmu": [("final_first_acc", "mmmu（结尾答案）", "acc（选择题先取回答结尾明确写出的答案，找不到时用官方规则；开放题同官方）")],
+    "ifeval": [
+        ("inst_strict", "ifeval（instruction 级 strict）", "照做的指令比例（%）"),
+        ("prompt_loose", "ifeval（prompt 级 loose）", "全部指令都照做的提问比例（%，宽松判定）"),
+        ("inst_loose", "ifeval（instruction 级 loose）", "照做的指令比例（%，宽松判定）"),
+    ],
+    "speech_ifeval": [(key, "speech_ifeval" + name, metric) for key, name, metric in SPEECH_IFEVAL_ROWS],
+    "speech_ifeval_cascade": [(key, "speech_ifeval_cascade" + name, metric) for key, name, metric in SPEECH_IFEVAL_ROWS],
+    "makesense_ts": [
+        ("by_instruction.segment_en.rate", "makesense_ts（英文提问）", "该段 WER / CER（%，越低越好）"),
+        ("by_instruction.segment_zh.rate", "makesense_ts（中文提问）", "该段 WER / CER（%，越低越好）"),
+        ("segment_share", "makesense_ts（只答该段）", "回答为该段转写的比例（%）"),
+        ("whole_share", "makesense_ts（转写整段）", "回答为整段片段转写的比例（%）"),
+        ("verbatim_share", "makesense_ts（逐字）", "与该段转写的字符错误率低于 0.3 的比例（%）"),
+    ],
 }
+
+
+def field(summary: dict, key: str):
+    """summary 中 key 指的值（a.b 为嵌套的值），没有时为 None。"""
+    value = summary
+    for part in key.split("."):
+        if not isinstance(value, dict) or part not in value:
+            return None
+        value = value[part]
+    return value
 MODE_NAME = {"nothink": "非思考", "think": "思考"}
 
 
@@ -805,6 +950,19 @@ def settings_text(results: dict | None = None) -> str:
         "停下的回答照常打分：思考模式没写完思考的按答错，非思考模式从截断处之前的文字中抽答案；是否本可以在之后答完无法判断。各表下"
         "列出原样循环、近似循环各停了多少条。以上设置用户 12-11 确认。\n"
         + llm_repeat_text(results = results)
+        + extra_settings_text(results = results)
+    )
+
+
+def extra_settings_text(results: dict | None) -> str:
+    """有第三批结果时的说明（只有文字的项目的采样、Speech-IFEval 的系统消息）；没有时为空。"""
+    names = {name for _, name, _ in (results or {}) if name in mm_bench.EXTRA_BENCHES}
+    if not names:
+        return ""
+    return (
+        "\n第三批项目（IFEval、Speech-IFEval、时间段提问）的生成上限、种子、循环检测与上面相同；只有文字的项目（IFEval、Speech-IFEval "
+        "的级联参照）与语音项目一样用模型卡「文本任务」的采样。Speech-IFEval 的语音输入与级联参照都按官方示例在前面加系统消息 "
+        "\"Follow the given instructions.\"。\n"
     )
 
 
@@ -842,6 +1000,9 @@ def near_wait_text(results: dict | None) -> str:
 # 模型，名称分开写清楚；标签名与目录名不变。
 VISION_KINDS = ("image", "video")
 AUDIO_KINDS = ("audio", "av")
+# 第三批的纯文字项目（IFEval、Speech-IFEval 级联参照）另成一张表，ref 为原始 Qwen3.5-2B
+TEXT_KINDS = ("text",)
+GROUP_KINDS = {"vision": VISION_KINDS, "audio": AUDIO_KINDS, "text": TEXT_KINDS}
 # 已知运行的说明：运行名 → (名称, 说明)
 KNOWN_RUNS = {
     "c-frmix-kl32tail-lr1e-6-full": (
@@ -858,10 +1019,12 @@ def audio_only(label: str) -> bool:
 
 
 def model_name(label: str, group: str) -> tuple:
-    """(汇总表中的名称, 表下的说明)。group 为 vision（识图、视频）或 audio（语音、音视频）。"""
+    """(汇总表中的名称, 表下的说明)。group 为 vision（识图、视频）、audio（语音、音视频）或 text（只有文字）。"""
     if label == "ref":
         if group == "vision":
             return "原始 Qwen3.5-2B", "原始的 Qwen3.5-2B（语言模型与视觉塔都是原版；识图、视频的输入不经过 projector）"
+        if group == "text":
+            return "原始 Qwen3.5-2B", "原始的 Qwen3.5-2B（输入只有文字，不经过音频塔与 projector）"
         return (
             "#80 起点（原始语言模型 + 只训练 2,700 步的 projector）",
             "原始 Qwen3.5-2B 的语言模型（冻结），加上用续写格式从随机初始化只训练 projector 的检查点：峰值学习率 3e-3、预热 12,000 步，"
@@ -884,6 +1047,8 @@ def model_name(label: str, group: str) -> tuple:
     name = f"{name}第 {int(step):,} 步" if name.endswith("）") else f"{name} 第 {int(step):,} 步"
     if group == "vision":
         return name, f"{description}，取第 {int(step):,} 步的检查点；语言模型换成该检查点（识图、视频的输入不经过 projector）"
+    if group == "text":
+        return name, f"{description}，取第 {int(step):,} 步的检查点；语言模型换成该检查点（输入只有文字，不经过 projector）"
     return name, f"{description}，取第 {int(step):,} 步的检查点；语言模型与 projector 都换成该检查点"
 
 
@@ -944,7 +1109,7 @@ def bench_table(results: dict, planned: set, group: str) -> tuple:
     主指标；计划中有、还没有结果的为 —，计划中没有的为「不评测」。表下另有生成中因循环提前结束的条数。计划中没有的模型
     不列。返回 (文字, 分数)。"""
     vision = group == "vision"
-    kinds = VISION_KINDS if vision else AUDIO_KINDS
+    kinds = GROUP_KINDS[group]
     planned_labels = {key[0] for key in planned}
     results = {key: value for key, value in results.items() if key[0] in planned_labels}
     keys = set(planned) | set(results)
@@ -977,8 +1142,8 @@ def bench_table(results: dict, planned: set, group: str) -> tuple:
         metric = METRIC.get(name, "acc") + cap_note(name = name, summaries = summaries)
         lines.append(f"| {name} | {MODE_NAME[mode]} | {metric} | " + " | ".join(cells) + " |" + card_cell)
         for key, row_name, row_metric in EXTRA_ROWS.get(name, []):
-            if any(key in summary for summary in summaries.values()):
-                values = [summaries[label].get(key) if label in summaries else None for label in labels]
+            if any(field(summary = summary, key = key) is not None for summary in summaries.values()):
+                values = [field(summary = summaries[label], key = key) if label in summaries else None for label in labels]
                 for label, value in zip(labels, values):
                     if value is not None:
                         data.setdefault(f"{name}@{mode}:{key}", {})[label] = value
@@ -1011,7 +1176,62 @@ def summary_table(out_root: Path, plan: list) -> tuple:
         parts.append("## 语音与音视频\n\n原版 Qwen3.5-2B 不能接收音频。各 projector 都用续写格式训练（音频标记后直接接转写和 <|endoftext|>，不套聊天"
             "模板）；评测时语音问答照常用对话格式。\n\n" + text)
         data.update(scores)
+    text, scores = bench_table(results = results, planned = planned, group = "text")
+    if text:
+        parts.append("## 纯文字\n\n输入只有文字（请求中没有音频），不经过音频塔与 projector。\n\n" + text)
+        data.update(scores)
+    text, scores = forgetting_table(results = results, planned = planned)
+    if text:
+        parts.append(text)
+        data.update(scores)
     return "\n".join(parts), data
+
+
+def forgetting_table(results: dict, planned: set) -> tuple:
+    """Speech-IFEval 的遗忘率表：每种模式一行，级联参照（ref 的 speech_ifeval_cascade）一列，计划中语音输入（speech_ifeval）的
+    各模型各一列，格子为「IFrate（Δ %）」；Δ 只用两边都打了分的部分（pipeline.eval.speech_ifeval.forgetting）。没有
+    speech_ifeval 结果时为空。返回 (文字, {"speech_ifeval@<模式>:delta": {标签: Δ}})。"""
+    from pipeline.eval import speech_ifeval
+
+    planned_labels = {key[0] for key in planned}
+    audio = {key: value for key, value in results.items() if key[1] == "speech_ifeval" and key[0] in planned_labels}
+    if not audio:
+        return "", {}
+    labels = label_order(labels = [key[0] for key in sorted(audio, key = str)])
+    names = [model_name(label = label, group = "audio")[0] for label in labels]
+    lines = [
+        "| 模式 | 级联参照（原始 Qwen3.5-2B 读音频的文字描述） | " + " | ".join(names) + " |",
+        "|" + " --- |" * (len(labels) + 2),
+    ]
+    data = {}
+    for mode in MODES:
+        if not any(key[2] == mode for key in audio):
+            continue
+        cascade = results.get(("ref", "speech_ifeval_cascade", mode))
+        cells = []
+        for label in labels:
+            summary = audio.get((label, "speech_ifeval", mode))
+            if summary is None:
+                cells.append("—")
+                continue
+            if cascade is None:
+                cells.append(f"{summary['score']}（没有级联参照）")
+                continue
+            result = speech_ifeval.forgetting(audio_parts = summary.get("parts") or {}, cascade_parts = cascade.get("parts") or {})
+            data.setdefault(f"speech_ifeval@{mode}:delta", {})[label] = result["delta"]
+            only = "" if result["parts"] == cascade.get("scored_parts") else f"，只计 {'、'.join(result['parts'])}"
+            cells.append(f"{result['ifrate_audio']}（Δ {result['delta']}%{only}）")
+        cascade_cell = "—" if cascade is None else f"{cascade['score']}（{'、'.join(cascade.get('scored_parts') or [])}）"
+        lines.append(f"| {MODE_NAME[mode]} | {cascade_cell} | " + " | ".join(cells) + " |")
+    text = (
+        "## Speech-IFEval 遗忘率\n\n"
+        "格子为 IFrate（%），括号中为遗忘率 Δ = (IFrate_语音输入 − IFrate_级联参照) / IFrate_级联参照（%，同一模式）。级联参照为原始 "
+        "Qwen3.5-2B 读官方给出的音频文字描述（textual_audio：时间、转写、性别与情绪）后回答同样的指令（官方参照系统的写法）。"
+        "IFrate 为已打分部分遵循率的平均：chain_of_thought 需要 LLM 判定，没有判定时只计 closed_ended、creative_writing，"
+        "与官方三个部分的平均不能直接比较；Δ 只用两边都打了分的部分。\n\n"
+        + "\n".join(lines) + "\n"
+    )
+    return text, data
 
 
 def write_summary(args, plan: list) -> None:
@@ -1020,7 +1240,8 @@ def write_summary(args, plan: list) -> None:
     (Path(args.out_root) / "summary.md").write_text(data = "# 多模态评测汇总（任务 #72）\n\n" + table, encoding = "utf-8")
     labels = label_order(labels = [label for label, _, _ in plan])
     models = {}
-    for group in ("vision", "audio"):
+    groups = ["vision", "audio"] + (["text"] if any(BENCHES[name].kind in TEXT_KINDS for _, name, _ in plan) else [])
+    for group in groups:
         shown = [label for label in labels if group == "audio" or not audio_only(label = label)]
         models[group] = {label: model_name(label = label, group = group)[0] for label in shown}
     write_json(
@@ -1073,6 +1294,7 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
     parser.add_argument("--max-inflight-video", default = 24, type = int, help = "视频请求同时交给 vLLM 的条数（每条的像素张量在内存中约 0.6 GB）")
     parser.add_argument("--max-inflight-audio", default = 128, type = int)
     parser.add_argument("--max-inflight-av", default = 16, type = int)
+    parser.add_argument("--max-inflight-text", default = 128, type = int, help = "只有文字的请求同时交给 vLLM 的条数")
     parser.add_argument(
         "--loop-check-every",
         default = LOOP_CHECK_EVERY,
@@ -1109,6 +1331,21 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
     parser.add_argument("--llm-start", default = 32768, type = int, help = "第一次判定时已生成的 token 数")
     parser.add_argument("--llm-every", default = 16384, type = int, help = "之后每多生成这么多 token 再判定一次")
     parser.add_argument("--llm-workers", default = 8, type = int, help = "宿主机上同时进行的判定请求数")
+    parser.add_argument(
+        "--cot-judge-base-url",
+        default = None,
+        help = "Speech-IFEval chain_of_thought 部分判定模型的 OpenAI 兼容地址（到 /v1 为止；不给时这一部分不打分）",
+    )
+    parser.add_argument("--cot-judge-model", default = None, help = "chain_of_thought 判定模型名")
+    parser.add_argument("--cot-judge-api-key-env", default = None, help = "存放 chain_of_thought 判定模型 API key 的环境变量名（本地服务可以不给）")
+    parser.add_argument("--cot-judge-workers", default = 8, type = int, help = "chain_of_thought 同时进行的判定请求数")
+    mm_prepare.add_extra_arguments(parser = parser)
+    parser.set_defaults(
+        speech_ifeval_data = work / "data" / "T72" / "speech_ifeval" / "src" / "data" / "eval_data",
+        makesense_root = Path("/home/luoxiao/workspace/MakeSense-dev/Emilia-Dataset"),
+        makesense_audio_roots = "/mnt/virtualDisk/dataset/audio/StreamingTranslation/Emilia-Dataset",
+        train_manifest = Path("/mnt/virtualDisk/dataset/audio/qwen3.5-asr/v2/train/manifest-v2b.jsonl"),
+    )
     parser.add_argument("--workers", default = 12, type = int, help = "准备数据的进程数")
     parser.add_argument("--limit", default = None, type = int, help = "每个评测集只做前这么多条请求（冒烟测试）")
     parser.add_argument("--check", default = 0, type = int, help = "大于 0 时只做 vLLM 与 transformers 的核对（每个评测集前这么多条）")
@@ -1138,7 +1375,7 @@ def load_plan(path: Path) -> list:
             for mode in modes:
                 if mode not in MODES:
                     raise SystemExit(f"计划 {path} 中有未知的模式：{label} {name} {mode}")
-                if audio_only(label = label) and BENCHES[name].kind in VISION_KINDS:
+                if audio_only(label = label) and BENCHES[name].kind in VISION_KINDS + TEXT_KINDS:
                     raise SystemExit(f"计划 {path} 中 {label} 只评测语音、音视频，不能评测 {name}")
                 items.append((label, name, mode))
     return items
@@ -1184,12 +1421,10 @@ def plan_text(args, items: list) -> str:
 
 
 def prepared(args, prep: str, limit: int | None) -> bool:
-    """准备目录已经写完、且覆盖要做的范围（limit 为 None 时要求完整准备过）。"""
-    prep_dir = Path(args.prep_root) / prep
-    if not mm_prepare.is_done(prep_dir = prep_dir):
-        return False
-    done = json.loads(s = (prep_dir / mm_prepare.DONE).read_text(encoding = "utf-8"))
-    return done.get("limit") is None or (limit is not None and limit <= done["limit"])
+    """准备目录已经写完、且覆盖要做的范围（limit 为 None 时要求完整准备过）；第三批中取决于选项的评测集（Speech-IFEval、
+    makesense_ts）另要求 done.json 中记下的设置与这次的选项相同。"""
+    config = mm_prepare.prep_config(name = prep, options = mm_prepare.extra_options(args = args))
+    return mm_prepare.done_matches(prep_dir = Path(args.prep_root) / prep, limit = limit, config = config)
 
 
 def start_prepare(args, preps: list, limit: int | None, log):
@@ -1210,10 +1445,24 @@ def start_prepare(args, preps: list, limit: int | None, log):
     ]
     if limit is not None:
         command += ["--limit", str(limit)]
+    command += extra_prepare_flags(args = args)
     log_path = Path(args.out_root) / "prepare.log"
     log(f"后台准备 {','.join(todo)}（日志 {log_path}）")
     handle = open(file = log_path, mode = "a", encoding = "utf-8")
     return subprocess.Popen(args = command, cwd = REPO, stdin = subprocess.DEVNULL, stdout = handle, stderr = subprocess.STDOUT)
+
+
+def extra_prepare_flags(args) -> list:
+    """第三批的选项原样交给后台的 mm_prepare（没有给出的不传）。"""
+    flags = []
+    for name in (
+        "speech_ifeval_data", "makesense_root", "makesense_audio_roots", "train_manifest",
+        "makesense_seen_per_lang", "makesense_window", "makesense_seed",
+    ):
+        value = getattr(args, name, None)
+        if value is not None and value != "":
+            flags += ["--" + name.replace("_", "-"), str(value)]
+    return flags
 
 
 def next_bench(args, pending: list, limit: int | None, process, log) -> tuple:
@@ -1262,6 +1511,8 @@ def main(argv: list | None = None) -> int:
         raise SystemExit("--llm-repeat-detection 需要 --llm-base-url、--llm-model，并且 --loop-check-every 大于 0")
     if args.loop_check_every > 0 and (args.loop_near_wait is None or args.loop_near_wait < 0):
         raise SystemExit(f"--loop-near-wait 必须是不小于 0 的整数（现在为 {args.loop_near_wait}）")
+    if bool(args.cot_judge_base_url) != bool(args.cot_judge_model):
+        raise SystemExit("--cot-judge-base-url 与 --cot-judge-model 要同时给出（都不给时 chain_of_thought 不打分）")
     limit = args.check or args.limit
     preps = list(dict.fromkeys(mm_bench.prep_name(bench = name) for _, name, _ in items))
     process = None if args.skip_prepare else start_prepare(args = args, preps = preps, limit = limit, log = log)
