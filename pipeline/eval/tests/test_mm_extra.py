@@ -9,19 +9,25 @@
   相同）另核对音频加时间戳的变体展开后的提示。
 - RemovedTest：带时间标签的音频输入（tsaudio）已经完全去掉：没有这一类评测集、采样设置与多模态上限，计划表中没有，
   pipeline/eval 的代码中也没有。
-- MakeSenseScoreTest：手写回答的打分（只答该段、转写整段、空回答、逐字比例、各语言平均与按指令分开）；主指标为只答该段的
-  比例，该段错误率为次要指标；每种输入打分相同。
+- MakeSenseScoreTest：手写回答的打分：旧的严格规则的各项（只答该段、转写整段、空回答、逐字比例、各语言平均与按指令分开、
+  该段错误率）只放在 old_strict_rule 中，数值不变；预测中记下边界容差规则的判定；每种输入打分相同。
+- BoundaryRuleTest：边界容差规则：比较单位（NFKC、小写、去掉标点符号与数字，英语按词、中日韩按字）、半全局对齐的编辑距离
+  （与逐格计算相同）与「答出」的阈值、按提问时间与容差分出必须答出的词、边界词与两侧不能答出的词（跨过 X、Y 的词，长度为 0
+  的词，没有必须答出的词时退回窗口，容差变大时的变化）、三类判定（一侧不到 3 个单位时不检查、空回答与翻译算没答出）、
+  词级时间戳超出音频长度的片段不计分、主指标与各分项的比例。
 - WindowTest：时间窗口从词的起点到词的终点、比例在范围内、不含全部词优先、结果只由种子决定；只有一个词时记下超出范围；
   长度为 0 的词不单独成窗；窗口比例的命令行写法。
 - HeldOutTest：从训练清单读出见过的片段（safe_id 写法）、默认只取没有进入训练的片段、另抽见过的片段的数量与固定性。
 - PrepareTest：makesense_ts 与 Speech-IFEval 的准备（需要 soundfile 与 ffmpeg，缺少时跳过）：音频转换、选项记进 done.json、
   设置不同时视为没有准备好、各部分 / 各语言轮流排列。
 - SummaryTest：第三批计划表（含时间段提问的两种变体）、纯文字一张表（ref 为原始 Qwen3.5-2B）、分项行、Speech-IFEval 遗忘率表、
-  时间段提问三种输入的对比表与 --summary-only 重写；主指标还是旧写法的时间段提问结果按 predictions.jsonl 重算汇总（只做一次）。
+  时间段提问各模型与输入的对比表（行名写明模型与输入）与 --summary-only 重写；旧写法的时间段提问结果按 predictions.jsonl 与
+  准备的题目重新打分（不改预测、其余字段不变，重复运行不再改动）。
 """
 
 import importlib.util
 import json
+import random
 import shutil
 import tarfile
 import tempfile
@@ -324,7 +330,8 @@ class MakeSenseScoreTest(unittest.TestCase):
         self.assertEqual(empty["outcome"], "other")
         self.assertEqual(segment["window"]["start"], 1.0)
 
-    def test_summary(self):
+    def test_old_strict_rule(self):
+        """旧的严格规则的各项放在 old_strict_rule 中，数值与改用边界容差规则之前相同。"""
         zh = ms_item(uid = "ZH_y_W000002", lang = "zh")
         zh["q"].update(text = "一二三四五", window_text = "二三")
         records = [
@@ -334,40 +341,267 @@ class MakeSenseScoreTest(unittest.TestCase):
             self.record(text = "二", instruction = "segment_zh", item = zh),
         ]
         summary = mm_bench.BENCHES["makesense_ts"].summarize(records = records)
-        # 英语：参考 4 个词，错误 0 + 3 个插入 → 75%；中文：参考 4 个字，错误 0 + 1 个删除 → 25%；各语言平均 50%（次要指标）
-        self.assertEqual(summary["by_lang"]["en"]["rate"], 75.0)
-        self.assertEqual(summary["by_lang"]["zh"]["metric"], "cer")
-        self.assertEqual(summary["by_lang"]["zh"]["rate"], 25.0)
-        self.assertEqual(summary["rate"], 50.0)
-        # 主指标：只答该段的比例，英语 1/2（另一条转写整段）、中文 1/2（"二" 与 "二三" 差一半，归为其他）→ 平均 50%
-        self.assertEqual(summary["score_metric"], "segment_share")
-        self.assertEqual(summary["score"], summary["segment_share"])
-        self.assertEqual(summary["score"], 50.0)
-        self.assertEqual(summary["other_share"], 25.0)
+        old = summary["old_strict_rule"]
+        # 英语：参考 4 个词，错误 0 + 3 个插入 → 75%；中文：参考 4 个字，错误 0 + 1 个删除 → 25%；各语言平均 50%
+        self.assertEqual(old["by_lang"]["en"]["rate"], 75.0)
+        self.assertEqual(old["by_lang"]["zh"]["metric"], "cer")
+        self.assertEqual(old["by_lang"]["zh"]["rate"], 25.0)
+        self.assertEqual(old["rate"], 50.0)
+        # 旧规则只答该段的比例：英语 1/2（另一条转写整段）、中文 1/2（"二" 与 "二三" 差一半，归为其他）→ 平均 50%
+        self.assertEqual(old["segment_share"], 50.0)
+        self.assertEqual(old["other_share"], 25.0)
+        self.assertEqual(old["whole_share"], 25.0)
+        self.assertEqual(old["by_instruction"]["segment_en"]["rate"], 0.0)
+        self.assertEqual(old["by_instruction"]["segment_zh"]["by_lang"]["en"]["whole_share"], 100.0)
+        self.assertEqual(old["by_window"]["in_range_proper"]["rate"], 50.0)
+        self.assertEqual(old["by_window"]["fallback"], {"n": 0})
+        self.assertNotIn("by_split", old)
+        self.assertIn("旧的严格规则", old["rule"])
+        # 旧规则的字段不在顶层，主指标为边界容差规则的
+        for key in ("segment_share", "whole_share", "other_share", "verbatim_share", "empty_share", "rate", "by_window"):
+            self.assertNotIn(key, summary)
+        self.assertEqual(summary["score_metric"], "ok_share_proper")
         self.assertEqual(summary["n"], 4)
         self.assertEqual(summary["clips"], 2)
-        # 转写整段：英语 1/2、中文 0/2 → 平均 25%
-        self.assertEqual(summary["whole_share"], 25.0)
-        self.assertEqual(summary["by_instruction"]["segment_en"]["rate"], 0.0)
-        self.assertEqual(summary["by_instruction"]["segment_zh"]["by_lang"]["en"]["whole_share"], 100.0)
         self.assertEqual(summary["windows"]["out_of_range"], 0)
-        self.assertNotIn("by_split", summary)
-        self.assertEqual(summary["by_window"]["in_range_proper"]["rate"], 50.0)
-        self.assertEqual(summary["by_window"]["fallback"], {"n": 0})
-        # 窗口比例在范围外的片段归到 fallback
+        # 窗口比例在范围外的片段归到旧规则的 fallback
         short = ms_item(uid = "EN_z_W000009")
         short["q"].update(in_range = False, proper = False)
         records.append(self.record(text = "two three", item = short))
         summary = mm_bench.BENCHES["makesense_ts"].summarize(records = records)
-        self.assertEqual(summary["by_window"]["fallback"]["n"], 1)
-        # 英语只答该段 2/3（各语言的比例先取两位小数，66.67）、中文 1/2 → 主指标 58.34%；错误率不变成主指标
-        self.assertEqual(summary["score"], 58.34)
-        self.assertNotEqual(summary["score"], summary["rate"])
+        self.assertEqual(summary["old_strict_rule"]["by_window"]["fallback"]["n"], 1)
+        # 英语只答该段 2/3（各语言的比例先取两位小数，66.67）、中文 1/2 → 58.34%
+        self.assertEqual(summary["old_strict_rule"]["segment_share"], 58.34)
         # 每种输入打分与汇总相同
         for name in mm_bench.MAKESENSE_BENCHES:
             self.assertEqual(mm_bench.BENCHES[name].summarize(records = records), summary)
         self.assertEqual(summary["windows"]["out_of_range"], 1)
         self.assertEqual(summary["windows"]["whole_clip_window"], 1)
+
+    def test_record_fields(self):
+        """预测中记下边界容差规则的判定（规则版本、三类之一、是否不计分）。"""
+        record = self.record(text = "One two three four five.")
+        self.assertEqual(record["boundary_rule"]["version"], makesense_ts.SCORE_RULE_VERSION)
+        # X = 1.0、Y = 3.0：没有完全落在 (1.15, 2.85) 内的词，必须答出的退回窗口的全部词 two three；右侧只有 four five 两个词，不检查
+        self.assertEqual(record["boundary_rule"]["outcome"], "ok")
+        self.assertTrue(record["boundary_rule"]["required_fallback"])
+        self.assertEqual(record["boundary_rule"]["checked_sides"], [])
+        self.assertFalse(record["boundary_rule"]["excluded"])
+        self.assertEqual(self.record(text = "")["boundary_rule"]["outcome"], "miss")
+        self.assertEqual(self.record(text = "three")["boundary_rule"]["outcome"], "miss")
+
+
+# 边界容差规则的测试用词：X = 2.0、Y = 5.0（窗口为 five 到 nine，起止 1.96、5.04）
+RULE_BEFORE = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf"]
+RULE_AFTER = ["hotel", "india", "juliet", "kilo", "lima", "mike", "november"]
+
+
+def rule_tokens():
+    tokens = [{"word": word, "start": round(0.25 * index, 2), "end": round(0.25 * index + 0.2, 2)} for index, word in enumerate(RULE_BEFORE)]
+    tokens += [
+        {"word": "five", "start": 1.96, "end": 2.3},  # 7：跨过 X
+        {"word": "six", "start": 2.4, "end": 2.6},  # 8
+        {"word": "seven", "start": 2.9, "end": 2.9},  # 9：长度为 0
+        {"word": "eight", "start": 3.0, "end": 4.0},  # 10
+        {"word": "nine", "start": 4.8, "end": 5.04},  # 11：跨过 Y
+        {"word": "ten", "start": 5.1, "end": 5.1},  # 12：长度为 0，在窗口外、离 Y 不到 τ
+    ]
+    tokens += [{"word": word, "start": round(5.3 + 0.25 * index, 2), "end": round(5.5 + 0.25 * index, 2)} for index, word in enumerate(RULE_AFTER)]
+    return tokens
+
+
+def rule_q(tokens = None, start = 1.96, end = 5.04, first = 7, last = 11, lang = "en", proper = True):
+    return {"lang": lang, "tokens": tokens or rule_tokens(), "start": start, "end": end, "first": first, "last": last, "proper": proper}
+
+
+def brute_distance(reference, hypothesis):
+    """逐格计算的半全局编辑距离（核对 numpy 的写法）。"""
+    previous = [0] * (len(hypothesis) + 1)
+    for row, unit in enumerate(reference, start = 1):
+        current = [row] + [0] * len(hypothesis)
+        for column, other in enumerate(hypothesis, start = 1):
+            current[column] = min(previous[column] + 1, current[column - 1] + 1, previous[column - 1] + (unit != other))
+        previous = current
+    return min(previous)
+
+
+class BoundaryRuleTest(unittest.TestCase):
+    def test_units(self):
+        # NFKC（全角转半角）、转小写，标点、符号与数字换成空格；英语按词
+        self.assertEqual(makesense_ts.units(text = "Ｈｅｌｌｏ, World! It's 3 o'clock.", lang = "en"), ["hello", "world", "it", "s", "o", "clock"])
+        self.assertEqual(makesense_ts.units(text = "$5 + cats=dogs", lang = "en"), ["cats", "dogs"])
+        # 中文、日语、韩语按字，去掉空白；全角数字与标点也去掉
+        self.assertEqual(makesense_ts.units(text = "你好，世界！２０２０年", lang = "zh"), ["你", "好", "世", "界", "年"])
+        self.assertEqual(makesense_ts.units(text = "安녕 하세요.", lang = "ko"), ["安", "녕", "하", "세", "요"])
+        self.assertEqual(makesense_ts.units(text = "ｶﾀｶﾅ、です。", lang = "ja"), ["カ", "タ", "カ", "ナ", "で", "す"])
+        self.assertEqual(makesense_ts.units(text = " ,. ", lang = "en"), [])
+
+    def test_contains(self):
+        reference = "a b c d e f g h i j".split()
+        # 整段出现在回答中间：距离 0；回答前后多出的内容不计
+        self.assertEqual(makesense_ts.semiglobal_distance(reference = reference, hypothesis = ["x", "y"] + reference + ["z"]), 0)
+        # 一个替换、一个删除、一个插入各算 1
+        changed = "a b X d e g h i j".split()
+        self.assertEqual(makesense_ts.semiglobal_distance(reference = reference, hypothesis = changed), 2)
+        self.assertEqual(makesense_ts.semiglobal_distance(reference = reference, hypothesis = "a b c Y d e f g h i j".split()), 1)
+        self.assertEqual(makesense_ts.semiglobal_distance(reference = reference, hypothesis = []), 10)
+        # 编辑距离 / 参考长度低于 0.3 才算答出：2 / 10 答出，3 / 10 没有
+        self.assertTrue(makesense_ts.contains(reference = reference, hypothesis = changed))
+        self.assertFalse(makesense_ts.contains(reference = reference, hypothesis = "a b X d e g h i".split()))
+        self.assertTrue(makesense_ts.contains(reference = [], hypothesis = []))
+        self.assertFalse(makesense_ts.contains(reference = ["a"], hypothesis = []))
+        # 与逐格计算相同（随机的短序列，含重复的单位）
+        rng = random.Random(x = 7)
+        for _ in range(300):
+            ref = [rng.choice(seq = "abcd") for _ in range(rng.randint(a = 1, b = 7))]
+            hyp = [rng.choice(seq = "abcde") for _ in range(rng.randint(a = 0, b = 12))]
+            self.assertEqual(makesense_ts.semiglobal_distance(reference = ref, hypothesis = hyp), brute_distance(reference = ref, hypothesis = hyp))
+
+    def test_select_words(self):
+        words = makesense_ts.select_words(q = rule_q())
+        self.assertEqual((words["x"], words["y"]), (2.0, 5.0))
+        # 必须答出：完全落在 (2.15, 4.85) 内的 six、seven（长度为 0）、eight；跨过 X 的 five 与跨过 Y 的 nine 不在其中
+        self.assertEqual(words["required"], [8, 9, 10])
+        self.assertFalse(words["required_fallback"])
+        # 边界词：five、nine，以及窗口外、离 Y 不到 τ 的长度为 0 的 ten
+        self.assertEqual(words["boundary"], [7, 11, 12])
+        # 不能答出：两侧离窗口最近的各 5 个词（左侧为 end < 1.85 的最后 5 个，右侧为 start > 5.15 的最前 5 个）
+        self.assertEqual(words["before"], [2, 3, 4, 5, 6])
+        self.assertEqual(words["after"], [13, 14, 15, 16, 17])
+        # 容差变大时，离 X 更远的 golf（1.5–1.7）也成为边界词，不再是不能答出的词
+        wide = makesense_ts.select_words(q = rule_q(), tau = 0.35)
+        self.assertIn(6, wide["boundary"])
+        self.assertEqual(wide["before"], [1, 2, 3, 4, 5])
+        self.assertEqual(wide["required"], [8, 9, 10])
+        # 没有完全落在 (X + τ, Y − τ) 内的词时，退回窗口的全部词
+        narrow = makesense_ts.select_words(q = rule_q(
+            start = 2.4,
+            end = 2.6,
+            first = 8,
+            last = 8,
+        ))
+        self.assertEqual(narrow["required"], [8])
+        self.assertTrue(narrow["required_fallback"])
+        self.assertEqual(narrow["boundary"], [7, 8])
+
+    def test_judge(self):
+        def outcome(text, q = None):
+            return makesense_ts.judge(q = q or rule_q(), lang = "en", hypothesis = text)["outcome"]
+
+        self.assertEqual(outcome(text = "Six, seven, eight."), "ok")
+        # 边界词答不答都可以
+        self.assertEqual(outcome(text = "five six seven eight nine ten"), "ok")
+        # 带出一侧紧邻的词：左侧 5 个词中 4 个连续答出（编辑距离 1 / 5）算答出
+        verdict = makesense_ts.judge(q = rule_q(), lang = "en", hypothesis = "delta echo foxtrot golf five six seven eight")
+        self.assertEqual((verdict["outcome"], verdict["leak_side"]), ("leak", "before"))
+        self.assertEqual(verdict["checked_sides"], ["before", "after"])
+        self.assertEqual(outcome(text = "six seven eight nine ten hotel india juliet kilo lima"), "leak")
+        # 只带出一侧的两个词（编辑距离 3 / 5）不算
+        self.assertEqual(outcome(text = "foxtrot golf six seven eight"), "ok")
+        # 漏掉必须答出的词（1 / 3 不低于 0.3）、空回答、翻译都算没答出
+        self.assertEqual(outcome(text = "six eight"), "miss")
+        self.assertEqual(outcome(text = " \n "), "miss")
+        self.assertEqual(outcome(text = "六七八"), "miss")
+        # 一侧不到 3 个单位时不检查：英语左侧只有 2 个词
+        tokens = [
+            {"word": "alpha", "start": 0.0, "end": 0.3},
+            {"word": "bravo", "start": 0.4, "end": 0.7},
+            {"word": "six", "start": 1.0, "end": 1.4},
+            {"word": "seven", "start": 1.5, "end": 1.9},
+        ]
+        short = rule_q(
+            tokens = tokens,
+            start = 1.0,
+            end = 1.9,
+            first = 2,
+            last = 3,
+        )
+        self.assertEqual(makesense_ts.judge(q = short, lang = "en", hypothesis = "x")["checked_sides"], [])
+        self.assertEqual(outcome(text = "alpha bravo six seven", q = short), "ok")
+        # 中文按字数：左侧 2 个词共 4 个字，要检查
+        zh_tokens = [
+            {"word": "你好", "start": 0.0, "end": 0.3},
+            {"word": "世界", "start": 0.4, "end": 0.7},
+            {"word": "今天", "start": 1.0, "end": 1.4},
+            {"word": "下雨", "start": 1.5, "end": 1.9},
+        ]
+        zh = rule_q(
+            tokens = zh_tokens,
+            start = 1.0,
+            end = 1.9,
+            first = 2,
+            last = 3,
+            lang = "zh",
+        )
+        verdict = makesense_ts.judge(q = zh, lang = "zh", hypothesis = "你好世界，今天下雨。")
+        self.assertEqual((verdict["outcome"], verdict["checked_sides"]), ("leak", ["before"]))
+        self.assertEqual(makesense_ts.judge(q = zh, lang = "zh", hypothesis = "今天下雨")["outcome"], "ok")
+
+    def test_exclusion(self):
+        q = rule_q()
+        # 最后一个词的终点为 7.0 秒：超出音频长度 0.5 秒以上才不计分
+        self.assertFalse(makesense_ts.overflows(q = q, duration = 6.5))
+        self.assertTrue(makesense_ts.overflows(q = q, duration = 6.4))
+        self.assertFalse(makesense_ts.overflows(q = q, duration = 7.2))
+
+    def test_main_score(self):
+        """主指标为窗口不含全部词、计分的题中只答出该段的比例；三类的比例按条数合计；不计分的片段单独计数。"""
+        bench = mm_bench.BENCHES["makesense_ts"]
+
+        def item(uid, lang = "en", duration = 7.2, proper = True, seen = False, tokens = None):
+            q = {**rule_q(tokens = tokens, lang = lang, proper = proper), "uid": uid, "text": "", "window_text": "six seven eight", "coverage": 0.4, "in_range": True}
+            return {"id": f"{lang}/{uid}", "media": {"audio": {"path": "/p/a.flac", "duration": duration}}, "q": q, "meta": {"lang": lang, "seen": seen}}
+
+        zh_tokens = [{**token, "word": word} for token, word in zip(rule_tokens(), "甲乙丙丁戊己庚五六七八九十子丑寅卯辰巳午")]
+        items_texts = [
+            (item(uid = "a"), ("six seven eight", "golf five six seven eight nine ten hotel india juliet kilo lima")),
+            (
+                item(
+                    uid = "b",
+                    lang = "zh",
+                    seen = True,
+                    tokens = zh_tokens,
+                ),
+                ("六七八", ""),
+            ),
+            (item(uid = "c", proper = False), ("six seven eight", "six seven eight")),
+            (item(uid = "d", duration = 6.0), ("six seven eight", "six seven eight")),
+        ]
+        records = []
+        for entry, texts in items_texts:
+            for request, text in zip(bench.requests(items = [entry]), texts):
+                records.append(mm_bench.record_of(
+                    bench = bench,
+                    request = request,
+                    text = text,
+                    raw = text,
+                ))
+        summary = bench.summarize(records = records)
+        # d 的词级时间戳超出音频长度（7.0 > 6.0 + 0.5），两条回答不计分
+        self.assertEqual(summary["excluded"], {"clips": 1, "answers": 2, "item_ids": ["en/d"]})
+        self.assertEqual((summary["n"], summary["scored"], summary["clips"]), (8, 6, 4))
+        # 主指标：a、b 的 4 条中只答出该段 2 条（a 的中文提问带出右侧，b 的中文提问为空）→ 50%
+        self.assertEqual(summary["score"], 50.0)
+        self.assertEqual(summary["score_n"], 4)
+        self.assertEqual(summary["score_metric"], "ok_share_proper")
+        self.assertEqual(summary["proper"], {"n": 4, "ok_share": 50.0, "leak_share": 25.0, "miss_share": 25.0})
+        self.assertEqual(summary["score_rule"], makesense_ts.SCORE_RULE)
+        self.assertEqual(summary["score_rule"]["tau"], 0.15)
+        # 全部计分的 6 条：ok 4、leak 1、miss 1
+        self.assertEqual((summary["ok_share"], summary["leak_share"], summary["miss_share"]), (66.67, 16.67, 16.67))
+        self.assertEqual(summary["empty_answers"], 1)
+        self.assertEqual(list(summary["by_lang"]), ["zh", "en"])
+        self.assertEqual(summary["by_lang"]["en"]["n"], 4)
+        self.assertEqual(summary["by_lang"]["en"]["ok_share"], 75.0)
+        self.assertEqual(summary["by_lang"]["en"]["proper"]["ok_share"], 50.0)
+        self.assertEqual(summary["by_lang"]["zh"]["proper"], {"n": 2, "ok_share": 50.0, "leak_share": 0.0, "miss_share": 50.0})
+        self.assertEqual(summary["by_instruction"]["segment_en"]["proper"]["ok_share"], 100.0)
+        self.assertEqual(summary["by_instruction"]["segment_zh"]["ok_share"], 33.33)
+        self.assertEqual(summary["by_instruction"]["segment_zh"]["proper"]["ok_share"], 0.0)
+        self.assertEqual(summary["by_split"]["seen"]["n"], 2)
+        self.assertEqual(summary["by_split"]["held_out"]["proper"]["ok_share"], 50.0)
+        # 旧的严格规则用全部 8 条
+        self.assertEqual(summary["old_strict_rule"]["by_instruction"]["segment_en"]["n"], 4)
 
 
 class WindowTest(unittest.TestCase):
@@ -574,11 +808,14 @@ class SummaryTest(unittest.TestCase):
     def test_extra_plan(self):
         plan = mm_local.load_plan(path = mm_local.REPO / "pipeline" / "eval" / "mm_plan_t72_extra.json")
         self.assertEqual(sorted({name for _, name, _ in plan}), sorted(mm_bench.EXTRA_BENCHES))
-        self.assertEqual(len(plan), 10 + 8)
+        self.assertEqual(len(plan), 10 + 10)
         self.assertEqual([item for item in plan if item[1] == "speech_ifeval_cascade"], [("ref", "speech_ifeval_cascade", "nothink"), ("ref", "speech_ifeval_cascade", "think")])
-        # 时间段提问的两种变体：纯文字只用 ref（原始 Qwen3.5-2B），音频加时间戳只用 #80 最后一步
-        self.assertEqual([item for item in plan if item[1] == "makesense_ts_json"], [("ref", "makesense_ts_json", "nothink"), ("ref", "makesense_ts_json", "think")])
+        # 时间段提问的两种变体：纯文字用 ref（原始 Qwen3.5-2B）与 #80 最后一步，音频加时间戳只用 #80 最后一步
         run = "c-frmix-kl32tail-lr1e-6-full@317483"
+        self.assertEqual(
+            [item for item in plan if item[1] == "makesense_ts_json"],
+            [("ref", "makesense_ts_json", "nothink"), ("ref", "makesense_ts_json", "think"), (run, "makesense_ts_json", "nothink"), (run, "makesense_ts_json", "think")],
+        )
         self.assertEqual(
             [item for item in plan if item[1] == "makesense_ts_audiojson"],
             [(run, "makesense_ts_audiojson", "nothink"), (run, "makesense_ts_audiojson", "think")],
@@ -590,8 +827,10 @@ class SummaryTest(unittest.TestCase):
         chosen = mm_local.select_plan(plan = plan, benches = "makesense_ts_json,makesense_ts_audiojson")
         self.assertEqual(chosen, [
             ("ref", "makesense_ts_json", "nothink"),
+            (run, "makesense_ts_json", "nothink"),
             (run, "makesense_ts_audiojson", "nothink"),
             ("ref", "makesense_ts_json", "think"),
+            (run, "makesense_ts_json", "think"),
             (run, "makesense_ts_audiojson", "think"),
         ])
         ordered = mm_local.select_plan(plan = plan)
@@ -624,16 +863,22 @@ class SummaryTest(unittest.TestCase):
             makesense = {
                 "mode": "think",
                 "score": 40.0,
-                "score_metric": "segment_share",
-                "whole_share": 30.0,
-                "other_share": 30.0,
-                "empty_share": 5.0,
-                "rate": 61.5,
-                "by_instruction": {"segment_en": {"rate": 38.0, "segment_share": 44.0}, "segment_zh": {"rate": 42.0, "segment_share": 36.0}},
+                "score_metric": "ok_share_proper",
+                "score_rule": dict(makesense_ts.SCORE_RULE),
+                "ok_share": 45.0,
+                "leak_share": 25.0,
+                "miss_share": 30.0,
+                "excluded": {"clips": 3, "answers": 6, "item_ids": []},
+                "by_instruction": {"segment_en": {"proper": {"ok_share": 44.0}}, "segment_zh": {"proper": {"ok_share": 36.0}}},
+                "by_split": {"held_out": {"proper": {"ok_share": 41.0}}, "seen": {"proper": {"ok_share": 39.0}}},
+                "old_strict_rule": {"segment_share": 1.5, "rate": 61.5},
                 "n": 214,
             }
             write(label = run, name = "makesense_ts", summary = makesense)
             write(label = "ref", name = "makesense_ts_json", summary = {**makesense, "mode": "nothink", "score": 12.0})
+            write(label = run, name = "makesense_ts_json", summary = {**makesense, "mode": "nothink", "score": 10.0})
+            # 还没有按现在的规则重算汇总的结果不与新规则的数值混在一起
+            write(label = run, name = "makesense_ts_audiojson", summary = {"mode": "nothink", "score": 0.5, "score_metric": "segment_share", "n": 608})
             plan = mm_local.load_plan(path = mm_local.REPO / "pipeline" / "eval" / "mm_plan_t72_extra.json")
             table, data = mm_local.summary_table(out_root = out, plan = plan)
             self.assertIn("第三批项目（IFEval、Speech-IFEval、时间段提问）", table)
@@ -646,28 +891,47 @@ class SummaryTest(unittest.TestCase):
             # 没有打分的 chain_of_thought 不列分项
             self.assertNotIn("chain_of_thought） |", table)
             audio = table.split("## 语音与音视频")[1].split("## 纯文字")[0]
-            # 主指标为只答该段的比例，该段错误率为次要的分项
-            self.assertIn("| makesense_ts | 思考 | 只答该段的比例（各语言平均，%，越高越好） | — | 40.0 |", audio)
-            self.assertIn("| makesense_ts（英文提问） | 思考 | 只答该段的比例（%） | — | 44.0 |", audio)
-            self.assertIn("| makesense_ts（转写整段） | 思考 | 回答为整段片段转写的比例（%） | — | 30.0 |", audio)
-            self.assertIn("| makesense_ts（该段错误率） | 思考 | 该段 WER / CER（各语言平均，%，越低越好；次要指标） | — | 61.5 |", audio)
+            # 主指标为边界容差规则下只答出该段的比例；分项为三类的比例、按提问与训练清单分开的主指标、旧的严格规则
+            metric = "只答出该段的比例（边界容差规则；窗口不含全部词的题，%，越高越好）"
+            self.assertIn(f"| makesense_ts | 思考 | {metric} | — | 40.0 |", audio)
+            self.assertIn("| makesense_ts（全部计分的题：只答出该段） | 思考 | 只答出该段的比例（%） | — | 45.0 |", audio)
+            self.assertIn("| makesense_ts（全部计分的题：多答窗口外） | 思考 | 答出该段、也答出窗口外紧邻的词的比例（%） | — | 25.0 |", audio)
+            self.assertIn("| makesense_ts（全部计分的题：没答出该段） | 思考 | 没答出该段的比例（%，含空回答） | — | 30.0 |", audio)
+            self.assertIn("| makesense_ts（英文提问） | 思考 | 只答出该段的比例（窗口不含全部词的题，%） | — | 44.0 |", audio)
+            self.assertIn("| makesense_ts（不在训练清单中的片段） | 思考 | 只答出该段的比例（窗口不含全部词的题，%） | — | 41.0 |", audio)
+            self.assertIn("| makesense_ts（旧的严格规则：只答该段） | 思考 |", audio)
+            self.assertIn("| makesense_ts（旧的严格规则：该段错误率） | 思考 | 回答对窗口内文字的 WER / CER（各语言平均，%，越低越好） | — | 61.5 |", audio)
             # 音频加时间戳只计划了 #80 最后一步
-            self.assertIn("| makesense_ts_audiojson | 非思考 | 只答该段的比例（各语言平均，%，越高越好） | 不评测 | — |", audio)
-            self.assertIn("| makesense_ts_json | 非思考 | 只答该段的比例（各语言平均，%，越高越好） | 12.0 | 不评测 |", text)
-            # 三种输入放在一起的表：只有文字时 ref 是原始 Qwen3.5-2B，音频输入中是 #80 起点
+            self.assertIn(f"| makesense_ts_audiojson | 非思考 | {metric} | 不评测 | 0.5 |", audio)
+            self.assertIn(f"| makesense_ts_json | 非思考 | {metric} | 12.0 | 10.0 |", text)
+            self.assertEqual(data["makesense_ts@think:old_strict_rule.rate"], {run: 61.5})
+            # 各模型与输入放在一起的表：行名写明模型与输入（只有文字时 ref 是原始 Qwen3.5-2B，音频输入中是 #80 起点）
             compare = table.split("## 时间段提问（三种输入）")[1]
-            self.assertIn("| 输入 | 模型 | 模式 | 只答该段（主指标） | 转写整段 | 其他 | 其中空回答 | 该段错误率 |", compare)
-            self.assertIn(
-                "| makesense_ts：只有音频，没有时间戳 | #80（c-frmix 回放，语言模型峰值学习率 1e-6）第 317,483 步 | 思考 | 40.0 | 30.0 | 30.0 | 5.0 | 61.5 |",
-                compare,
-            )
-            self.assertIn("| makesense_ts：只有音频，没有时间戳 | #80 起点（原始语言模型 + 只训练 2,700 步的 projector） | 非思考 | — | — | — | — | — |", compare)
-            self.assertIn("| makesense_ts_json：只有词级时间戳 JSON，没有音频 | 原始 Qwen3.5-2B | 非思考 | 12.0 |", compare)
-            self.assertIn(
-                "| makesense_ts_audiojson：音频加词级时间戳 JSON | #80（c-frmix 回放，语言模型峰值学习率 1e-6）第 317,483 步 | 思考 | — |",
-                compare,
-            )
-            self.assertNotIn("makesense_ts_audiojson：音频加词级时间戳 JSON | #80 起点", compare)
+            self.assertIn("τ = 0.15 秒", compare)
+            self.assertIn("词级时间戳超出音频长度 0.5 秒以上的片段不计分，这些结果中有 3 个片段、6 条回答。", compare)
+            header = "| 模型与输入 | 评测集 | 模式 | 主指标：只答出该段（窗口不含全部词的题，%） | 只答出该段（全部计分的题，%） | 多答窗口外（全部计分的题，%） | 没答出该段（全部计分的题，%） |"
+            self.assertIn(header, compare)
+            rows = [line for line in compare.splitlines() if line.startswith("| ") and line != header and not line.startswith("| ---")]
+            self.assertEqual([row.split(" | ")[0] + " | " + row.split(" | ")[2] for row in rows], [
+                "| 原始 Qwen3.5-2B 只读词级时间戳 JSON（没有音频） | 非思考",
+                "| 原始 Qwen3.5-2B 只读词级时间戳 JSON（没有音频） | 思考",
+                "| #80 最后一步只读词级时间戳 JSON（没有音频） | 非思考",
+                "| #80 最后一步只读词级时间戳 JSON（没有音频） | 思考",
+                "| #80 最后一步只听音频 | 非思考",
+                "| #80 最后一步只听音频 | 思考",
+                "| #80 最后一步听音频并读词级时间戳 JSON | 非思考",
+                "| #80 最后一步听音频并读词级时间戳 JSON | 思考",
+                "| #80 起点只听音频 | 非思考",
+                "| #80 起点只听音频 | 思考",
+            ])
+            self.assertIn("| #80 最后一步只听音频 | makesense_ts | 思考 | 40.0 | 45.0 | 25.0 | 30.0 |", compare)
+            self.assertIn("| 原始 Qwen3.5-2B 只读词级时间戳 JSON（没有音频） | makesense_ts_json | 非思考 | 12.0 | 45.0 | 25.0 | 30.0 |", compare)
+            self.assertIn("| #80 起点只听音频 | makesense_ts | 非思考 | — | — | — | — |", compare)
+            self.assertIn("| #80 最后一步听音频并读词级时间戳 JSON | makesense_ts_audiojson | 非思考 | 旧写法（segment_share），未重算 | — | — | — |", compare)
+            # 表下写明各简称是什么模型
+            self.assertIn("- #80 起点（标签 ref）即「#80 起点（原始语言模型 + 只训练 2,700 步的 projector）」：", compare)
+            self.assertIn("- 原始 Qwen3.5-2B（标签 ref）：原始的 Qwen3.5-2B（输入只有文字", compare)
+            self.assertIn(f"- #80 最后一步（标签 {run}）即「#80（c-frmix 回放，语言模型峰值学习率 1e-6）第 317,483 步」：", compare)
             self.assertNotIn("tsaudio", table)
             forgetting = table.split("## Speech-IFEval 遗忘率")[1]
             delta_ref = round(100 * (50.0 - 85.0) / 85.0, 2)
@@ -683,48 +947,113 @@ class SummaryTest(unittest.TestCase):
             self.assertIn("## Speech-IFEval 遗忘率", (out / "summary.md").read_text(encoding = "utf-8"))
 
     def test_makesense_rebuild(self):
-        """主指标还是旧写法（score 为该段错误率）的结果：汇总前按 predictions.jsonl 重算，只做一次，其余字段不变。"""
+        """旧写法的结果（主指标为旧规则的只答该段比例，或更早的该段错误率）：汇总前按 predictions.jsonl 中的回答与准备的题目
+        重新打分、重算汇总，不改 predictions.jsonl，其余字段不变；重复运行不再改动（summary.json、summary.md 与汇总表都相同）。"""
         bench = mm_bench.variant(name = "makesense_ts", mode = "nothink")
         zh = ms_item(uid = "ZH_y_W000002", lang = "zh")
         zh["q"].update(text = "一二三四五", window_text = "二三")
+        # 第三个片段的词级时间戳超出音频长度（4.4 > 3.0 + 0.5），不计分
+        late = ms_item(uid = "EN_late_W000003")
+        late["media"]["audio"]["duration"] = 3.0
+        items = [ms_item(), zh, late]
+        texts = {ms_item()["id"]: ("two three", "three four"), zh["id"]: ("two three", ""), late["id"]: ("two three", "two three")}
         records = []
-        for item, texts in ((ms_item(), ("two three", "one two three four five")), (zh, ("二三", "二"))):
-            for request, text in zip(bench.requests(items = [item]), texts):
-                records.append(mm_bench.record_of(bench = bench, request = request, text = text, raw = text, extra = {"new_tokens": 3}))
-        current = bench.summarize(records = records)
-        old = {key: value for key, value in current.items() if key not in ("score_metric", "rate")}
-        old.update(score = current["rate"], bench = "makesense_ts", mode = "nothink", model = "ref", minutes = 1.8, max_tokens = 81920)
-        self.assertNotEqual(current["score"], current["rate"] + 1)
+        for item in items:
+            for request, text in zip(bench.requests(items = [item]), texts[item["id"]]):
+                records.append(mm_bench.record_of(
+                    bench = bench,
+                    request = request,
+                    text = text,
+                    raw = text,
+                    extra = {"new_tokens": 3},
+                ))
+        expected = bench.summarize(records = records)
+        # 改用边界容差规则之前写出的预测与汇总：预测中没有 boundary_rule，汇总的主指标为旧规则的 segment_share
+        for record in records:
+            del record["boundary_rule"]
+        strict = expected["old_strict_rule"]
+        previous = {
+            "bench": "makesense_ts", "mode": "nothink", "model": "ref",
+            "score": strict["segment_share"], "score_metric": "segment_share", "n": 6, "clips": 3,
+            **{key: value for key, value in strict.items() if key != "rule"},
+            "windows": expected["windows"],
+            "minutes": 1.8, "max_tokens": 81920, "unfinished_thinking": 0,
+            "rebuilt": {"at": "2026-12-13 01:40:00", "from": "predictions.jsonl", "previous_score": 61.5, "previous_metric": "rate"},
+        }
+        # 更早的写法（score 为该段错误率，没有 score_metric）
+        earliest = {"bench": "makesense_ts", "mode": "think", "model": "ref", "score": 61.5, "rate": 61.5, "n": 6, "minutes": 2.0}
         with tempfile.TemporaryDirectory() as root:
-            out = Path(root)
-            item_dir = mm_local.item_dir(out_root = out, label = "ref", name = "makesense_ts", mode = "nothink")
-            item_dir.mkdir(parents = True)
-            (item_dir / "summary.json").write_text(json.dumps(old), encoding = "utf-8")
-            (item_dir / "predictions.jsonl").write_text("".join(mm_bench.dumps(record = record) + "\n" for record in records), encoding = "utf-8")
-            # 第二轮的结果目录（其他评测集）不动
-            other = mm_local.item_dir(out_root = out, label = "ref", name = "mmau", mode = "nothink")
+            out = Path(root) / "out"
+            prep = Path(root) / "prep"
+            (prep / "makesense_ts").mkdir(parents = True)
+            (prep / "makesense_ts" / "items.jsonl").write_text(data = "".join(json.dumps(obj = item) + "\n" for item in items), encoding = "utf-8")
+            predictions_text = "".join(mm_bench.dumps(record = record) + "\n" for record in records)
+            dirs = {}
+            for mode, summary in (("nothink", previous), ("think", earliest)):
+                dirs[mode] = mm_local.item_dir(out_root = out, label = "ref", name = "makesense_ts", mode = mode)
+                dirs[mode].mkdir(parents = True)
+                (dirs[mode] / "summary.json").write_text(data = json.dumps(obj = summary), encoding = "utf-8")
+                (dirs[mode] / "predictions.jsonl").write_text(predictions_text, encoding = "utf-8")
+            # 其他评测集的结果目录不动
+            other = mm_local.item_dir(out_root = out, label = "ref", name = "ifeval", mode = "nothink")
             other.mkdir(parents = True)
             (other / "summary.json").write_text(json.dumps({"mode": "nothink", "score": 50.0, "max_tokens": 81920}), encoding = "utf-8")
             before = (other / "summary.json").read_text(encoding = "utf-8")
-            messages = []
             plan = mm_local.load_plan(path = mm_local.REPO / "pipeline" / "eval" / "mm_plan_t72_extra.json")
-            mm_local.write_summary(args = SimpleNamespace(out_root = out), plan = plan, log = messages.append)
-            saved = json.loads((item_dir / "summary.json").read_text(encoding = "utf-8"))
-            self.assertEqual(saved["score"], current["segment_share"])
-            self.assertEqual(saved["score_metric"], "segment_share")
-            self.assertEqual(saved["rate"], current["rate"])
-            self.assertEqual(saved["rebuilt"]["previous_score"], current["rate"])
-            self.assertEqual(saved["rebuilt"]["previous_metric"], "rate")
-            # 生成设置、用时等其余字段不变
-            self.assertEqual((saved["minutes"], saved["max_tokens"], saved["model"]), (1.8, 81920, "ref"))
-            self.assertIn(f"主指标 score：{current['segment_share']}", (item_dir / "summary.md").read_text(encoding = "utf-8"))
-            self.assertEqual(len(messages), 1)
+            args = SimpleNamespace(out_root = out, prep_root = prep)
+            # 没有准备的题目时记下原因、保持原样
+            messages = []
+            mm_local.write_summary(args = SimpleNamespace(out_root = out, prep_root = Path(root) / "missing"), plan = plan, log = messages.append)
+            self.assertEqual(len(messages), 2)
+            self.assertIn("保持原样", messages[0])
+            self.assertEqual(json.loads(s = (dirs["nothink"] / "summary.json").read_text(encoding = "utf-8")), previous)
+            messages = []
+            mm_local.write_summary(args = args, plan = plan, log = messages.append)
+            self.assertEqual(len(messages), 2)
+            saved = json.loads(s = (dirs["nothink"] / "summary.json").read_text(encoding = "utf-8"))
+            # 新的汇总与直接打分的相同；不计分的片段单独计数
+            for key, value in expected.items():
+                self.assertEqual(saved[key], value, msg = key)
+            self.assertEqual(saved["excluded"]["answers"], 2)
+            # 两个计分片段都是正常窗口：英文提问 2 条只答出该段；中文提问 three four 漏了 two、另一条为空 → 50%
+            self.assertEqual(saved["score"], 50.0)
+            self.assertEqual(saved["score_metric"], "ok_share_proper")
+            self.assertEqual(saved["score_rule"]["version"], makesense_ts.SCORE_RULE_VERSION)
+            # 旧规则的字段只在 old_strict_rule 中，数值不变
+            for key in ("segment_share", "rate", "by_window", "verbatim_threshold"):
+                self.assertNotIn(key, saved)
+            self.assertEqual(saved["old_strict_rule"]["segment_share"], previous["score"])
+            self.assertEqual(saved["rebuilt"]["previous_score"], previous["score"])
+            self.assertEqual(saved["rebuilt"]["previous_metric"], "segment_share")
+            self.assertEqual(saved["rebuilt"]["earlier"], previous["rebuilt"])
+            # 生成设置、用时等其余字段不变，键的顺序为题头、汇总、其余字段
+            self.assertEqual((saved["minutes"], saved["max_tokens"], saved["model"], saved["unfinished_thinking"]), (1.8, 81920, "ref", 0))
+            self.assertEqual(list(saved)[:4], ["bench", "mode", "model", "score"])
+            self.assertIn("主指标 score：50.0", (dirs["nothink"] / "summary.md").read_text(encoding = "utf-8"))
+            earliest_saved = json.loads(s = (dirs["think"] / "summary.json").read_text(encoding = "utf-8"))
+            self.assertEqual(earliest_saved["rebuilt"]["previous_metric"], "rate")
+            self.assertEqual(earliest_saved["score"], 50.0)
+            # 预测与其他评测集的结果不变
+            self.assertEqual((dirs["nothink"] / "predictions.jsonl").read_text(encoding = "utf-8"), predictions_text)
             self.assertEqual((other / "summary.json").read_text(encoding = "utf-8"), before)
-            summary = (out / "summary.md").read_text(encoding = "utf-8")
-            self.assertIn(f"| makesense_ts | 非思考 | 只答该段的比例（各语言平均，%，越高越好） | {current['segment_share']} |", summary)
-            # 已经是新写法时不再重算
-            self.assertEqual(mm_local.refresh_makesense(out_root = out), [])
-            self.assertEqual(json.loads((item_dir / "summary.json").read_text(encoding = "utf-8"))["rebuilt"], saved["rebuilt"])
+            table = (out / "summary.md").read_text(encoding = "utf-8")
+            self.assertIn("| makesense_ts | 非思考 | 只答出该段的比例（边界容差规则；窗口不含全部词的题，%，越高越好） | 50.0 |", table)
+            saved_batch = json.loads(s = (out / "summary.json").read_text(encoding = "utf-8"))
+            self.assertEqual(saved_batch["makesense_score_rule"]["tau"], 0.15)
+            self.assertEqual(saved_batch["makesense_score_rule"]["score_metric"], "ok_share_proper")
+            # 重复运行不再改动
+            files = [dirs["nothink"] / "summary.json", dirs["nothink"] / "summary.md", dirs["think"] / "summary.json", out / "summary.md", out / "summary.json"]
+            first = [path.read_bytes() for path in files]
+            messages = []
+            mm_local.write_summary(args = args, plan = plan, log = messages.append)
+            self.assertEqual(messages, [])
+            self.assertEqual([path.read_bytes() for path in files], first)
+            self.assertEqual(mm_local.refresh_makesense(out_root = out, prep_root = prep), [])
+            # 准备的题目与预测的窗口对不上时不重算（准备结果在评测之后变过）
+            changed = dict(items[0])
+            changed["q"] = {**items[0]["q"], "start": 1.6}
+            with self.assertRaises(ValueError):
+                mm_local.rescore_makesense(records = [dict(records[0])], items = {changed["id"]: changed})
 
     def test_round2_unchanged(self):
         # 没有第三批结果时，设置说明与表格不出现第三批的内容
