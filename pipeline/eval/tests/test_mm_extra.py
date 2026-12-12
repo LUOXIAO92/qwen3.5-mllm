@@ -193,6 +193,16 @@ class MakeSenseScoreTest(unittest.TestCase):
         self.assertEqual(summary["by_instruction"]["segment_zh"]["by_lang"]["en"]["whole_share"], 100.0)
         self.assertEqual(summary["windows"]["out_of_range"], 0)
         self.assertNotIn("by_split", summary)
+        self.assertEqual(summary["by_window"]["in_range_proper"]["rate"], 50.0)
+        self.assertEqual(summary["by_window"]["fallback"], {"n": 0})
+        # 窗口比例在范围外的片段归到 fallback
+        short = ms_item(uid = "EN_z_W000009")
+        short["q"].update(in_range = False, proper = False)
+        records.append(self.record(text = "two three", item = short))
+        summary = mm_bench.BENCHES["makesense_ts"].summarize(records = records)
+        self.assertEqual(summary["by_window"]["fallback"]["n"], 1)
+        self.assertEqual(summary["windows"]["out_of_range"], 1)
+        self.assertEqual(summary["windows"]["whole_clip_window"], 1)
 
 
 class WindowTest(unittest.TestCase):
@@ -286,7 +296,8 @@ class PrepareTest(unittest.TestCase):
             rows = {
                 "EN": [("EN_a_W1", "One two three four five.", 5), ("EN_b_W2", "Six seven eight nine ten.", 5)],
                 "ZH": [("ZH_c_W3", "一二三四五六", 6)],
-                "JA": [],
+                # 只有一个长度为 0 的词：问不出时间段，不评测
+                "JA": [("JA_d_W4", "う", 1)],
                 "KO": [],
             }
             for code, entries in rows.items():
@@ -295,6 +306,8 @@ class PrepareTest(unittest.TestCase):
                 for uid, text, count in entries:
                     words = text.rstrip(".").split() if code == "EN" else list(text)
                     tokens = [{"word": word, "start": 0.5 + index, "end": 1.5 + index} for index, word in enumerate(words)]
+                    if code == "JA":
+                        tokens = [{"word": text, "start": 0.0, "end": 0.0}]
                     lines.append(json.dumps({"uid": uid, "text": text, "tokens": tokens}, ensure_ascii = False))
                     # 一部分音频在另一个同结构目录
                     write_wave(path = (extra if uid == "ZH_c_W3" else data) / "audio" / code / f"{uid}.wav", seconds = count + 1.0)
@@ -323,6 +336,8 @@ class PrepareTest(unittest.TestCase):
             items = mm_prepare.read_items(prep_dir = args.prep_root / "makesense_ts")
             # 只取没有进入训练的片段（EN_b_W2 在清单中），四种语言轮流
             self.assertEqual([item["id"] for item in items], ["en/EN_a_W1", "zh/ZH_c_W3"])
+            skipped = json.loads((args.prep_root / "makesense_ts" / "skipped.json").read_text(encoding = "utf-8"))
+            self.assertEqual([row["id"] for row in skipped], ["ja/JA_d_W4"])
             for item in items:
                 q = item["q"]
                 self.assertTrue(Path(item["media"]["audio"]["path"]).exists())

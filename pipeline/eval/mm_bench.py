@@ -612,7 +612,8 @@ class MakeSenseTS(Bench):
     打分（与 instruct_probe 的 timestamps 相同）：回答对窗口内的词算 WER / CER（pipeline/eval/scoring.py，中文、日语、韩语用
     CER，英语用 WER；基础规范化与数词统一两种），主指标为基础规范化的语料级错误率在各语言上的平均（%，越低越好）。另统计：
     回答与窗口内文字的字符错误率（所有语言都按字符）低于 0.3 的比例（逐字，verbatim）；按 instruct_probe 的规则把每条回答
-    归为 segment（问的这一段）、whole（整段片段的转写）或 other，给出各类的比例；回答为空的比例。比例都是各语言的平均。"""
+    归为 segment（问的这一段）、whole（整段片段的转写）或 other，给出各类的比例；回答为空的比例。比例都是各语言的平均。
+    by_window 把窗口比例在范围内且不含全部词的片段与其余片段（只有一两个词、比例在范围外或只能问整段）分开统计。"""
 
     def requests(self, items):
         out = []
@@ -705,6 +706,11 @@ class MakeSenseTS(Bench):
                 "mean_coverage": round(number = statistics.mean(data = [meta["coverage"] for meta in windows]), ndigits = 4) if windows else None,
             },
             "verbatim_threshold": VERBATIM_THRESHOLD,
+            # 按窗口分开：比例在范围内且不含全部词的片段，与其余片段（只有一两个词、比例在范围外或只能问整段）
+            "by_window": {
+                "in_range_proper": self.block(records = [record for record in records if record["window"]["in_range"] and record["window"]["proper"]]),
+                "fallback": self.block(records = [record for record in records if not (record["window"]["in_range"] and record["window"]["proper"])]),
+            },
         }
         if any(record["seen"] for record in records):
             summary["by_split"] = {

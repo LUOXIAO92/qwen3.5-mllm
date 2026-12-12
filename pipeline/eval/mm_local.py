@@ -891,6 +891,7 @@ EXTRA_ROWS = {
     "makesense_ts": [
         ("by_instruction.segment_en.rate", "makesense_ts（英文提问）", "该段 WER / CER（%，越低越好）"),
         ("by_instruction.segment_zh.rate", "makesense_ts（中文提问）", "该段 WER / CER（%，越低越好）"),
+        ("by_window.in_range_proper.rate", "makesense_ts（窗口正常的片段）", "该段 WER / CER（%；窗口比例在范围内且不含全部词）"),
         ("segment_share", "makesense_ts（只答该段）", "回答为该段转写的比例（%）"),
         ("whole_share", "makesense_ts（转写整段）", "回答为整段片段转写的比例（%）"),
         ("verbatim_share", "makesense_ts（逐字）", "与该段转写的字符错误率低于 0.3 的比例（%）"),

@@ -818,7 +818,8 @@ def prepare_makesense_ts(
 ) -> list:
     """时间段提问（MakeSense 整理的 Emilia 中英日韩片段，词级时间戳；选题与时间窗口见 pipeline/eval/makesense_ts.py）。
     默认只取 uid 不在训练清单（--train-manifest）中的片段，另可每种语言抽 --makesense-seen-per-lang 个见过的片段。音频转成
-    16 kHz 单声道 FLAC，窗口比例按转换后的时长计算。四种语言轮流排列。"""
+    16 kHz 单声道 FLAC，窗口比例按转换后的时长计算。词级时间戳中没有长度为正的词的片段问不出时间段，不评测，记在
+    skipped.json。四种语言轮流排列。"""
     from pipeline.eval import makesense_ts
 
     if makesense_root is None or train_manifest is None:
@@ -828,6 +829,7 @@ def prepare_makesense_ts(
     trained = makesense_ts.trained_uids(manifest = Path(train_manifest))
     log(f"makesense_ts：训练清单中有 {', '.join(f'{lang} {len(uids)}' for lang, uids in sorted(trained.items()))} 个 MakeSense Emilia 片段")
     groups = []
+    skipped = []
     for code, lang in makesense_ts.LANG_CODES.items():
         rows = makesense_ts.read_transcriptions(root = makesense_root, code = code)
         clips = makesense_ts.split_clips(
@@ -850,13 +852,19 @@ def prepare_makesense_ts(
             duration = durations.get(str(out_path))
             if duration is None:
                 raise ValueError(f"makesense_ts：{source} 转换失败")
-            window = makesense_ts.pick_window(
-                tokens = row["tokens"],
-                duration = duration,
-                low = low,
-                high = high,
-                key = f"{makesense_seed}-{uid}",
-            )
+            try:
+                window = makesense_ts.pick_window(
+                    tokens = row["tokens"],
+                    duration = duration,
+                    low = low,
+                    high = high,
+                    key = f"{makesense_seed}-{uid}",
+                )
+            except ValueError as error:
+                # 词级时间戳全是长度为 0 的词（例如整段只有一个拉长的音），问不出时间段，这个片段不评测
+                skipped.append({"id": f"{lang}/{uid}", "seen": seen, "reason": str(error), "text": row["text"][:200]})
+                log(f"makesense_ts：{lang}/{uid} 不评测：{error}")
+                continue
             words = [token["word"] for token in row["tokens"]]
             items.append({
                 "id": f"{lang}/{uid}",
@@ -874,6 +882,10 @@ def prepare_makesense_ts(
             })
         log(f"makesense_ts {lang}：{sum(not seen for _, seen in clips)} 个没有进入训练的片段，{sum(seen for _, seen in clips)} 个见过的片段")
         groups.append(items)
+    out_dir.mkdir(parents = True, exist_ok = True)
+    mm_media.write_json(path = out_dir / "skipped.json", data = skipped)
+    if skipped:
+        log(f"makesense_ts：{len(skipped)} 个片段问不出时间段、不评测（见 {out_dir / 'skipped.json'}）")
     return makesense_ts.interleave(groups = groups)
 
 
