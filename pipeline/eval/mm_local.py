@@ -51,9 +51,10 @@ pipeline/eval/speech_ifeval（--py-ifeval），chain_of_thought 部分只在给�
 模型打分（pipeline/eval/speech_ifeval/cot_judge.py，也可以事后补判），没有判定时 IFrate 只计规则部分并注明；makesense_ts
 在本进程中按 pipeline/eval/scoring.py 打分。汇总表另有「纯文字」一张表与 Speech-IFEval 的遗忘率表。
 
-时间段提问另有一种输入（同样的片段、窗口、提问与打分，共用 makesense_ts 的准备结果）：makesense_ts_json（只有文字：词级
-时间戳的 JSON 加提问，ref 即原始 Qwen3.5-2B）。两者的主指标都是只答该段的比例（segment_share，越高越好），汇总表另有一张把
-两种输入放在一起的表。汇总前，主指标还是旧写法（该段错误率）的 makesense_ts 结果按 predictions.jsonl 重算汇总、改写
+时间段提问另有两种输入（同样的片段、窗口、提问与打分，共用 makesense_ts 的准备结果）：makesense_ts_json（只有文字：词级
+时间戳的 JSON 加提问，ref 即原始 Qwen3.5-2B）与 makesense_ts_audiojson（kind 为 audio：音频与 makesense_ts 相同，后面接与
+makesense_ts_json 相同的文字）。三者的主指标都是只答该段的比例（segment_share，越高越好），汇总表另有一张把三种输入放在
+一起的表。汇总前，主指标还是旧写法（该段错误率）的 makesense_ts 结果按 predictions.jsonl 重算汇总、改写
 summary.json 与 summary.md（不重新生成），--summary-only 同样会做。
 
 --check K：对每个评测集取前 K 条，同一份提示与媒体分别用 vLLM（贪心、首步 logits）与 transformers（融合模型自己的
@@ -122,6 +123,8 @@ MINUTES = {
     # 时间段提问的纯文字变体：12-13 冒烟（ref，每项 8 条）每条的平均生成长度（非思考约 1,450、思考约 11,000 token），乘 608 条，
     # 按 makesense_ts 正式评测满载时约 10,000 token/s 的吞吐、约 1 分钟的载入与写到上限的尾部估计
     ("makesense_ts_json", "nothink"): 3, ("makesense_ts_json", "think"): 15,
+    # 音频加词级时间戳：暂按纯文字变体估计，冒烟后改为实测
+    ("makesense_ts_audiojson", "nothink"): 3, ("makesense_ts_audiojson", "think"): 15,
 }
 METRIC = {
     "mmmu": "acc（validation）",
@@ -143,6 +146,7 @@ METRIC = {
     "speech_ifeval_cascade": "IFrate（已打分部分遵循率的平均，%）",
     "makesense_ts": "只答该段的比例（各语言平均，%，越高越好）",
     "makesense_ts_json": "只答该段的比例（各语言平均，%，越高越好）",
+    "makesense_ts_audiojson": "只答该段的比例（各语言平均，%，越高越好）",
 }
 
 
@@ -1206,10 +1210,11 @@ def summary_table(out_root: Path, plan: list) -> tuple:
     return "\n".join(parts), data
 
 
-# 时间段提问两种输入的说明与对比表的列：(summary 中的字段, 列名)
+# 时间段提问三种输入的说明与对比表的列：(summary 中的字段, 列名)
 MAKESENSE_INPUTS = {
-    "makesense_ts": "音频",
-    "makesense_ts_json": "词级时间戳 JSON（只有文字）",
+    "makesense_ts": "只有音频，没有时间戳",
+    "makesense_ts_json": "只有词级时间戳 JSON，没有音频",
+    "makesense_ts_audiojson": "音频加词级时间戳 JSON",
 }
 MAKESENSE_COLUMNS = [
     ("score", "只答该段（主指标）"),
@@ -1221,7 +1226,7 @@ MAKESENSE_COLUMNS = [
 
 
 def makesense_table(results: dict, planned: set) -> str:
-    """时间段提问两种输入的对比表：每个（输入，模型，模式）一行（计划中有的与已有结果的），列为各类回答的比例与该段错误率。
+    """时间段提问三种输入的对比表：每个（输入，模型，模式）一行（计划中有的与已有结果的），列为各类回答的比例与该段错误率。
     模型名按输入取：只有文字的输入中 ref 为原始 Qwen3.5-2B，音频输入中为 #80 起点。没有任何时间段提问时为空。"""
     planned_labels = {key[0] for key in planned}
     keys = {key for key in set(planned) | set(results) if key[1] in mm_bench.MAKESENSE_BENCHES and key[0] in planned_labels}
@@ -1248,10 +1253,10 @@ def makesense_table(results: dict, planned: set) -> str:
                     f"| {name}：{MAKESENSE_INPUTS[name]} | {model_name(label = label, group = group)[0]} | {MODE_NAME[mode]} | " + " | ".join(cells) + " |"
                 )
     return (
-        "## 时间段提问（两种输入）\n\n"
+        "## 时间段提问（三种输入）\n\n"
         "同样的片段、时间窗口与两条提问（\"What is said between X and Y seconds?\" / \"第 X 秒到第 Y 秒之间说了什么？\"），只有输入不同："
         "makesense_ts 为音频；makesense_ts_json 只有文字，用户回合为片段的词级时间戳（MakeSense 转写的 tokens 字段原样写成 JSON）、"
-        "一个空行与提问。每条回答按与窗口内文字、与整段转写的字符错误率（基础规范化、去掉空白后按字符）归为三类："
+        "一个空行与提问；makesense_ts_audiojson 先是音频（与 makesense_ts 相同），后面接与 makesense_ts_json 相同的文字。每条回答按与窗口内文字、与整段转写的字符错误率（基础规范化、去掉空白后按字符）归为三类："
         "只答该段（与窗口内文字的错误率低于 0.3，且不高于与整段转写的错误率）、转写整段（与整段转写的错误率低于 0.3，且低于与"
         "窗口内文字的错误率）、"
         "其他（含空回答）。主指标为只答该段的比例（%，越高越好）；比例都是各语言（中、英、日、韩）的比例取平均。该段错误率为回答对"

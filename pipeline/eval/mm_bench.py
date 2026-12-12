@@ -607,8 +607,9 @@ def percent(value):
 
 class MakeSenseTS(Bench):
     """时间段提问（MakeSense 整理的 Emilia 中英日韩片段，词级时间戳；选题与窗口见 pipeline/eval/makesense_ts.py）。每个片段
-    问两条：用户回合为音频与 "What is said between X and Y seconds?" / "第 X 秒到第 Y 秒之间说了什么？"。另有一种输入的
-    变体（同样的片段、窗口与两条提问，打分相同）：makesense_ts_json 把音频换成词级时间戳的 JSON（只有文字）。
+    问两条：用户回合为音频与 "What is said between X and Y seconds?" / "第 X 秒到第 Y 秒之间说了什么？"。另有两种输入的
+    变体（同样的片段、窗口与两条提问，打分相同）：makesense_ts_json 把音频换成词级时间戳的 JSON（只有文字），
+    makesense_ts_audiojson 在音频之后加上同样的词级时间戳 JSON。
 
     打分（与 instruct_probe 的 timestamps 相同）：按 instruct_probe 的规则把每条回答归为 segment（问的这一段：与窗口内文字的
     字符错误率低于 0.3，且不高于与整段转写的字符错误率）、whole（整段片段的转写：与整段转写的字符错误率低于 0.3，且低于与
@@ -737,13 +738,26 @@ class MakeSenseTSJson(MakeSenseTS):
     [{"word", "start", "end"}, …]，json.dumps(ensure_ascii = False)）、一个空行与同样的提问，没有音频、没有说明文字和系统提示
     （用户 12-13 的要求：只给 JSON 时间戳）。选题、窗口、提问与打分都与 makesense_ts 相同。"""
 
-    def content_for(self, item, question):
+    def timestamps_text(self, item: dict, question: str) -> str:
+        """用户回合的文字：词级时间戳的 JSON（makesense_ts.timestamps_json）、一个空行与提问。"""
         from pipeline.eval.makesense_ts import timestamps_json
 
         tokens = item["q"].get("tokens")
         if tokens is None:
             raise ValueError(f"{item['id']}：准备的题目中没有词级时间戳 tokens（旧的准备结果，重新准备 makesense_ts）")
-        return [text_part(text = timestamps_json(tokens = tokens) + "\n\n" + question)]
+        return timestamps_json(tokens = tokens) + "\n\n" + question
+
+    def content_for(self, item, question):
+        return [text_part(text = self.timestamps_text(item = item, question = question))]
+
+
+class MakeSenseTSAudioJson(MakeSenseTSJson):
+    """时间段提问的「音频加词级时间戳」变体：用户回合先是片段的音频（与 makesense_ts 相同，融合 processor 照常处理，不加时间
+    标签），后面接与 makesense_ts_json 完全相同的文字：词级时间戳的 JSON、一个空行与提问。没有说明文字和系统提示（用户 12-13
+    的要求）。选题、窗口、提问与打分都与 makesense_ts 相同。"""
+
+    def content_for(self, item, question):
+        return [audio_part(item = item), text_part(text = self.timestamps_text(item = item, question = question))]
 
 
 # 生成上限（max_tokens）：所有评测集统一用 Qwen3.5-2B 模型卡对复杂基准建议的最大输出长度 81,920（"For benchmarking on
@@ -768,7 +782,7 @@ class MakeSenseTSJson(MakeSenseTS):
 # 第三批（2026-12-12，同样统一用 81,920）：
 # - IFEval：google-research instruction_following_eval 只有打分，没有生成设置（本项目 text_bench 用过贪心、1,280）。
 # - Speech-IFEval：kehanlu/Speech-IFEval（e2e9c14）examples/ 的两个示例都是贪心（do_sample=False）、max_new_tokens=2048。
-# - makesense_ts（与它的输入变体 makesense_ts_json）：本项目的时间段提问，没有官方设置。
+# - makesense_ts（与它的两种输入变体 makesense_ts_json、makesense_ts_audiojson）：本项目的时间段提问，没有官方设置。
 CARD_MAX_TOKENS = 81920
 CARD_SOURCE = "模型卡建议"
 BENCHES = {
@@ -832,13 +846,19 @@ BENCHES = {
         max_tokens = CARD_MAX_TOKENS,
         max_tokens_source = CARD_SOURCE,
     ),
+    "makesense_ts_audiojson": MakeSenseTSAudioJson(
+        name = "makesense_ts_audiojson",
+        kind = "audio",
+        max_tokens = CARD_MAX_TOKENS,
+        max_tokens_source = CARD_SOURCE,
+    ),
 }
 # 第三批的评测集（第二轮的计划表 mm_plan.json 中没有）
-EXTRA_BENCHES = ("ifeval", "speech_ifeval_cascade", "speech_ifeval", "makesense_ts", "makesense_ts_json")
-# 时间段提问的两种输入（同一份准备结果、同样的提问与打分）
-MAKESENSE_BENCHES = ("makesense_ts", "makesense_ts_json")
+EXTRA_BENCHES = ("ifeval", "speech_ifeval_cascade", "speech_ifeval", "makesense_ts", "makesense_ts_json", "makesense_ts_audiojson")
+# 时间段提问的三种输入（同一份准备结果、同样的提问与打分）
+MAKESENSE_BENCHES = ("makesense_ts", "makesense_ts_json", "makesense_ts_audiojson")
 # 评测集名称与准备目录（mm_prepare）的对应：VoiceBench 的三个子集共用一个准备目录，Video-MME 两种模式共用一个，
-# Speech-IFEval 的语音输入与级联参照共用一个，时间段提问的两种输入共用一个
+# Speech-IFEval 的语音输入与级联参照共用一个，时间段提问的三种输入共用一个
 PREP_NAME = {
     "mmbench": "mmbench_v11",
     "vb_openbookqa": "voicebench",
@@ -846,6 +866,7 @@ PREP_NAME = {
     "vb_ifeval": "voicebench",
     "speech_ifeval_cascade": "speech_ifeval",
     "makesense_ts_json": "makesense_ts",
+    "makesense_ts_audiojson": "makesense_ts",
 }
 # 执行与汇总的顺序：识图四项，语音中较快的几项，Video-MME 与 Belebele，最后音视频两项（每做完一个评测集就能比较）；
 # 第三批排在最后（级联参照在语音输入之前，做完语音输入就能算遗忘率）
@@ -854,7 +875,7 @@ DEFAULT_ORDER = (
     "mmau", "mmar", "mmsu", "vb_openbookqa", "vb_mmsu", "vb_ifeval",
     "videomme", "belebele",
     "dailyomni", "worldsense",
-    "ifeval", "speech_ifeval_cascade", "speech_ifeval", "makesense_ts", "makesense_ts_json",
+    "ifeval", "speech_ifeval_cascade", "speech_ifeval", "makesense_ts", "makesense_ts_json", "makesense_ts_audiojson",
 )
 
 
