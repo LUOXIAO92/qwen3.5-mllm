@@ -107,11 +107,13 @@ MINUTES = {
     ("belebele", "nothink"): 20, ("belebele", "think"): 40,
     ("dailyomni", "nothink"): 40, ("dailyomni", "think"): 55,
     ("worldsense", "nothink"): 120, ("worldsense", "think"): 145,
-    # 第三批（按 2026-12-12 冒烟的吞吐估计）
-    ("ifeval", "nothink"): 6, ("ifeval", "think"): 25,
-    ("speech_ifeval_cascade", "nothink"): 8, ("speech_ifeval_cascade", "think"): 30,
-    ("speech_ifeval", "nothink"): 8, ("speech_ifeval", "think"): 30,
-    ("makesense_ts", "nothink"): 3, ("makesense_ts", "think"): 10,
+    # 第三批：12-13 冒烟（ref，每项 8 条）每条的平均生成长度（IFEval 非思考约 300、思考约 5,200 token；Speech-IFEval 非思考
+    # 约 1,200–1,600、思考约 5,500–5,900；时间段提问非思考约 60、思考约 3,200）乘条数，按第二轮满载时约 8,000–13,000 token/s
+    # 的吞吐、约 1 分钟的载入与写到上限的尾部估计
+    ("ifeval", "nothink"): 3, ("ifeval", "think"): 10,
+    ("speech_ifeval_cascade", "nothink"): 6, ("speech_ifeval_cascade", "think"): 18,
+    ("speech_ifeval", "nothink"): 6, ("speech_ifeval", "think"): 18,
+    ("makesense_ts", "nothink"): 2, ("makesense_ts", "think"): 5,
 }
 METRIC = {
     "mmmu": "acc（validation）",
