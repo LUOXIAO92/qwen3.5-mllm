@@ -1,0 +1,349 @@
+"""#72：与公开的音频、全模态小模型做横向对比的两张图。
+
+    python results/figures/omni_compare.py --t72 <工作目录>/data/T72 --text-bench <工作目录>/data/T71e/bench --out-dir results/figures
+
+图一（v2-omni-audio-compare.png）：语音、音视频八项评测的分数。我们的三组（#80 最后一步的思考、非思考，#80 起点的思考）
+从 #72 的结果目录读 summary.json；其他模型的分数来自各自的论文、模型卡或评测集官方榜（见下面 AUDIO 的注释），口径（版本、
+提示词、解码）各不相同，只能看大致差距。2M-Belebele 没有端到端模型的公开分数，不画。
+
+图二（v2-omni-forgetting-compare.png）：加入音频后，文本、图片、视频相对主干的变化（百分点）。我们的是 #80 最后一步对原始
+Qwen3.5-2B，同一套评测；其他模型的差值取自各自报告中的主干对照（见 DELTAS 的注释），多数不是同一设置下测的。
+数字的完整出处在工作目录 data/T72 的 audio_sota_survey.csv 与 omni_general_survey.csv。
+"""
+
+import argparse
+import json
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use(backend = "Agg")
+import matplotlib.pyplot as plt
+
+from pipeline.train.plot_curves import GRID, SURFACE, TEXT_PRIMARY, TEXT_SECONDARY
+
+START = "ref"
+FINAL = "c-frmix-kl32tail-lr1e-6-full@317483"
+# 我们的三组：（标签、颜色）；颜色经 dataviz 的配色检查（三色全部通过）
+OURS = {
+    "final_think": ("#80 final (thinking)", "#2a78d6"),
+    "final_nothink": ("#80 final (non-thinking)", "#eb6834"),
+    "start_think": ("#80 start (thinking)", "#6250d6"),
+}
+OTHER = "#bdbcb7"
+
+# 图一的评测：（#72 的评测名，图中标题）
+AUDIO_BENCHES = [
+    ("mmau", "MMAU (test-mini)"),
+    ("mmar", "MMAR"),
+    ("mmsu", "MMSU"),
+    ("vb_openbookqa", "VoiceBench OpenBookQA"),
+    ("vb_mmsu", "VoiceBench MMSU"),
+    ("vb_ifeval", "VoiceBench IFEval"),
+    ("dailyomni", "Daily-Omni"),
+    ("worldsense", "WorldSense"),
+]
+# 其他模型的公开分数（模型方自报或评测集官方榜优先）：
+# - WeMM-Video-2B：arXiv 2611.26409 表 5（MMAU、MMAR、MMSU，Instruct）与表 2（Daily-Omni、WorldSense，Thinking）
+# - LFM3-Audio-2B：arXiv 2612.00514 表 16（MMAU 为 v05.15.25 test-mini）；LFM3-Omni-2B：同报告与 LiquidAI/LFM3-Omni-2B 模型卡
+# - Eureka-Audio-Instruct（1.7B）：模型方报告（MMAU 版本未写）
+# - Qwen2.5-Omni-3B：模型卡（MMAU 63.3，推断为原版；VoiceBench 三项）；MMAR、MMSU、Daily-Omni 为各评测集官方榜
+#   （Daily-Omni 为论文第二版）；WorldSense 为 LFM3-Omni-2B 模型卡中 Liquid AI 的测量
+# - Qwen3-Omni-30B-A3B：技术报告 arXiv 2509.17765（Instruct）；MMAR 为官方榜的 Thinking；Daily-Omni 为官方榜的 Instruct
+AUDIO = {
+    "mmau": [("WeMM-Video-2B", 72.4), ("LFM3-Audio-2B", 67.5), ("Eureka-Audio-1.7B", 74.67), ("Qwen2.5-Omni-3B", 63.3), ("Qwen3-Omni-30B-A3B (ref.)", 77.5)],
+    "mmar": [("WeMM-Video-2B", 56.9), ("LFM3-Audio-2B", 50.6), ("LFM3-Omni-2B", 51.4), ("Eureka-Audio-1.7B", 56.2), ("Qwen2.5-Omni-3B", 53.8), ("Qwen3-Omni-30B-A3B (ref.)", 66.4)],
+    "mmsu": [("WeMM-Video-2B", 65.6), ("LFM3-Audio-2B", 58.36), ("Qwen2.5-Omni-3B", 56.83), ("Qwen3-Omni-30B-A3B (ref.)", 69.0)],
+    "vb_openbookqa": [("LFM3-Audio-2B", 69.01), ("Eureka-Audio-1.7B", 69.23), ("Qwen2.5-Omni-3B", 74.73), ("Qwen3-Omni-30B-A3B (ref.)", 89.7)],
+    "vb_mmsu": [("LFM3-Audio-2B", 55.5), ("Eureka-Audio-1.7B", 55.63), ("Qwen2.5-Omni-3B", 50.23), ("Qwen3-Omni-30B-A3B (ref.)", 68.1)],
+    "vb_ifeval": [("LFM3-Audio-2B", 75.39), ("Eureka-Audio-1.7B", 53.21), ("Qwen2.5-Omni-3B", 42.1), ("Qwen3-Omni-30B-A3B (ref.)", 77.8)],
+    "dailyomni": [("WeMM-Video-2B", 76.5), ("LFM3-Omni-2B", 70.09), ("Qwen2.5-Omni-3B", 60.23), ("Qwen3-Omni-30B-A3B (ref.)", 71.85)],
+    "worldsense": [("WeMM-Video-2B", 52.4), ("LFM3-Omni-2B", 47.1), ("Qwen2.5-Omni-3B", 44.99), ("Qwen3-Omni-30B-A3B (ref.)", 54.0)],
+}
+
+# 图二的评测：（键，图中标题，#72 的评测名或 None 表示文本基准）
+DELTA_BENCHES = [
+    ("mmlu_redux", "MMLU-Redux", None),
+    ("ceval", "C-Eval", None),
+    ("ifeval", "IFEval", None),
+    ("mmmu", "MMMU", "mmmu"),
+    ("mmbench", "MMBench v1.1", "mmbench"),
+    ("ocrbench", "OCRBench", "ocrbench"),
+    ("mathvista", "MathVista", "mathvista"),
+    ("videomme", "Video-MME", "videomme"),
+]
+# 其他模型相对主干的差值（百分点，加入音频后 − 主干）：
+# - WeMM-Video-2B：论文表 6、7 对 Qwen3.5-2B 模型卡的思考模式（不是同一报告；WeMM 另加了新知识并做了 RL、多专家 OPD）
+# - Qwen2.5-Omni-3B / 7B：模型卡与技术报告中对 Qwen2.5-3B / 7B（文本）、Qwen2.5-VL-7B（图片、视频；Video-MME 无字幕）
+# - TLive-Omni-4B：同表对 Qwen3.5-4B，都不开思考
+# - LFM3-Omni-2B：同一家对 LFM3-VL-2B（图片、视频，都不思考）；IFEval 对文本模型 LFM3-1.7B（后者推理，模式不同）
+# - VITA-1.5、Ola-7B：同一报告中加入音频前后两个阶段的对照
+# - Megrez-3B-Omni：对 Megrez-3B-Instruct
+# - Qwen3-Omni-30B-A3B-Base：技术报告表 16，对同语料、同训练日程但不加音频的基座（唯一严格受控的对照）
+# - Qwen3-Omni-30B-A3B-Instruct：同表对 Qwen3-30B-A3B-Instruct-2507
+DELTAS = {
+    "mmlu_redux": [("WeMM-Video-2B*", -3.9), ("Qwen2.5-Omni-3B", -3.5), ("Qwen2.5-Omni-7B", -4.4), ("Qwen3-Omni-30B-A3B-Instruct", -2.7), ("Qwen3-Omni-30B-A3B-Base (controlled)", 0.43)],
+    "ceval": [("WeMM-Video-2B*", -1.2), ("Megrez-3B-Omni", -0.8)],
+    "ifeval": [("WeMM-Video-2B*", 5.7), ("LFM3-Omni-2B†", -14.6), ("Megrez-3B-Omni", -2.1), ("Qwen3-Omni-30B-A3B-Instruct", -3.7)],
+    "mmmu": [("WeMM-Video-2B*", -3.0), ("TLive-Omni-4B", -1.2), ("LFM3-Omni-2B", -6.16), ("Qwen2.5-Omni-7B", 0.6), ("VITA-1.5", -1.0), ("Ola-7B", -0.5), ("Qwen3-Omni-30B-A3B-Base (controlled)", 2.11)],
+    "mmbench": [("WeMM-Video-2B*", -0.2), ("TLive-Omni-4B", 0.7), ("LFM3-Omni-2B", -2.82), ("Qwen2.5-Omni-7B", -0.8), ("VITA-1.5", -0.4), ("Ola-7B", 0.8)],
+    "ocrbench": [("WeMM-Video-2B*", -2.7), ("TLive-Omni-4B", 0.7), ("LFM3-Omni-2B", -1.6), ("VITA-1.5", -2.0), ("Ola-7B", -0.5), ("Qwen3-Omni-30B-A3B-Base (controlled)", 0.2)],
+    "mathvista": [("WeMM-Video-2B*", 2.1), ("TLive-Omni-4B", -1.1), ("LFM3-Omni-2B", -6.0), ("Qwen2.5-Omni-7B", -0.3), ("VITA-1.5", 0.0)],
+    "videomme": [("WeMM-Video-2B*", -1.4), ("TLive-Omni-4B", -0.3), ("LFM3-Omni-2B", -0.2), ("Qwen2.5-Omni-7B", -0.8), ("VITA-1.5", -0.7), ("Ola-7B", 0.6), ("Qwen3-Omni-30B-A3B-Base (controlled)", 0.03)],
+}
+
+
+def score(t72: Path, label: str, bench: str, mode: str):
+    """#72 某项的主分数（百分数）；还没做完时为 None。"""
+    path = t72 / label / f"{bench}@{mode}" / "summary.json"
+    if not path.exists():
+        return None
+    return float(json.loads(s = path.read_text(encoding = "utf-8"))["score"])
+
+
+def text_scores(text_bench: Path, label: str) -> dict:
+    """文本基准（#71 的 text_bench，非思考）：MMLU-Redux、C-Eval 的准确率与 IFEval 的 prompt 级严格比例，百分数。"""
+    root = text_bench / label
+    read = lambda name: json.loads(s = (root / f"{name}.json").read_text(encoding = "utf-8"))
+    return {
+        "mmlu_redux": 100 * read(name = "mmlu_redux")["accuracy"],
+        "ceval": 100 * read(name = "ceval")["accuracy"],
+        "ifeval": 100 * read(name = "ifeval")["prompt_strict"],
+    }
+
+
+def ours_audio(t72: Path, bench: str) -> list:
+    """我们三组在某项语音、音视频评测上的分数：（标签、分数、颜色）。"""
+    rows = []
+    for key, label, mode in (("final_think", FINAL, "think"), ("final_nothink", FINAL, "nothink"), ("start_think", START, "think")):
+        value = score(
+            t72 = t72,
+            label = label,
+            bench = bench,
+            mode = mode,
+        )
+        rows.append((OURS[key][0], value, OURS[key][1]))
+    return rows
+
+
+def ours_delta(t72: Path, text: dict, key: str, bench) -> list:
+    """#80 最后一步相对原始 Qwen3.5-2B 的变化；文本基准只有非思考。"""
+    if bench is None:
+        return [(OURS["final_nothink"][0], text["final"][key] - text["ref"][key], OURS["final_nothink"][1])]
+    rows = []
+    for mode, our_key in (("think", "final_think"), ("nothink", "final_nothink")):
+        final = score(
+            t72 = t72,
+            label = FINAL,
+            bench = bench,
+            mode = mode,
+        )
+        ref = score(
+            t72 = t72,
+            label = START,
+            bench = bench,
+            mode = mode,
+        )
+        delta = None if final is None or ref is None else final - ref
+        rows.append((OURS[our_key][0], delta, OURS[our_key][1]))
+    return rows
+
+
+def panel(axis, title: str, rows: list, xlim: tuple, fmt: str, zero: bool, slots: int) -> None:
+    """一个小图：横向条形，最上面是我们的几组（彩色），下面是其他模型（灰色），条形末端写数值。
+
+    slots 为同一张图中各小图的最多行数；纵轴都按它排，行数少的小图下面留空，条形粗细一致。"""
+    axis.set_facecolor(color = SURFACE)
+    labels = [row[0] for row in rows]
+    positions = list(range(len(rows)))[::-1]
+    pad = (xlim[1] - xlim[0]) * 0.012
+    for position, (label, value, color) in zip(positions, rows):
+        if value is None:
+            axis.text(
+                x = 0.0 if zero else xlim[0] + 1,
+                y = position,
+                s = "  pending",
+                va = "center",
+                ha = "left",
+                fontsize = 8.5,
+                color = TEXT_SECONDARY,
+                style = "italic",
+            )
+            continue
+        axis.barh(
+            y = position,
+            width = value,
+            height = 0.62,
+            color = color,
+            edgecolor = SURFACE,
+            linewidth = 1.0,
+        )
+        axis.text(
+            x = value + (pad if value >= 0 else -pad),
+            y = position,
+            s = fmt.format(value),
+            va = "center",
+            ha = "left" if value >= 0 else "right",
+            fontsize = 8.5,
+            color = TEXT_PRIMARY,
+        )
+    axis.set_yticks(
+        ticks = positions,
+        labels = labels,
+        fontsize = 8.5,
+        color = TEXT_PRIMARY,
+    )
+    axis.set_xlim(left = xlim[0], right = xlim[1])
+    axis.set_ylim(bottom = len(rows) - 0.4 - slots, top = len(rows) - 0.4)
+    axis.grid(
+        visible = True,
+        axis = "x",
+        color = GRID,
+        linewidth = 0.8,
+    )
+    axis.set_axisbelow(b = True)
+    if zero:
+        axis.axvline(x = 0.0, color = TEXT_SECONDARY, linewidth = 1.0)
+    axis.tick_params(axis = "x", colors = TEXT_SECONDARY, labelsize = 8.5)
+    axis.tick_params(axis = "y", length = 0)
+    for side in ("top", "right"):
+        axis.spines[side].set_visible(b = False)
+    for side in ("left", "bottom"):
+        axis.spines[side].set_color(c = GRID)
+    axis.set_title(
+        label = title,
+        loc = "left",
+        color = TEXT_PRIMARY,
+        fontsize = 10.5,
+        fontweight = "bold",
+    )
+
+
+def new_figure(height: float):
+    """2 行 4 列的小图网格，每格一项评测。"""
+    return plt.subplots(
+        nrows = 2,
+        ncols = 4,
+        figsize = (20, height),
+        facecolor = SURFACE,
+    )
+
+
+def finish(figure, title: str, note: str, bottom: float, out: Path) -> None:
+    """写总标题和底部说明，保存。"""
+    figure.suptitle(
+        t = title,
+        x = 0.01,
+        ha = "left",
+        color = TEXT_PRIMARY,
+        fontsize = 14,
+    )
+    figure.text(
+        x = 0.01,
+        y = 0.012,
+        s = note,
+        color = TEXT_SECONDARY,
+        fontsize = 9,
+        va = "bottom",
+    )
+    figure.tight_layout(rect = (0, bottom, 1, 0.95))
+    figure.savefig(fname = out, dpi = 130, facecolor = SURFACE)
+    plt.close(fig = figure)
+
+
+def audio_figure(t72: Path, out: Path) -> None:
+    figure, axes = new_figure(height = 9.6)
+    slots = len(OURS) + max(len(rows) for rows in AUDIO.values())
+    for axis, (bench, title) in zip(axes.flat, AUDIO_BENCHES):
+        others = sorted(AUDIO[bench], key = lambda row: -row[1])
+        rows = ours_audio(t72 = t72, bench = bench) + [(name, value, OTHER) for name, value in others]
+        panel(
+            axis = axis,
+            title = title,
+            rows = rows,
+            xlim = (0, 100),
+            fmt = "{:.1f}",
+            zero = False,
+            slots = slots,
+        )
+        axis.set_xlabel(xlabel = "Accuracy, %", color = TEXT_SECONDARY, fontsize = 9)
+    note = (
+        "Ours (colored): model-card sampling, one sample per item, 81,920-token cap; looping answers that never finish thinking count as wrong. "
+        "#80 start = original Qwen3.5-2B LM + projector trained 2,700 steps.\n"
+        "Others (gray): self-reported or official-leaderboard numbers; benchmark versions, prompts and decoding differ, so compare roughly. "
+        "WeMM-Video-2B: audio = instruct, audio-visual = thinking. Qwen3-Omni-30B-A3B is a larger reference."
+    )
+    finish(
+        figure = figure,
+        title = "Audio and audio-visual understanding: our 2B model vs. published small audio / omni models",
+        note = note,
+        bottom = 0.06,
+        out = out,
+    )
+
+
+def forgetting_figure(t72: Path, text_bench: Path, out: Path) -> None:
+    text = {
+        "ref": text_scores(text_bench = text_bench, label = START),
+        "final": text_scores(text_bench = text_bench, label = FINAL),
+    }
+    figure, axes = new_figure(height = 10.4)
+    slots = 2 + max(len(rows) for rows in DELTAS.values())
+    for axis, (key, title, bench) in zip(axes.flat, DELTA_BENCHES):
+        others = sorted(DELTAS[key], key = lambda row: row[1])
+        ours = ours_delta(
+            t72 = t72,
+            text = text,
+            key = key,
+            bench = bench,
+        )
+        panel(
+            axis = axis,
+            title = title,
+            rows = ours + [(name, value, OTHER) for name, value in others],
+            xlim = (-19, 8),
+            fmt = "{:+.1f}",
+            zero = True,
+            slots = slots,
+        )
+        axis.set_xlabel(xlabel = "Change vs. backbone, percentage points", color = TEXT_SECONDARY, fontsize = 9)
+    note = (
+        "Ours (colored): #80 final vs. original Qwen3.5-2B, same evaluation; text benchmarks are non-thinking only (IFEval = prompt-level strict). "
+        "Our training data, including self-generated replay, has no images or video.\n"
+        "Others (gray): deltas from each report's backbone comparison; most are not controlled (different reports, modes or decoding). "
+        "* WeMM-Video-2B vs. the Qwen3.5-2B model card (thinking); WeMM adds new knowledge and RL / multi-expert OPD post-training.\n"
+        "† LFM3-Omni-2B (non-reasoning) vs. the text model LFM3-1.7B in reasoning mode. "
+        "\"controlled\" = Qwen3-Omni base vs. the same base trained without audio (same data and schedule)."
+    )
+    finish(
+        figure = figure,
+        title = "What adding audio costs: text, image and video scores relative to each model's own backbone",
+        note = note,
+        bottom = 0.075,
+        out = out,
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description = __doc__.split(sep = "\n")[0])
+    parser.add_argument(
+        "--t72",
+        required = True,
+        type = Path,
+        help = "#72 的结果目录（data/T72）",
+    )
+    parser.add_argument(
+        "--text-bench",
+        required = True,
+        type = Path,
+        help = "文本基准的结果目录（data/T71e/bench）",
+    )
+    parser.add_argument("--out-dir", default = Path("results/figures"), type = Path)
+    args = parser.parse_args()
+    args.out_dir.mkdir(parents = True, exist_ok = True)
+    audio_figure(t72 = args.t72, out = args.out_dir / "v2-omni-audio-compare.png")
+    forgetting_figure(t72 = args.t72, text_bench = args.text_bench, out = args.out_dir / "v2-omni-forgetting-compare.png")
+
+
+if __name__ == "__main__":
+    main()
