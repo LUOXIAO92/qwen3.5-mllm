@@ -769,7 +769,9 @@ def score_speech_ifeval(args, requests: list, records: list, texts: dict, out_di
 
 def bench_markdown(summary: dict) -> str:
     title = f"{summary['bench']}@{summary['mode']}" if summary.get("mode") else summary["bench"]
-    lines = [f"# {summary['model']} — {title}", "", f"主指标 score：{summary['score']}（n = {summary['n']}）", ""]
+    # 主指标只用一部分回答时（时间段提问：窗口不含全部词、计分的题），n 写这部分的条数
+    count = f"n = {summary['score_n']}，共 {summary['n']} 条回答" if "score_n" in summary else f"n = {summary['n']}"
+    lines = [f"# {summary['model']} — {title}", "", f"主指标 score：{summary['score']}（{count}）", ""]
     for key, value in summary.items():
         if key in ("bench", "mode", "model", "score", "n") or isinstance(value, dict):
             continue
