@@ -15,8 +15,9 @@ q（题目的原始字段，按评测集不同）、answer、meta（分类等）
 题目的提示与打分见 pipeline/eval/mm_bench.py。
 
 第三批：ifeval（只有文字，media 为空）、speech_ifeval（题目来自 --speech-ifeval-data，音频来自镜像的 audios.tar）、
-makesense_ts（来自 --makesense-root 与 --train-manifest，选题与时间窗口见 pipeline/eval/makesense_ts.py）。后两个的设置
-记进 done.json 的 config，与这次的选项不同时重新准备（已转换的音频沿用）。
+makesense_ts（来自 --makesense-root 与 --train-manifest，选题与时间窗口见 pipeline/eval/makesense_ts.py；三种输入的
+makesense_ts、makesense_ts_json、makesense_ts_tsaudio 共用这一份）。后两个的设置记进 done.json 的 config，与这次的选项
+不同时重新准备（已转换的音频沿用）。
 """
 
 from __future__ import annotations
@@ -83,6 +84,8 @@ BELEBELE_LANGS = {
 VOICEBENCH_SUBSETS = ("openbookqa", "mmsu", "ifeval", "sd-qa")
 # 准备时按 limit 只取一部分的评测集（其余评测集总是全部准备，体积小）
 LIMITED = ("videomme", "belebele", "dailyomni", "worldsense")
+# makesense_ts 题目写法的版本（记进 done.json 的 config，见 prep_config）
+MAKESENSE_ITEM_VERSION = 2
 
 
 def write_items(out_dir: Path, items: list, extra: dict | None = None) -> None:
@@ -823,7 +826,7 @@ def prepare_makesense_ts(
     """时间段提问（MakeSense 整理的 Emilia 中英日韩片段，词级时间戳；选题与时间窗口见 pipeline/eval/makesense_ts.py）。
     默认只取 uid 不在训练清单（--train-manifest）中的片段，另可每种语言抽 --makesense-seen-per-lang 个见过的片段。音频转成
     16 kHz 单声道 FLAC，窗口比例按转换后的时长计算。词级时间戳中没有长度为正的词的片段问不出时间段，不评测，记在
-    skipped.json。四种语言轮流排列。"""
+    skipped.json。四种语言轮流排列。q 中另存片段的词级时间戳 tokens（转写文件中的原样，makesense_ts_json 用）。"""
     from pipeline.eval import makesense_ts
 
     if makesense_root is None or train_manifest is None:
@@ -880,6 +883,8 @@ def prepare_makesense_ts(
                     "window_text": makesense_ts.join_words(words = words[window["first"]:window["last"] + 1], lang = lang),
                     "words": len(words),
                     **window,
+                    # 词级时间戳原样保留（makesense_ts_json 把它写进提示）
+                    "tokens": row["tokens"],
                 },
                 "answer": None,
                 "meta": {"lang": lang, "seen": seen, "audio_source": source},
@@ -901,6 +906,8 @@ def prep_config(name: str, options: dict | None) -> dict | None:
         return {"speech_ifeval_data": str(options.get("speech_ifeval_data"))}
     if name == "makesense_ts":
         return {
+            # 题目写法的版本：第 2 版在 q 中另存词级时间戳 tokens（makesense_ts_json 用）；没有这一项的旧准备结果会重新准备
+            "item_version": MAKESENSE_ITEM_VERSION,
             "makesense_root": str(options.get("makesense_root")),
             "makesense_audio_roots": [str(path) for path in options.get("makesense_audio_roots") or []],
             "train_manifest": str(options.get("train_manifest")),
