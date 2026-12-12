@@ -122,8 +122,11 @@ MINUTES = {
     ("speech_ifeval_cascade", "nothink"): 6, ("speech_ifeval_cascade", "think"): 18,
     ("speech_ifeval", "nothink"): 6, ("speech_ifeval", "think"): 18,
     ("makesense_ts", "nothink"): 2, ("makesense_ts", "think"): 5,
-    ("makesense_ts_json", "nothink"): 2, ("makesense_ts_json", "think"): 5,
-    ("makesense_ts_tsaudio", "nothink"): 2, ("makesense_ts_tsaudio", "think"): 5,
+    # 时间段提问的两种变体：12-13 冒烟（各自计划的模型，每项 8 条）每条的平均生成长度（纯文字非思考约 1,450、思考约 11,000
+    # token；带时间标签的音频非思考约 270、思考约 6,600），乘 608 条，按 makesense_ts 正式评测满载时约 10,000 token/s 的吞吐、
+    # 约 1 分钟的载入与写到上限的尾部估计
+    ("makesense_ts_json", "nothink"): 3, ("makesense_ts_json", "think"): 15,
+    ("makesense_ts_tsaudio", "nothink"): 2, ("makesense_ts_tsaudio", "think"): 9,
 }
 METRIC = {
     "mmmu": "acc（validation）",
