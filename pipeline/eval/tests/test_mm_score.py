@@ -405,15 +405,18 @@ class LocalTest(unittest.TestCase):
 
     def test_plan_file(self):
         plan = mm_local.load_plan(path = mm_local.REPO / "pipeline" / "eval" / "mm_plan.json")
+        # 第二轮的计划表只含第二轮的评测集（第三批在 mm_plan_t72_extra.json）
+        round2 = set(mm_bench.BENCHES) - set(mm_bench.EXTRA_BENCHES)
         vision = {"mmmu", "mmbench", "ocrbench", "mathvista", "videomme"}
-        audio = set(mm_bench.BENCHES) - vision
+        audio = round2 - vision
         both = {"nothink", "think"}
 
         def modes(label, names):
             return {name: {mode for item_label, item_name, mode in plan if item_label == label and item_name == name} for name in names}
 
-        self.assertEqual(modes(label = "ref", names = set(mm_bench.BENCHES)), {name: both for name in mm_bench.BENCHES})
-        self.assertEqual(modes(label = "c-frmix-kl32tail-lr1e-6-full@317483", names = set(mm_bench.BENCHES)), {name: both for name in mm_bench.BENCHES})
+        self.assertFalse([item for item in plan if item[1] in mm_bench.EXTRA_BENCHES])
+        self.assertEqual(modes(label = "ref", names = round2), {name: both for name in round2})
+        self.assertEqual(modes(label = "c-frmix-kl32tail-lr1e-6-full@317483", names = round2), {name: both for name in round2})
         # 语音基线：只训练 projector 的整轮 2B（与 #80 同起点、同 projector 设置），只评测语音、音视频
         self.assertEqual(modes(label = "cpt-proj-2b@317483", names = audio), {name: both for name in audio})
         self.assertFalse([item for item in plan if item[0] == "cpt-proj-2b@317483" and item[1] in vision])

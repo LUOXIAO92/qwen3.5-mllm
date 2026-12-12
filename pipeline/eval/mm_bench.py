@@ -1,7 +1,7 @@
 """多模态评测（任务 #72）的各评测集：提示、生成设置、打分与汇总。题目与媒体文件由 pipeline/eval/mm_prepare.py 准备。
 
 每个评测集给出：
-- kind：image / video / audio / av（决定推理路径，见 mm_local.py）；
+- kind：image / video / audio / av / text（决定推理路径，见 mm_local.py；text 只有文字）；
 - thinking、sampling：由模式决定（variant(name, mode)，模式为 nothink 或 think，即 chat template 的 enable_thinking），
   采样都取自 Qwen3.5-2B 模型卡（见 SAMPLING 前的说明），每题一个固定种子；
 - max_tokens：每题最多生成的 token 数（统一用模型卡建议的 81,920，见 BENCHES 前的说明）；
@@ -46,6 +46,8 @@ MODE_SAMPLING = {
     "video": {"nothink": "card_nothink", "think": "card_think_video"},
     "audio": {"nothink": "card_text_nothink", "think": "card_text_think"},
     "av": {"nothink": "card_text_nothink", "think": "card_text_think"},
+    # 纯文字（第三批的 IFEval 与 Speech-IFEval 级联参照）：模型卡「文本任务」的设置
+    "text": {"nothink": "card_text_nothink", "think": "card_text_think"},
 }
 SEED = 1234  # 每题的种子为 SEED + crc32(请求编号)，每题采样一次（用户 12-11 确认）
 # Qwen3.5-2B 模型卡（Hugging Face Qwen/Qwen3.5-2B）的数值：思考 / 非思考
@@ -537,6 +539,187 @@ class WorldSense(Bench):
         }
 
 
+# ---------------------------------------------------------------- 第三批：IFEval、Speech-IFEval、时间段提问
+
+
+class TextIFEval(Bench):
+    """IFEval（google/IFEval，541 条），只有文字：用户回合为原题（与 text_bench 相同，没有系统提示）。回答由官方规则判定
+    （pipeline/eval/ifeval，在 --py-ifeval 中运行，见 mm_local.score_text_ifeval），主指标为 prompt 级 strict（%），另给
+    instruction 级 strict、prompt 级 loose 与 instruction 级 loose。"""
+
+    def content(self, item):
+        return [text_part(text = item["q"]["prompt"])]
+
+    def score(self, request, text):
+        return {"response": text, "correct": None}
+
+    def summarize(self, records):
+        return {"score": None, "n": len(records)}
+
+
+class SpeechIFEval(Bench):
+    """Speech-IFEval（arXiv 2505.19037）三个部分：closed_ended（933 条）、creative_writing（400 条）、chain_of_thought（200 条）。
+    提示按官方 SLM 示例（examples/eval_desta2.py）：系统消息 "Follow the given instructions."，用户回合为音频与指令。
+    前两部分由官方规则判定，chain_of_thought 由可选的 LLM 判定（pipeline/eval/speech_ifeval，见 mm_local.score_speech_ifeval）；
+    主指标为 IFrate（已打分部分遵循率的平均，%）。"""
+
+    def requests(self, items):
+        from pipeline.eval.speech_ifeval import SYSTEM_PROMPT
+
+        return [{"rid": item["id"], "item": item, "system": SYSTEM_PROMPT, "content": self.content(item = item)} for item in items]
+
+    def content(self, item):
+        return [audio_part(item = item), text_part(text = item["q"]["instruction"])]
+
+    def score(self, request, text):
+        q = request["item"]["q"]
+        return {"part": q["part"], "instruction": q["instruction"], "scored_text": text}
+
+    def summarize(self, records):
+        parts = collections.Counter(record["part"] for record in records)
+        return {"score": None, "n": len(records), "n_by_part": dict(sorted(parts.items()))}
+
+
+class SpeechIFEvalCascade(SpeechIFEval):
+    """Speech-IFEval 的级联参照（只有文字）：按官方参照系统示例（examples/eval_llama3_8B_instruct.py），系统消息相同，用户
+    回合为 "Speech Input: {textual_audio}\\n\\n{instruction}"（textual_audio 为数据集给出的音频文字描述：时间、转写、性别与
+    情绪）。用于算遗忘率 Δ 的分母；与语音输入同样打分。"""
+
+    def content(self, item):
+        from pipeline.eval.speech_ifeval import CASCADE_TEMPLATE
+
+        q = item["q"]
+        return [text_part(text = CASCADE_TEMPLATE.format(textual_audio = q["textual_audio"], instruction = q["instruction"]))]
+
+
+# 时间段提问的两条指令（与 pipeline/eval/instruct_probe.py 的 timestamps 任务相同，X、Y 保留一位小数），每个片段两条都问
+TIMESTAMP_INSTRUCTIONS = (
+    {"id": "segment_en", "text": "What is said between {start:.1f} and {end:.1f} seconds?"},
+    {"id": "segment_zh", "text": "第 {start:.1f} 秒到第 {end:.1f} 秒之间说了什么？"},
+)
+# 回答与参考的字符错误率低于它时算作几乎逐字的转写（与 instruct_probe 的 --verbatim-threshold 默认值相同）
+VERBATIM_THRESHOLD = 0.3
+
+
+def percent(value):
+    return None if value is None else round(number = 100 * value, ndigits = 2)
+
+
+class MakeSenseTS(Bench):
+    """时间段提问（MakeSense 整理的 Emilia 中英日韩片段，词级时间戳；选题与窗口见 pipeline/eval/makesense_ts.py）。每个片段
+    问两条：用户回合为音频与 "What is said between X and Y seconds?" / "第 X 秒到第 Y 秒之间说了什么？"。
+
+    打分（与 instruct_probe 的 timestamps 相同）：回答对窗口内的词算 WER / CER（pipeline/eval/scoring.py，中文、日语、韩语用
+    CER，英语用 WER；基础规范化与数词统一两种），主指标为基础规范化的语料级错误率在各语言上的平均（%，越低越好）。另统计：
+    回答与窗口内文字的字符错误率（所有语言都按字符）低于 0.3 的比例（逐字，verbatim）；按 instruct_probe 的规则把每条回答
+    归为 segment（问的这一段）、whole（整段片段的转写）或 other，给出各类的比例；回答为空的比例。比例都是各语言的平均。
+    by_window 把窗口比例在范围内且不含全部词的片段与其余片段（只有一两个词、比例在范围外或只能问整段）分开统计。"""
+
+    def requests(self, items):
+        out = []
+        for item in items:
+            q = item["q"]
+            for instruction in TIMESTAMP_INSTRUCTIONS:
+                out.append({
+                    "rid": f"{item['id']}#{instruction['id']}",
+                    "item": item,
+                    "instruction_id": instruction["id"],
+                    "content": [audio_part(item = item), text_part(text = instruction["text"].format(start = q["start"], end = q["end"]))],
+                })
+        return out
+
+    def score(self, request, text):
+        from pipeline.eval.instruct_probe import char_error_rate, segment_outcome
+
+        q = request["item"]["q"]
+        segment = char_error_rate(reference = q["window_text"], hypothesis = text, lang = q["lang"])
+        whole = char_error_rate(reference = q["text"], hypothesis = text, lang = q["lang"])
+        return {
+            "instruction_id": request["instruction_id"],
+            "lang": q["lang"],
+            "seen": bool(request["item"]["meta"].get("seen")),
+            "reference": q["window_text"],
+            "hypothesis": text,
+            "cer_vs_reference": segment,
+            "cer_vs_whole": whole,
+            "verbatim": segment is not None and segment < VERBATIM_THRESHOLD,
+            "outcome": segment_outcome(segment_rate = segment, whole_rate = whole, threshold = VERBATIM_THRESHOLD),
+            "empty": not "".join(text.split()),
+            "window": {key: q[key] for key in ("start", "end", "coverage", "in_range", "proper")},
+        }
+
+    @staticmethod
+    def block(records: list) -> dict:
+        """一组回答的错误率与比例：各语言的语料级错误率与比例，以及它们在各语言上的平均（%）。"""
+        from pipeline.eval.scoring import LANGS, score_corpus
+
+        if not records:
+            return {"n": 0}
+        rows = [
+            {"sample_id": record["rid"], "lang": record["lang"], "reference": record["reference"], "hypothesis": record["hypothesis"]}
+            for record in records
+        ]
+        _, corpus = score_corpus(rows = rows)
+        by_lang = {}
+        for lang in [code for code in LANGS if code in corpus]:
+            group = [record for record in records if record["lang"] == lang]
+
+            def share(predicate):
+                return percent(value = sum(1 for record in group if predicate(record)) / len(group))
+
+            by_lang[lang] = {
+                "n": len(group),
+                "metric": corpus[lang]["basic"]["metric"],
+                "rate": percent(value = corpus[lang]["basic"]["rate"]),
+                "rate_numeric": percent(value = corpus[lang]["numeric"]["rate"]),
+                "segment_share": share(predicate = lambda record: record["outcome"] == "segment"),
+                "whole_share": share(predicate = lambda record: record["outcome"] == "whole"),
+                "other_share": share(predicate = lambda record: record["outcome"] == "other"),
+                "verbatim_share": share(predicate = lambda record: record["verbatim"]),
+                "empty_share": share(predicate = lambda record: record["empty"]),
+            }
+        out = {"n": len(records)}
+        for key in ("rate", "rate_numeric", "segment_share", "whole_share", "other_share", "verbatim_share", "empty_share"):
+            values = [entry[key] for entry in by_lang.values() if entry[key] is not None]
+            out[key] = round(number = statistics.mean(data = values), ndigits = 2) if values else None
+        out["by_lang"] = by_lang
+        return out
+
+    def summarize(self, records):
+        overall = self.block(records = records)
+        items = {record["item_id"]: record for record in records}
+        windows = [record["window"] for record in items.values()]
+        summary = {
+            "score": overall["rate"],
+            "n": len(records),
+            "clips": len(items),
+            **{key: overall[key] for key in ("rate_numeric", "segment_share", "whole_share", "other_share", "verbatim_share", "empty_share")},
+            "by_lang": overall["by_lang"],
+            "by_instruction": {
+                instruction["id"]: self.block(records = [record for record in records if record["instruction_id"] == instruction["id"]])
+                for instruction in TIMESTAMP_INSTRUCTIONS
+            },
+            "windows": {
+                "clips": len(windows),
+                "out_of_range": sum(1 for meta in windows if not meta.get("in_range", True)),
+                "whole_clip_window": sum(1 for meta in windows if not meta.get("proper", True)),
+                "mean_coverage": round(number = statistics.mean(data = [meta["coverage"] for meta in windows]), ndigits = 4) if windows else None,
+            },
+            "verbatim_threshold": VERBATIM_THRESHOLD,
+            # 按窗口分开：比例在范围内且不含全部词的片段，与其余片段（只有一两个词、比例在范围外或只能问整段）
+            "by_window": {
+                "in_range_proper": self.block(records = [record for record in records if record["window"]["in_range"] and record["window"]["proper"]]),
+                "fallback": self.block(records = [record for record in records if not (record["window"]["in_range"] and record["window"]["proper"])]),
+            },
+        }
+        if any(record["seen"] for record in records):
+            summary["by_split"] = {
+                "held_out": self.block(records = [record for record in records if not record["seen"]]),
+                "seen": self.block(records = [record for record in records if record["seen"]]),
+            }
+        return summary
+
+
 # 生成上限（max_tokens）：所有评测集统一用 Qwen3.5-2B 模型卡对复杂基准建议的最大输出长度 81,920（"For benchmarking on
 # highly complex problems, such as those found in math and programming competitions, we suggest setting the max output
 # length to 81,920 tokens."）。各评测集官方脚本中的上限是按 2023–2024 年没有长链思考的模型定的，不再沿用（用户
@@ -556,6 +739,10 @@ class WorldSense(Bench):
 # - Daily-Omni：Lliar-liar/Daily-Omni（c60a4a1）test_model/testmodel.py 中 Qwen3-Omni 的 --max_new_tokens 默认 2,560
 #   （thinker_max_new_tokens；Qwen2.5-Omni 为 10，Qwen3-VL 为 512）。
 # - WorldSense：JaaackHongggg/WorldSense（569a60d）没有推理代码，README 指向 VLMEvalKit，其数据集类不设上限。
+# 第三批（2026-12-12，同样统一用 81,920）：
+# - IFEval：google-research instruction_following_eval 只有打分，没有生成设置（本项目 text_bench 用过贪心、1,280）。
+# - Speech-IFEval：kehanlu/Speech-IFEval（e2e9c14）examples/ 的两个示例都是贪心（do_sample=False）、max_new_tokens=2048。
+# - makesense_ts：本项目的时间段提问，没有官方设置。
 CARD_MAX_TOKENS = 81920
 CARD_SOURCE = "模型卡建议"
 BENCHES = {
@@ -603,20 +790,36 @@ BENCHES = {
     "belebele": Belebele(name = "belebele", kind = "audio", max_tokens = CARD_MAX_TOKENS, max_tokens_source = CARD_SOURCE),
     "dailyomni": DailyOmni(name = "dailyomni", kind = "av", max_tokens = CARD_MAX_TOKENS, max_tokens_source = CARD_SOURCE),
     "worldsense": WorldSense(name = "worldsense", kind = "av", max_tokens = CARD_MAX_TOKENS, max_tokens_source = CARD_SOURCE),
+    # 第三批（计划表 mm_plan_t72_extra.json）
+    "ifeval": TextIFEval(name = "ifeval", kind = "text", max_tokens = CARD_MAX_TOKENS, max_tokens_source = CARD_SOURCE),
+    "speech_ifeval_cascade": SpeechIFEvalCascade(
+        name = "speech_ifeval_cascade",
+        kind = "text",
+        max_tokens = CARD_MAX_TOKENS,
+        max_tokens_source = CARD_SOURCE,
+    ),
+    "speech_ifeval": SpeechIFEval(name = "speech_ifeval", kind = "audio", max_tokens = CARD_MAX_TOKENS, max_tokens_source = CARD_SOURCE),
+    "makesense_ts": MakeSenseTS(name = "makesense_ts", kind = "audio", max_tokens = CARD_MAX_TOKENS, max_tokens_source = CARD_SOURCE),
 }
-# 评测集名称与准备目录（mm_prepare）的对应：VoiceBench 的三个子集共用一个准备目录，Video-MME 两种模式共用一个
+# 第三批的评测集（第二轮的计划表 mm_plan.json 中没有）
+EXTRA_BENCHES = ("ifeval", "speech_ifeval_cascade", "speech_ifeval", "makesense_ts")
+# 评测集名称与准备目录（mm_prepare）的对应：VoiceBench 的三个子集共用一个准备目录，Video-MME 两种模式共用一个，
+# Speech-IFEval 的语音输入与级联参照共用一个
 PREP_NAME = {
     "mmbench": "mmbench_v11",
     "vb_openbookqa": "voicebench",
     "vb_mmsu": "voicebench",
     "vb_ifeval": "voicebench",
+    "speech_ifeval_cascade": "speech_ifeval",
 }
-# 执行与汇总的顺序：识图四项，语音中较快的几项，Video-MME 与 Belebele，最后音视频两项（每做完一个评测集就能比较）
+# 执行与汇总的顺序：识图四项，语音中较快的几项，Video-MME 与 Belebele，最后音视频两项（每做完一个评测集就能比较）；
+# 第三批排在最后（级联参照在语音输入之前，做完语音输入就能算遗忘率）
 DEFAULT_ORDER = (
     "mmmu", "mmbench", "ocrbench", "mathvista",
     "mmau", "mmar", "mmsu", "vb_openbookqa", "vb_mmsu", "vb_ifeval",
     "videomme", "belebele",
     "dailyomni", "worldsense",
+    "ifeval", "speech_ifeval_cascade", "speech_ifeval", "makesense_ts",
 )
 
 
