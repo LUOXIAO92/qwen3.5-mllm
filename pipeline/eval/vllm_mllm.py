@@ -17,10 +17,6 @@ transformers 的 compute_default_singular_positional_embedding 重算（与融�
 - image、video：vLLM 原生的 Qwen3-VL 处理（预处理用融合模型 processor 中的 Qwen3VLProcessor，即 processor.vision_processor）；
 - audio：一段 16 kHz 单声道波形（float32 数组）。用融合模型的 processor（processing_qwen3_5_mllm.py，trust_remote_code
   载入）算 log-mel 特征与音频 token 数，提示中的 <|audio_pad|> 换成同样多个；
-- tsaudio（带时间标签的纯音频，新加的模态，时间段提问 makesense_ts_tsaudio 用）：同样的波形与特征，提示中的一个
-  <|audio_pad|> 换成融合 processor 联合音视频时的交错写法、只是没有视频帧：每个音频 token 位置前写它的时间标签
-  "<{t:.1f} seconds>"（与前一个位置相同时共用），再写 <|audio_pad|>（mm_media.timed_audio_ids；秒数由融合模型目录
-  audio_video_utils.py 的 get_audio_token_timestamps 算出）。只有 <|audio_pad|> 的位置填入音频向量，时间标签用词嵌入；
 - av（音视频混合，新加的模态）：{"frames", "audio", "meta"} 三个文件（pipeline/eval/mm_media.prepare_av 由融合模型的
   解码规则写出）。用融合模型 processor 的 use_audio_in_video 模式处理（只把读文件那一步换成读这三个文件，见
   mm_media.fused_av_inputs），得到按时间交错的序列：<|audio_start|>、时间标签、每组帧的
@@ -30,8 +26,8 @@ transformers 的 compute_default_singular_positional_embedding 重算（与融�
   GPU 上归一化：vLLM 默认开启 mm_device_do_normalize，这时预处理传入 do_rescale = False、do_normalize = False，得到
   0–255 的 uint8 像素，由视觉塔前的 input_norm 缩放与归一化（若预处理已经归一化，会再归一化一次）。
 
-位置（M-RoPE）：图片与视频帧按 vLLM 原生的 Qwen3-VL 规则（每组帧一个 (高, 宽) 网格）；音频 token（audio 与 tsaudio）与
-文字一样排一维位置（融合模型 get_rope_index 把音频类型记为 0）；av 中的每组帧按同一规则（从占位区起点逐个找 <|vision_start|>），中间的
+位置（M-RoPE）：图片与视频帧按 vLLM 原生的 Qwen3-VL 规则（每组帧一个 (高, 宽) 网格）；音频 token 与文字一样排一维位置
+（融合模型 get_rope_index 把音频类型记为 0）；av 中的每组帧按同一规则（从占位区起点逐个找 <|vision_start|>），中间的
 音频 token 与时间标签按文字计数。与 transformers 中 Qwen3.5 的 get_rope_index 相同。
 
 使用限制：av 需要视觉塔，任务的 limit_mm_per_prompt 中 video 至少为 1（否则 vLLM 不建视觉塔）；av 没有做内存估计用的
@@ -99,14 +95,9 @@ class AVItems(ProcessorBatchItems):
         super().__init__(data, "av")
 
 
-class TimedAudioItems(ProcessorBatchItems):
-    def __init__(self, data):
-        super().__init__(data = data, modality = "tsaudio")
-
-
 class MLLMDataParser(Qwen3VLMultiModalDataParser):
     def _get_subparsers(self):
-        return {**super()._get_subparsers(), "av": self._parse_av_data, "tsaudio": self._parse_tsaudio_data}
+        return {**super()._get_subparsers(), "av": self._parse_av_data}
 
     def _parse_av_data(self, data):
         if data is None:
@@ -114,14 +105,6 @@ class MLLMDataParser(Qwen3VLMultiModalDataParser):
         if isinstance(data, dict):
             data = [data]
         return AVItems(list(data))
-
-    def _parse_tsaudio_data(self, data):
-        """一段或几段 16 kHz 单声道波形（与 audio 相同，不重采样）。"""
-        if data is None:
-            return None
-        if isinstance(data, np.ndarray) and data.ndim == 1:
-            data = [data]
-        return TimedAudioItems(data = [np.asarray(a = wave, dtype = np.float32) for wave in data])
 
 
 class MLLMProcessingInfo(Qwen3_5ProcessingInfo):
@@ -139,12 +122,12 @@ class MLLMProcessingInfo(Qwen3_5ProcessingInfo):
         return vision
 
     def get_supported_mm_limits(self):
-        return {"image": None, "video": None, "audio": None, "av": None, "tsaudio": None}
+        return {"image": None, "video": None, "audio": None, "av": None}
 
     def get_mm_max_tokens_per_item(self, seq_len, mm_counts):
         vision = {modality: count for modality, count in mm_counts.items() if modality in ("image", "video")}
         out = dict(super().get_mm_max_tokens_per_item(seq_len, vision) or {}) if vision else {}
-        for modality in ("audio", "av", "tsaudio"):
+        for modality in ("audio", "av"):
             if modality in mm_counts:
                 out[modality] = seq_len
         return out
@@ -164,29 +147,25 @@ class MLLMDummyInputsBuilder(Qwen3VLDummyInputsBuilder):
             super().get_dummy_text(mm_counts)
             + AUDIO_MARKER * mm_counts.get("audio", 0)
             + VIDEO_MARKER * mm_counts.get("av", 0)
-            + AUDIO_MARKER * mm_counts.get("tsaudio", 0)
         )
 
     def get_dummy_mm_data(self, seq_len, mm_counts, mm_options):
         if mm_counts.get("av", 0):
             raise NotImplementedError("av 没有内存估计用的假输入，请在 LLM(...) 中设 skip_mm_profiling = True")
         data = dict(super().get_dummy_mm_data(seq_len, mm_counts, mm_options))
-        for modality in ("audio", "tsaudio"):
-            if mm_counts.get(modality, 0):
-                data[modality] = [np.zeros(shape = SAMPLING_RATE * 30, dtype = np.float32)] * mm_counts[modality]
+        if mm_counts.get("audio", 0):
+            data["audio"] = [np.zeros(shape = SAMPLING_RATE * 30, dtype = np.float32)] * mm_counts["audio"]
         return data
 
 
 class MLLMMultiModalProcessor(Qwen3VLMultiModalProcessor):
-    OWN = ("audio", "av", "tsaudio")
+    OWN = ("audio", "av")
 
     def _apply_hf_processor_main(self, mm_items, hf_kwargs):
         rest = MultiModalDataItems({modality: items for modality, items in mm_items.items() if modality not in self.OWN})
         processed = super()._apply_hf_processor_main(rest, hf_kwargs)
         if mm_items.get("audio"):
             processed.update(self._process_audio(waves = mm_items["audio"].get_all()))
-        if mm_items.get("tsaudio"):
-            processed.update(self._process_timed_audio(waves = mm_items["tsaudio"].get_all()))
         if mm_items.get("av"):
             # vLLM 默认在 GPU 上归一化像素（mm_device_do_normalize）：调用 processor 时 do_rescale、do_normalize 为 False，
             # 视觉塔前的 input_norm 再做缩放与归一化（MultiModalConfig.merge_mm_processor_kwargs）。音视频的帧照此处理
@@ -216,27 +195,6 @@ class MLLMMultiModalProcessor(Qwen3VLMultiModalProcessor):
             "audio_input_features": torch.cat(tensors = features, dim = 1),
             "audio_feature_lens": torch.tensor(data = lengths, dtype = torch.long),
             "audio_token_counts": torch.tensor(data = counts, dtype = torch.long),
-        }
-
-    def _process_timed_audio(self, waves: list) -> dict:
-        """带时间标签的纯音频：特征与 _process_audio 相同（同一个融合 processor），另给出每段音频在提示中的序列（时间标签与
-        <|audio_pad|> 交错，mm_media.timed_audio_ids），其中 <|audio_pad|> 的个数必须等于融合 processor 算出的音频 token 数。"""
-        from pipeline.eval.mm_media import timed_audio_ids
-
-        fused = self.info.get_fused_processor()
-        audio_id = self._audio_token_id()
-        plain = self._process_audio(waves = waves)
-        sequences = []
-        for wave, count in zip(waves, plain["audio_token_counts"].tolist()):
-            ids = timed_audio_ids(processor = fused, samples = int(np.asarray(a = wave).shape[-1]))
-            pads = sum(1 for token in ids if token == audio_id)
-            if pads != int(count):
-                raise ValueError(f"带时间标签的音频序列中 <|audio_pad|> 有 {pads} 个，音频 token 数为 {count}")
-            sequences.append(torch.tensor(data = ids, dtype = torch.long))
-        return {
-            "tsaudio_input_features": plain["audio_input_features"],
-            "tsaudio_feature_lens": plain["audio_feature_lens"],
-            "tsaudio_token_ids": sequences,
         }
 
     def _process_av(self, items: list, video_kwargs: dict) -> dict:
@@ -281,13 +239,6 @@ class MLLMMultiModalProcessor(Qwen3VLMultiModalProcessor):
             av_input_features = MultiModalFieldConfig.flat_from_sizes("av", hf_inputs.get("av_feature_lens", empty), dim = 1),
             av_feature_lens = MultiModalFieldConfig.batched("av", keep_on_cpu = True),
             av_token_ids = MultiModalFieldConfig.batched("av", keep_on_cpu = True),
-            tsaudio_input_features = MultiModalFieldConfig.flat_from_sizes(
-                modality = "tsaudio",
-                size_per_item = hf_inputs.get("tsaudio_feature_lens", empty),
-                dim = 1,
-            ),
-            tsaudio_feature_lens = MultiModalFieldConfig.batched(modality = "tsaudio", keep_on_cpu = True),
-            tsaudio_token_ids = MultiModalFieldConfig.batched(modality = "tsaudio", keep_on_cpu = True),
         )
         return fields
 
@@ -305,13 +256,8 @@ class MLLMMultiModalProcessor(Qwen3VLMultiModalProcessor):
             ids = out_mm_kwargs["av"][item_idx]["av_token_ids"].data
             return PromptUpdateDetails.select_token_ids([int(token) for token in ids], [video_id, audio_id])
 
-        def tsaudio_replacement(item_idx: int):
-            ids = out_mm_kwargs["tsaudio"][item_idx]["tsaudio_token_ids"].data
-            return PromptUpdateDetails.select_token_id(seq = [int(token) for token in ids], embed_token_id = audio_id)
-
         updates.append(PromptReplacement(modality = "audio", target = [audio_id], replacement = audio_replacement))
         updates.append(PromptReplacement(modality = "av", target = [video_id], replacement = av_replacement))
-        updates.append(PromptReplacement(modality = "tsaudio", target = [audio_id], replacement = tsaudio_replacement))
         return updates
 
 
@@ -342,7 +288,7 @@ def as_list(value) -> list:
 class Qwen3_5MLLMForConditionalGeneration(Qwen3_5ForConditionalGeneration):
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int):
-        if modality.startswith("audio") or modality == "tsaudio":
+        if modality.startswith("audio"):
             return AUDIO_MARKER
         if modality == "av":
             return VIDEO_MARKER
@@ -359,7 +305,7 @@ class Qwen3_5MLLMForConditionalGeneration(Qwen3_5ForConditionalGeneration):
         audio_config = config.audio_config
         # 与 transformers 参考（run_eval.load_model 的默认注意力实现）相同
         audio_config._attn_implementation = "sdpa"
-        with self._mark_tower_model(vllm_config, {"audio", "av", "tsaudio"}):
+        with self._mark_tower_model(vllm_config, {"audio", "av"}):
             self.audio_tower = Qwen3OmniMoeAudioEncoder(config = audio_config)
             self.audio_projector = fused.Qwen3_5MLLMAudioProjector(
                 audio_output_dim = audio_config.output_dim,
@@ -447,9 +393,6 @@ class Qwen3_5MLLMForConditionalGeneration(Qwen3_5ForConditionalGeneration):
     def embed_multimodal(self, **kwargs):
         if "audio_input_features" in kwargs:
             return tuple(self._audio_embeddings(features = kwargs["audio_input_features"], lens = kwargs["audio_feature_lens"]))
-        if "tsaudio_input_features" in kwargs:
-            # 只有序列中 <|audio_pad|> 的位置填入向量（select_token_id），个数在 _process_timed_audio 中已核对
-            return tuple(self._audio_embeddings(features = kwargs["tsaudio_input_features"], lens = kwargs["tsaudio_feature_lens"]))
         if "av_pixel_values" in kwargs:
             return tuple(self._av_embeddings(kwargs = kwargs))
         return super().embed_multimodal(**kwargs)
@@ -457,13 +400,12 @@ class Qwen3_5MLLMForConditionalGeneration(Qwen3_5ForConditionalGeneration):
     # ------------------------------------------------ 位置
 
     def _iter_grids(self, input_tokens: list, mm_features: list) -> Iterator[tuple]:
-        """与 vLLM Qwen3VLForConditionalGeneration._iter_mm_grid_hw 相同（不含视频剪枝），另外把 av 按视频处理、跳过 audio 与
-        tsaudio（其中的时间标签与音频 token 都按文字排位置）。"""
+        """与 vLLM Qwen3VLForConditionalGeneration._iter_mm_grid_hw 相同（不含视频剪枝），另外把 av 按视频处理、跳过 audio。"""
         config = self.config
         merge = config.vision_config.spatial_merge_size
         for feature in sorted(mm_features, key = lambda feature: feature.mm_position.offset):
             offset = feature.mm_position.offset
-            if feature.modality in ("audio", "tsaudio"):
+            if feature.modality == "audio":
                 continue
             if feature.modality == "image":
                 t, h, w = feature.data["image_grid_thw"].data.tolist()

@@ -15,8 +15,6 @@ torchvision 后端相同的 `torchvision.transforms.v2.functional.resize`（双�
   （帧数, 高, 宽, 3）的 uint8 数组（.npy），另存帧号、原始帧率等元数据（.json）。推理时把数组和元数据交给预处理，
   不再取帧（do_sample_frames = False），时间标签按帧号与帧率计算，与预处理自己取帧时相同。
 - 音频：用 ffmpeg 转成 16 kHz 单声道 FLAC（音频塔的输入采样率）。
-- 带时间标签的纯音频（时间段提问 makesense_ts_tsaudio）：音频文件与纯音频相同，提示中的音频写成融合 processor 联合音视频时的
-  交错写法、只是没有视频帧（timed_audio_ids：每个音频 token 位置前写 "<{t:.1f} seconds>"，相邻同标签共用）。
 """
 
 from __future__ import annotations
@@ -338,55 +336,6 @@ def fused_av_inputs(processor, decoded: dict, text: str, video_kwargs: dict | No
         )
     finally:
         module.load_audio_video = original
-
-
-def audio_time_labels(processor, samples: int) -> list:
-    """一段纯音频（samples 个 16 kHz 采样点）每个音频 token 位置的时间标签 "<{t:.1f} seconds>"。秒数由融合模型目录
-    audio_video_utils.py 的 get_audio_token_timestamps 算出（按音频塔的分块与三层卷积，每个输出位置对应的秒数），参数与
-    融合 processor 联合音视频时相同：特征帧数为采样点数整除 hop_length，n_window 为 processor 的 audio_n_window。纯音频
-    从 0 秒开始，标签的写法与融合 processor 的 _Qwen3_5AudioVideoProcessor.replace_video_token 相同。"""
-    utils = fused_module(processor = processor, name = "audio_video_utils")
-    extractor = processor.feature_extractor
-    seconds = utils.get_audio_token_timestamps(
-        feature_length = int(samples) // extractor.hop_length,
-        n_window = processor.audio_n_window,
-        hop_length = extractor.hop_length,
-        sampling_rate = extractor.sampling_rate,
-    )
-    return [f"<{value:.1f} seconds>" for value in seconds]
-
-
-def timed_audio_text(labels: list, audio_token: str = "<|audio_pad|>") -> str:
-    """带时间标签的音频序列（文字写法，不含首尾的 <|audio_start|>、<|audio_end|>）：每个音频位置前写它的时间标签，与前一个
-    位置的标签相同时共用（不再写），再写一个音频标记。规则与融合 processor 联合音视频时的 replace_video_token 相同，只是
-    没有视频帧。"""
-    parts = []
-    previous = None
-    for label in labels:
-        if label != previous:
-            parts.append(label)
-            previous = label
-        parts.append(audio_token)
-    return "".join(parts)
-
-
-def timed_audio_ids(processor, samples: int) -> list:
-    """带时间标签的音频序列的 token id（不含首尾的 <|audio_start|>、<|audio_end|>）：时间标签按文字分词，音频位置为
-    <|audio_pad|> 的 id，<|audio_pad|> 的个数等于这段音频的音频 token 数。<|audio_pad|> 是特殊标记，分词时文字在它两侧
-    分开处理，所以逐个标签分词再拼接与整串文字一起分词的结果相同（--check 中与 transformers 一侧整串分词的结果核对）。"""
-    tokenizer = processor.tokenizer
-    audio_id = tokenizer.convert_tokens_to_ids(tokens = processor.audio_token)
-    cache = {}
-    ids = []
-    previous = None
-    for label in audio_time_labels(processor = processor, samples = samples):
-        if label != previous:
-            if label not in cache:
-                cache[label] = list(tokenizer.encode(text = label, add_special_tokens = False))
-            ids.extend(cache[label])
-            previous = label
-        ids.append(audio_id)
-    return ids
 
 
 def vllm_video_metadata(meta: dict) -> dict:

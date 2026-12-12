@@ -3,14 +3,14 @@
 只在 CPU 上运行，不读评测集文件、不调用外部服务：
 
 - PromptTest：各项目的提示（IFEval 只有原题；Speech-IFEval 的系统消息与「音频 + 指令」；级联参照的
-  "Speech Input: …\\n\\n…"；时间段提问每个片段两条、X 与 Y 保留一位小数；纯文字变体为词级时间戳的 JSON、一个空行与提问，
-  带时间标签的变体为 tsaudio 部分），系统消息排在用户回合之前，只有文字的请求不带媒体、提示长度即 token 数，text 与 tsaudio
-  类的多模态上限与采样，tsaudio 交给容器的写法。
-- TimedAudioTest：带时间标签的音频序列（相邻同标签共用、首尾位置、<|audio_pad|> 个数等于音频 token 数）；有融合模型目录的
-  processor 时（仓库中的 qwen3.5-0.8b-mllm，代码与分词器与 2B 相同）另与融合 processor 自己的 replace_video_token 写法、整串分词
-  的结果、transformers 一侧的输入与预期的提示长度核对。
+  "Speech Input: …\\n\\n…"；时间段提问每个片段两条、X 与 Y 保留一位小数；纯文字变体为词级时间戳的 JSON、一个空行与提问；
+  音频加时间戳的变体先是音频，后面接与纯文字变体相同的文字），系统消息排在用户回合之前，只有文字的请求不带媒体、提示长度即
+  token 数，text 类的多模态上限与采样；有融合模型目录的 processor 时（仓库中的 qwen3.5-0.8b-mllm，chat template 与分词器与 2B
+  相同）另核对音频加时间戳的变体展开后的提示。
+- RemovedTest：带时间标签的音频输入（tsaudio）已经完全去掉：没有这一类评测集、采样设置与多模态上限，计划表中没有，
+  pipeline/eval 的代码中也没有。
 - MakeSenseScoreTest：手写回答的打分（只答该段、转写整段、空回答、逐字比例、各语言平均与按指令分开）；主指标为只答该段的
-  比例，该段错误率为次要指标；三种输入打分相同。
+  比例，该段错误率为次要指标；每种输入打分相同。
 - WindowTest：时间窗口从词的起点到词的终点、比例在范围内、不含全部词优先、结果只由种子决定；只有一个词时记下超出范围；
   长度为 0 的词不单独成窗；窗口比例的命令行写法。
 - HeldOutTest：从训练清单读出见过的片段（safe_id 写法）、默认只取没有进入训练的片段、另抽见过的片段的数量与固定性。
@@ -29,9 +29,11 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from pipeline.eval import makesense_ts, mm_bench, mm_local, mm_media, mm_prepare
+from pipeline.eval import makesense_ts, mm_bench, mm_local, mm_prepare
 
 HAS_AUDIO_TOOLS = bool(importlib.util.find_spec("soundfile") and shutil.which("ffmpeg"))
+MODEL_DIR_08B = mm_local.REPO / "qwen3.5-0.8b-mllm"
+HAS_PROCESSOR = bool(importlib.util.find_spec("transformers") and (MODEL_DIR_08B / "processing_qwen3_5_mllm.py").exists())
 
 
 MS_TOKENS = [
@@ -41,8 +43,6 @@ MS_TOKENS = [
     {"word": "four", "start": 3.2, "end": 3.6},
     {"word": "five", "start": 3.68, "end": 4.4},
 ]
-MODEL_DIR_08B = mm_local.REPO / "qwen3.5-0.8b-mllm"
-HAS_PROCESSOR = bool(importlib.util.find_spec("transformers") and (MODEL_DIR_08B / "processing_qwen3_5_mllm.py").exists())
 
 
 def ms_item(uid = "EN_x_W000001", lang = "en", start = 1.0, end = 3.04, seen = False):
@@ -106,7 +106,7 @@ class PromptTest(unittest.TestCase):
         self.assertEqual(bench.kind, "text")
         self.assertEqual(bench.sampling, "card_text_nothink")
         self.assertEqual(mm_bench.variant(name = "ifeval", mode = "think").sampling, "card_text_think")
-        self.assertEqual(mm_local.mm_limits(bench = bench), {"image": 0, "video": 0, "audio": 1, "av": 0, "tsaudio": 0})
+        self.assertEqual(mm_local.mm_limits(bench = bench), {"image": 0, "video": 0, "audio": 1, "av": 0})
 
     def test_speech_ifeval_audio_and_cascade(self):
         item = si_item()
@@ -159,21 +159,48 @@ class PromptTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             bench.requests(items = [item])
 
-    def test_makesense_tsaudio(self):
-        bench = mm_bench.variant(name = "makesense_ts_tsaudio", mode = "nothink")
-        requests = bench.requests(items = [ms_item(start = 1.04, end = 3.0)])
-        self.assertEqual(requests[0]["content"][0], {"type": "tsaudio", "path": "/p/EN_x_W000001.flac", "duration": 5.0})
-        self.assertEqual(requests[0]["content"][1]["text"], "What is said between 1.0 and 3.0 seconds?")
-        self.assertEqual(bench.kind, "tsaudio")
+    def test_makesense_audiojson(self):
+        item = ms_item(start = 1.04, end = 3.0)
+        item["q"]["tokens"][1]["word"] = "二"
+        bench = mm_bench.variant(name = "makesense_ts_audiojson", mode = "nothink")
+        requests = bench.requests(items = [item])
+        json_requests = mm_bench.variant(name = "makesense_ts_json", mode = "nothink").requests(items = [item])
+        audio_requests = mm_bench.variant(name = "makesense_ts", mode = "nothink").requests(items = [item])
+        # 同样的请求编号（于是每题的种子也相同）
+        self.assertEqual([request["rid"] for request in requests], [request["rid"] for request in json_requests])
+        self.assertEqual([request["rid"] for request in requests], [request["rid"] for request in audio_requests])
+        expected = (
+            '[{"word": "one", "start": 0.0, "end": 0.96}, {"word": "二", "start": 1.0, "end": 1.52}, '
+            '{"word": "three", "start": 1.6, "end": 3.04}, {"word": "four", "start": 3.2, "end": 3.6}, '
+            '{"word": "five", "start": 3.68, "end": 4.4}]'
+        )
+        for request, json_request, audio_request, question in zip(
+            requests,
+            json_requests,
+            audio_requests,
+            ("What is said between 1.0 and 3.0 seconds?", "第 1.0 秒到第 3.0 秒之间说了什么？"),
+        ):
+            # 先是音频（与 makesense_ts 相同），再是与纯文字变体完全相同的文字：JSON、一个空行、提问；没有系统消息
+            self.assertEqual(len(request["content"]), 2)
+            self.assertEqual(request["content"][0], {"type": "audio", "path": "/p/EN_x_W000001.flac", "duration": 5.0})
+            self.assertEqual(request["content"][0], audio_request["content"][0])
+            self.assertEqual(request["content"][1], {"type": "text", "text": expected + "\n\n" + question})
+            self.assertEqual(request["content"][1], json_request["content"][0])
+            self.assertNotIn("system", request)
+        self.assertEqual(bench.kind, "audio")
         self.assertEqual(bench.sampling, "card_text_nothink")
-        self.assertEqual(mm_bench.variant(name = "makesense_ts_tsaudio", mode = "think").sampling, "card_text_think")
-        self.assertEqual(mm_local.mm_limits(bench = bench), {"image": 0, "video": 0, "audio": 0, "av": 0, "tsaudio": 1})
-        self.assertEqual(mm_bench.prep_name(bench = "makesense_ts_tsaudio"), "makesense_ts")
-        # 提示中写成一个音频标记（由 vLLM 换成带时间标签的序列）
+        self.assertEqual(mm_bench.variant(name = "makesense_ts_audiojson", mode = "think").sampling, "card_text_think")
+        self.assertEqual(bench.max_tokens, 81920)
+        self.assertEqual(mm_local.mm_limits(bench = bench), {"image": 0, "video": 0, "audio": 1, "av": 0})
+        self.assertEqual(mm_bench.prep_name(bench = "makesense_ts_audiojson"), "makesense_ts")
+        # 提示中音频在前、文字在后
         prompter = mm_local.Prompter.__new__(mm_local.Prompter)
         prompter.processor = FakeProcessor()
         prompter.render(content = requests[0]["content"], thinking = False)
-        self.assertEqual(prompter.processor.calls[-1][0]["content"][0], {"type": "audio", "audio": "/p/EN_x_W000001.flac"})
+        self.assertEqual(
+            prompter.processor.calls[-1][0]["content"],
+            [{"type": "audio", "audio": "/p/EN_x_W000001.flac"}, {"type": "text", "text": expected + "\n\nWhat is said between 1.0 and 3.0 seconds?"}],
+        )
 
         class FakePrompter:
             def render(self, content, thinking, system = None):
@@ -185,7 +212,7 @@ class PromptTest(unittest.TestCase):
             def expected_len(self, ids, content):
                 return 99
 
-        row, expected = mm_local.worker_request(
+        row, length = mm_local.worker_request(
             request = requests[0],
             index = 0,
             prompter = FakePrompter(),
@@ -193,9 +220,39 @@ class PromptTest(unittest.TestCase):
             max_tokens = 81920,
             check = False,
         )
-        self.assertEqual(row["tsaudio"], "/p/EN_x_W000001.flac")
-        self.assertFalse({"images", "video", "audio", "av"} & set(row))
-        self.assertEqual(expected, 99)
+        self.assertEqual(row["audio"], "/p/EN_x_W000001.flac")
+        self.assertFalse({"images", "video", "av"} & set(row))
+        self.assertEqual(row["seed"], mm_local.request_seed(rid = "en/EN_x_W000001#segment_en"))
+        self.assertEqual(length, 99)
+        # 旧的准备结果（没有 tokens）报错，提示重新准备
+        del item["q"]["tokens"]
+        with self.assertRaises(ValueError):
+            bench.requests(items = [item])
+
+    @unittest.skipUnless(HAS_PROCESSOR, "需要 transformers 与仓库中的 qwen3.5-0.8b-mllm")
+    def test_makesense_audiojson_prompt(self):
+        """用融合模型的 chat template 展开：用户回合为音频标记，紧接着 JSON、一个空行与提问；与纯文字变体的提示只差音频标记。"""
+        from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import _get_feat_extract_output_lengths
+
+        prompter = mm_local.Prompter(model_dir = MODEL_DIR_08B)
+        item = ms_item(start = 1.04, end = 3.0)
+        for mode in mm_bench.MODES:
+            request = mm_bench.variant(name = "makesense_ts_audiojson", mode = mode).requests(items = [item])[1]
+            json_request = mm_bench.variant(name = "makesense_ts_json", mode = mode).requests(items = [item])[1]
+            thinking = mode == "think"
+            prompt = prompter.render(content = request["content"], thinking = thinking)
+            json_prompt = prompter.render(content = json_request["content"], thinking = thinking)
+            marker = "<|audio_start|><|audio_pad|><|audio_end|>"
+            text = json_request["content"][0]["text"]
+            self.assertTrue(text.endswith("\n\n第 1.0 秒到第 3.0 秒之间说了什么？"))
+            self.assertIn("<|im_start|>user\n" + marker + text + "<|im_end|>\n<|im_start|>assistant\n", prompt)
+            self.assertEqual(prompt.count(marker), 1)
+            self.assertEqual(prompt, json_prompt.replace("<|im_start|>user\n", "<|im_start|>user\n" + marker, 1))
+            self.assertNotIn("<|im_start|>system", prompt)
+            # vLLM 展开后的长度：唯一的 <|audio_pad|> 换成 5 秒音频的音频 token
+            ids = prompter.ids(text = prompt)
+            tokens = int(_get_feat_extract_output_lengths(input_lengths = 5 * 16000 // 160, n_window = 50))
+            self.assertEqual(prompter.expected_len(ids = ids, content = request["content"]), len(ids) + tokens - 1)
 
     def test_render_and_worker_request(self):
         prompter = mm_local.Prompter.__new__(mm_local.Prompter)
@@ -230,87 +287,21 @@ class PromptTest(unittest.TestCase):
         self.assertEqual(len(row["prompt_token_ids"]), len("Follow the given instructions.|" + request["content"][0]["text"]))
 
 
-class TimedAudioTest(unittest.TestCase):
-    def test_label_sharing(self):
-        labels = ["<0.0 seconds>", "<0.1 seconds>", "<0.2 seconds>", "<0.2 seconds>", "<0.3 seconds>", "<0.3 seconds>"]
-        text = mm_media.timed_audio_text(labels = labels)
-        # 第一个位置写标签；相邻同标签共用；最后两个位置共用一个标签；<|audio_pad|> 的个数等于位置数
-        self.assertEqual(
-            text,
-            "<0.0 seconds><|audio_pad|><0.1 seconds><|audio_pad|><0.2 seconds><|audio_pad|><|audio_pad|>"
-            "<0.3 seconds><|audio_pad|><|audio_pad|>",
-        )
-        self.assertEqual(text.count("<|audio_pad|>"), len(labels))
-        self.assertEqual(mm_media.timed_audio_text(labels = []), "")
-        # 只与前一个位置比较：不相邻的相同标签各写一次
-        self.assertEqual(mm_media.timed_audio_text(labels = ["<a>", "<b>", "<a>"], audio_token = "P"), "<a>P<b>P<a>P")
-
-    @unittest.skipUnless(HAS_PROCESSOR, "需要 transformers 与仓库中的 qwen3.5-0.8b-mllm")
-    def test_against_fused_processor(self):
-        from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import _get_feat_extract_output_lengths
-
-        from pipeline.eval import mm_hf
-        from pipeline.eval.run_eval import load_processor
-
-        processor = load_processor(model_dir = MODEL_DIR_08B)
-        tokenizer = processor.tokenizer
-        audio_id = tokenizer.convert_tokens_to_ids(tokens = "<|audio_pad|>")
-        # 不足一个特征帧、一个位置、不满一个分块、正好在分块边界、14 秒多、30 秒
-        for samples in (159, 1600, 16000, 32000, 16000 * 14 + 123, 16000 * 30):
-            labels = mm_media.audio_time_labels(processor = processor, samples = samples)
-            ids = mm_media.timed_audio_ids(processor = processor, samples = samples)
-            count = int(_get_feat_extract_output_lengths(input_lengths = samples // 160, n_window = 50))
-            self.assertEqual(len(labels), count)
-            self.assertEqual(ids.count(audio_id), count)
-            text = mm_media.timed_audio_text(labels = labels)
-            # 逐个标签分词再拼接与整串分词相同；与融合 processor 自己（联合音视频时的 replace_video_token，视频部分为空）的写法相同
-            self.assertEqual(ids, tokenizer.encode(text = text, add_special_tokens = False))
-            self.assertEqual(mm_hf.timed_audio_reference(processor = processor, samples = samples), "<|audio_start|>" + text + "<|audio_end|>")
-            if count:
-                self.assertEqual(labels[0], "<0.0 seconds>")
-                self.assertTrue(text.startswith("<0.0 seconds><|audio_pad|>"))
-                self.assertTrue(text.endswith(labels[-1] + "<|audio_pad|>") or text.endswith("<|audio_pad|><|audio_pad|>"))
-        # 1 秒：13 个位置，时间为 0、0.08、…、0.96 秒（每个位置 8 个特征帧）；0.16 与 0.24 秒都写作 0.2，共用一个标签
-        labels = mm_media.audio_time_labels(processor = processor, samples = 16000)
-        self.assertEqual(len(labels), 13)
-        self.assertEqual(labels[-1], "<1.0 seconds>")
-        text = mm_media.timed_audio_text(labels = labels)
-        self.assertTrue(text.startswith("<0.0 seconds><|audio_pad|><0.1 seconds><|audio_pad|><0.2 seconds><|audio_pad|><|audio_pad|><0.3 seconds>"))
-        self.assertEqual(text.count("seconds>"), len(set(labels)))
-        # 2 秒：第二个分块从第 100 帧（1.0 秒）开始，它的第一个位置与前一个位置（0.96 秒）都写作 1.0，共用；最后一个位置 1.96 秒
-        labels = mm_media.audio_time_labels(processor = processor, samples = 32000)
-        self.assertEqual(labels[12:15], ["<1.0 seconds>", "<1.0 seconds>", "<1.1 seconds>"])
-        self.assertIn("<1.0 seconds><|audio_pad|><|audio_pad|><1.1 seconds><|audio_pad|>", mm_media.timed_audio_text(labels = labels))
-        self.assertEqual(labels[-1], "<2.0 seconds>")
-
-    @unittest.skipUnless(HAS_PROCESSOR, "需要 transformers 与仓库中的 qwen3.5-0.8b-mllm")
-    def test_both_engines_same_prompt(self):
-        import numpy as np
-
-        from pipeline.eval import mm_hf
-
-        prompter = mm_local.Prompter(model_dir = MODEL_DIR_08B)
-        processor = prompter.processor
-        duration = 2.5
-        content = [{"type": "tsaudio", "path": "/p/a.flac", "duration": duration}, {"type": "text", "text": "What is said between 1.0 and 2.0 seconds?"}]
-        prompt = prompter.render(content = content, thinking = False)
-        self.assertEqual(prompt.count("<|audio_start|><|audio_pad|><|audio_end|>"), 1)
-        # vLLM 一侧：提示分词后，唯一的 <|audio_pad|> 换成 timed_audio_ids 的序列
-        ids = prompter.ids(text = prompt)
-        audio_id = processor.tokenizer.convert_tokens_to_ids(tokens = "<|audio_pad|>")
-        position = ids.index(audio_id)
-        samples = round(duration * 16000)
-        expanded = ids[:position] + mm_media.timed_audio_ids(processor = processor, samples = samples) + ids[position + 1:]
-        self.assertEqual(prompter.expected_len(ids = ids, content = content), len(expanded))
-        # transformers 一侧：融合 processor 自己的标签写法，整串分词；特征与纯音频相同；音频位置的类型为 3
-        wave = np.random.default_rng(seed = 0).standard_normal(size = samples).astype(np.float32) * 0.1
-        inputs = mm_hf.timed_audio_inputs(processor = processor, prompt = prompt, wave = wave)
-        self.assertEqual(inputs["input_ids"][0].tolist(), expanded)
-        self.assertEqual((inputs["mm_token_type_ids"][0] == 3).tolist(), [token == audio_id for token in expanded])
-        plain = processor(text = [prompt], audio = [wave], sampling_rate = 16000, return_tensors = "pt")
-        self.assertTrue(bool((inputs["input_features"] == plain["input_features"]).all()))
-        self.assertEqual(int(inputs["feature_attention_mask"].sum()), samples // 160)
-        self.assertEqual(int((inputs["input_ids"] == audio_id).sum()), int((plain["input_ids"] == audio_id).sum()))
+class RemovedTest(unittest.TestCase):
+    def test_no_tsaudio(self):
+        self.assertFalse([name for name, bench in mm_bench.BENCHES.items() if "tsaudio" in name or bench.kind == "tsaudio"])
+        self.assertNotIn("tsaudio", mm_bench.MODE_SAMPLING)
+        self.assertEqual(mm_bench.MAKESENSE_BENCHES, ("makesense_ts", "makesense_ts_json", "makesense_ts_audiojson"))
+        for bench in mm_bench.BENCHES.values():
+            self.assertEqual(set(mm_local.mm_limits(bench = bench)), {"image", "video", "audio", "av"})
+        plan = (mm_local.REPO / "pipeline" / "eval" / "mm_plan_t72_extra.json").read_text(encoding = "utf-8")
+        self.assertNotIn("tsaudio", plan)
+        sources = sorted((mm_local.REPO / "pipeline" / "eval").glob("*.py"))
+        self.assertIn("vllm_mllm.py", [path.name for path in sources])
+        for path in sources:
+            text = path.read_text(encoding = "utf-8")
+            for word in ("tsaudio", "timed_audio", "audio_time_labels", "TimedAudio"):
+                self.assertNotIn(word, text, msg = f"{path.name} 中还有 {word}")
 
 
 class MakeSenseScoreTest(unittest.TestCase):
@@ -372,7 +363,7 @@ class MakeSenseScoreTest(unittest.TestCase):
         # 英语只答该段 2/3（各语言的比例先取两位小数，66.67）、中文 1/2 → 主指标 58.34%；错误率不变成主指标
         self.assertEqual(summary["score"], 58.34)
         self.assertNotEqual(summary["score"], summary["rate"])
-        # 三种输入打分与汇总相同
+        # 每种输入打分与汇总相同
         for name in mm_bench.MAKESENSE_BENCHES:
             self.assertEqual(mm_bench.BENCHES[name].summarize(records = records), summary)
         self.assertEqual(summary["windows"]["out_of_range"], 1)
@@ -585,23 +576,30 @@ class SummaryTest(unittest.TestCase):
         self.assertEqual(sorted({name for _, name, _ in plan}), sorted(mm_bench.EXTRA_BENCHES))
         self.assertEqual(len(plan), 10 + 8)
         self.assertEqual([item for item in plan if item[1] == "speech_ifeval_cascade"], [("ref", "speech_ifeval_cascade", "nothink"), ("ref", "speech_ifeval_cascade", "think")])
-        # 时间段提问的两种变体：纯文字只用 ref（原始 Qwen3.5-2B），带时间标签的音频只用 #80 最后一步
+        # 时间段提问的两种变体：纯文字只用 ref（原始 Qwen3.5-2B），音频加时间戳只用 #80 最后一步
         self.assertEqual([item for item in plan if item[1] == "makesense_ts_json"], [("ref", "makesense_ts_json", "nothink"), ("ref", "makesense_ts_json", "think")])
         run = "c-frmix-kl32tail-lr1e-6-full@317483"
-        self.assertEqual([item for item in plan if item[1] == "makesense_ts_tsaudio"], [(run, "makesense_ts_tsaudio", "nothink"), (run, "makesense_ts_tsaudio", "think")])
-        chosen = mm_local.select_plan(plan = plan, benches = "makesense_ts_json,makesense_ts_tsaudio")
+        self.assertEqual(
+            [item for item in plan if item[1] == "makesense_ts_audiojson"],
+            [(run, "makesense_ts_audiojson", "nothink"), (run, "makesense_ts_audiojson", "think")],
+        )
+        self.assertEqual(
+            mm_local.select_plan(plan = plan, benches = "makesense_ts_audiojson"),
+            [(run, "makesense_ts_audiojson", "nothink"), (run, "makesense_ts_audiojson", "think")],
+        )
+        chosen = mm_local.select_plan(plan = plan, benches = "makesense_ts_json,makesense_ts_audiojson")
         self.assertEqual(chosen, [
             ("ref", "makesense_ts_json", "nothink"),
-            (run, "makesense_ts_tsaudio", "nothink"),
+            (run, "makesense_ts_audiojson", "nothink"),
             ("ref", "makesense_ts_json", "think"),
-            (run, "makesense_ts_tsaudio", "think"),
+            (run, "makesense_ts_audiojson", "think"),
         ])
         ordered = mm_local.select_plan(plan = plan)
         # 先全部非思考，再全部思考；同一模式内级联参照在语音输入之前
         names = [name for _, name, mode in ordered if mode == "nothink"]
         self.assertLess(names.index("speech_ifeval_cascade"), names.index("speech_ifeval"))
         self.assertTrue(all(mode == "nothink" for _, _, mode in ordered[:9]))
-        self.assertLess(names.index("makesense_ts"), names.index("makesense_ts_tsaudio"))
+        self.assertLess(names.index("makesense_ts_json"), names.index("makesense_ts_audiojson"))
         with tempfile.TemporaryDirectory() as root:
             bad = Path(root) / "bad.json"
             bad.write_text(json.dumps({"cpt-proj-2b@317483": {"ifeval": ["nothink"]}}))
@@ -653,20 +651,24 @@ class SummaryTest(unittest.TestCase):
             self.assertIn("| makesense_ts（英文提问） | 思考 | 只答该段的比例（%） | — | 44.0 |", audio)
             self.assertIn("| makesense_ts（转写整段） | 思考 | 回答为整段片段转写的比例（%） | — | 30.0 |", audio)
             self.assertIn("| makesense_ts（该段错误率） | 思考 | 该段 WER / CER（各语言平均，%，越低越好；次要指标） | — | 61.5 |", audio)
-            # 带时间标签的音频只计划了 #80 最后一步
-            self.assertIn("| makesense_ts_tsaudio | 非思考 | 只答该段的比例（各语言平均，%，越高越好） | 不评测 | — |", audio)
+            # 音频加时间戳只计划了 #80 最后一步
+            self.assertIn("| makesense_ts_audiojson | 非思考 | 只答该段的比例（各语言平均，%，越高越好） | 不评测 | — |", audio)
             self.assertIn("| makesense_ts_json | 非思考 | 只答该段的比例（各语言平均，%，越高越好） | 12.0 | 不评测 |", text)
             # 三种输入放在一起的表：只有文字时 ref 是原始 Qwen3.5-2B，音频输入中是 #80 起点
             compare = table.split("## 时间段提问（三种输入）")[1]
             self.assertIn("| 输入 | 模型 | 模式 | 只答该段（主指标） | 转写整段 | 其他 | 其中空回答 | 该段错误率 |", compare)
             self.assertIn(
-                "| makesense_ts：音频 | #80（c-frmix 回放，语言模型峰值学习率 1e-6）第 317,483 步 | 思考 | 40.0 | 30.0 | 30.0 | 5.0 | 61.5 |",
+                "| makesense_ts：只有音频，没有时间戳 | #80（c-frmix 回放，语言模型峰值学习率 1e-6）第 317,483 步 | 思考 | 40.0 | 30.0 | 30.0 | 5.0 | 61.5 |",
                 compare,
             )
-            self.assertIn("| makesense_ts：音频 | #80 起点（原始语言模型 + 只训练 2,700 步的 projector） | 非思考 | — | — | — | — | — |", compare)
-            self.assertIn("| makesense_ts_json：词级时间戳 JSON（只有文字） | 原始 Qwen3.5-2B | 非思考 | 12.0 |", compare)
-            self.assertIn("| makesense_ts_tsaudio：音频，每个音频位置带时间标签 | #80（c-frmix 回放，语言模型峰值学习率 1e-6）第 317,483 步 | 思考 | — |", compare)
-            self.assertNotIn("makesense_ts_tsaudio：音频，每个音频位置带时间标签 | #80 起点", compare)
+            self.assertIn("| makesense_ts：只有音频，没有时间戳 | #80 起点（原始语言模型 + 只训练 2,700 步的 projector） | 非思考 | — | — | — | — | — |", compare)
+            self.assertIn("| makesense_ts_json：只有词级时间戳 JSON，没有音频 | 原始 Qwen3.5-2B | 非思考 | 12.0 |", compare)
+            self.assertIn(
+                "| makesense_ts_audiojson：音频加词级时间戳 JSON | #80（c-frmix 回放，语言模型峰值学习率 1e-6）第 317,483 步 | 思考 | — |",
+                compare,
+            )
+            self.assertNotIn("makesense_ts_audiojson：音频加词级时间戳 JSON | #80 起点", compare)
+            self.assertNotIn("tsaudio", table)
             forgetting = table.split("## Speech-IFEval 遗忘率")[1]
             delta_ref = round(100 * (50.0 - 85.0) / 85.0, 2)
             delta_run = round(100 * (68.0 - 85.0) / 85.0, 2)

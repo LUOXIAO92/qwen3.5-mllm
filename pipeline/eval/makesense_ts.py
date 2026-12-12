@@ -13,8 +13,8 @@ real-makesense_emilia-<语言>-<uid>，uid 按 pipeline/realspeech/select.py 的
 片段），取比例离范围最近的窗口，记下 in_range = False。同样条件的候选中按「种子-uid」固定随机选一个，结果只由参数决定。
 
 三种输入（提问与打分见 pipeline/eval/mm_bench.py 的 MakeSenseTS）：makesense_ts 为音频加提问；makesense_ts_json 只有文字，
-用户回合为片段的词级时间戳（转写文件 tokens 字段的原样，timestamps_json）、一个空行与提问；makesense_ts_tsaudio 为带时间
-标签的音频（pipeline/eval/mm_media.py 的 timed_audio_ids）加提问。
+用户回合为片段的词级时间戳（转写文件 tokens 字段的原样，timestamps_json）、一个空行与提问；makesense_ts_audiojson 为音频，
+后面接与 makesense_ts_json 相同的文字。
 """
 
 from __future__ import annotations

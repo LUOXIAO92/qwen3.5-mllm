@@ -6,7 +6,7 @@
   "speech_ifeval_cascade：Speech-IFEval 的级联参照（官方参照系统的写法：音频的文字描述 textual_audio 加指令，只有文字），只用 ref（即原始 Qwen3.5-2B），作为遗忘率 Δ 的分母。两种模式。",
   "makesense_ts：时间段提问，MakeSense 整理的 Emilia 中英日韩片段：没有进入 v2b 训练的 104 个（107 个中有 3 个问不出时间段）加每种语言 50 个训练中见过的片段（准备时 --makesense-seen-per-lang 50），共 304 个，每个片段问英文、中文两条。需要音频，原版 Qwen3.5-2B 不能做；ref 为 #80 起点，c-frmix-kl32tail-lr1e-6-full@317483 为 #80 最后一步。两种模式。主指标为只答该段的比例（越高越好）。",
   "makesense_ts_json：同样的片段、窗口与两条提问，只有文字：用户回合为片段的词级时间戳（MakeSense 转写 tokens 字段原样写成 JSON）、一个空行与提问，没有说明文字和系统提示。只用 ref（只有文字时即原始 Qwen3.5-2B）。两种模式。",
-  "makesense_ts_tsaudio：同样的片段、窗口与两条提问，音频在提示中写成每个音频 token 位置带时间标签 \"<t seconds>\" 的序列（融合 processor 联合音视频时的写法，没有视频帧）。只用 c-frmix-kl32tail-lr1e-6-full@317483（#80 最后一步）。两种模式。",
+  "makesense_ts_audiojson：同样的片段、窗口与两条提问，用户回合先是片段的音频（与 makesense_ts 相同），后面接与 makesense_ts_json 相同的文字（词级时间戳的 JSON、一个空行与提问），没有说明文字和系统提示。只用 c-frmix-kl32tail-lr1e-6-full@317483（#80 最后一步）。两种模式。",
   "评测设置与第二轮相同：生成上限 81,920；模型卡「文本任务」的采样；每题采样一次，种子 1234 + crc32(请求编号)；vLLM bfloat16；生成中检测循环（每 512 个 token 判定一次，近似循环 N = 1024）；思考模式只拿 </think> 之后的回答打分，没写完思考的按不照做。LLM 重复判定（--llm-repeat-detection）与 chain_of_thought 的 LLM 判定（--cot-judge-*）都是可选的，启动时给出。"
  ],
  "ref": {
@@ -44,7 +44,7 @@
    "nothink",
    "think"
   ],
-  "makesense_ts_tsaudio": [
+  "makesense_ts_audiojson": [
    "nothink",
    "think"
   ]
