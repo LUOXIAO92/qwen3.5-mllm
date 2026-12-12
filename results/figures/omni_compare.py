@@ -13,6 +13,7 @@ Qwen3.5-2B，同一套评测；其他模型的差值取自各自报告中的主�
 
 import argparse
 import json
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 
 import matplotlib
@@ -91,6 +92,11 @@ DELTAS = {
     "mathvista": [("WeMM-Video-2B*", 2.1), ("TLive-Omni-4B", -1.1), ("LFM3-Omni-2B", -6.0), ("Qwen2.5-Omni-7B", -0.3), ("VITA-1.5", 0.0)],
     "videomme": [("WeMM-Video-2B*", -1.4), ("TLive-Omni-4B", -0.3), ("LFM3-Omni-2B", -0.2), ("Qwen2.5-Omni-7B", -0.8), ("VITA-1.5", -0.7), ("Ola-7B", 0.6), ("Qwen3-Omni-30B-A3B-Base (controlled)", 0.03)],
 }
+
+
+def half_up(value: float) -> float:
+    """四舍五入到一位小数，与 #72 分析中的写法一致（Python 的格式化按二进制舍入，50.65 会写成 50.6）。"""
+    return float(Decimal(repr(round(value, 2))).quantize(exp = Decimal("0.1"), rounding = ROUND_HALF_UP))
 
 
 def score(t72: Path, label: str, bench: str, mode: str):
@@ -181,7 +187,7 @@ def panel(axis, title: str, rows: list, xlim: tuple, fmt: str, zero: bool, slots
         axis.text(
             x = value + (pad if value >= 0 else -pad),
             y = position,
-            s = fmt.format(value),
+            s = fmt.format(half_up(value = value)),
             va = "center",
             ha = "left" if value >= 0 else "right",
             fontsize = 8.5,
