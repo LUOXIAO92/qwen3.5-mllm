@@ -4,11 +4,11 @@
 
 载入完整的融合模型（架构 Qwen3_5MLLMForConditionalGeneration，树外模型 pipeline/eval/vllm_mllm.py，以 vLLM general
 plugin 登记；trust_remote_code 用于载入融合模型的配置与 processor）。每条请求除了提示的 token id 之外还带图片、视频、
-音频、带时间标签的音频或音视频，由 vLLM 的多模态处理完成预处理、编码与位置计算。采样、同时生成的条数、结果的写法都沿用
+音频或音视频，由 vLLM 的多模态处理完成预处理、编码与位置计算。采样、同时生成的条数、结果的写法都沿用
 vllm_generate 的函数（sampling_params、generate_all、inflight_limit）。
 
 任务目录（mm_vllm 写好）：
-- job.json：vllm_generate 的各项设置，另有 limit_mm_per_prompt（每条最多几张图、几段视频 / 音频 / 音视频 / 带时间标签的音频）、
+- job.json：vllm_generate 的各项设置，另有 limit_mm_per_prompt（每条最多几张图、几段视频 / 音频 / 音视频）、
   mm_processor_kwargs（交给预处理的参数，例如 cap_pixels_per_frame）、skip_mm_profiling（音频与音视频为真）、
   return_prompt_ids（结果中写出 vLLM 展开后的提示 token id，用来与 transformers 核对）、loop_check_every（大于 0 时生成中
   检测循环并提前结束，每条每多生成这么多 token 判定一次，见 pipeline/eval/loop_stop.py；不给或为 0 时不检测）、
@@ -16,8 +16,7 @@ vllm_generate 的函数（sampling_params、generate_all、inflight_limit）。
   检测循环时另加 LLM 重复判定，请求写到 <任务目录>/llm/requests/，由宿主机转发，见 pipeline/eval/llm_repeat.py）；
 - requests.jsonl：每行 {"index", "seed", "prompt_token_ids", "max_tokens"，可选 "images"（图片文件路径的列表，按提示中
   <|image_pad|> 的顺序）、"video"（{"frames": .npy 路径, "meta": 元数据}）、"audio"（16 kHz 单声道 FLAC 路径）、
-  "tsaudio"（同样的 FLAC 路径，提示中的音频写成带时间标签的序列，见 vllm_mllm.py）、"av"（{"frames", "audio", "meta"}，
-  mm_media.prepare_av 写出的文件）、"logprobs"}。图片和视频文件已经缩放好
+  "av"（{"frames", "audio", "meta"}，mm_media.prepare_av 写出的文件）、"logprobs"}。图片和视频文件已经缩放好
   （pipeline/eval/mm_media.py），预处理不再改变它们的尺寸；视频已经取好帧（do_sample_frames = False）。音频用 torchcodec
   解码（与宿主机上 soundfile 读出的数组逐个相同）。
 
@@ -95,8 +94,6 @@ def make_prompt(request: dict, mm_processor_kwargs: dict) -> dict:
         data["video"] = [load_video(video = request["video"])]
     if request.get("audio"):
         data["audio"] = [load_audio(path = request["audio"])]
-    if request.get("tsaudio"):
-        data["tsaudio"] = [load_audio(path = request["tsaudio"])]
     if request.get("av"):
         data["av"] = [dict(request["av"])]
     if data:

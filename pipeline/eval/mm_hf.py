@@ -3,9 +3,7 @@
 正式评测四类（识图、视频、纯音频、音视频）都用 vLLM（pipeline/eval/vllm_mllm.py）。这里在少量样本上用同一条提示、
 同样的图片 / 视频帧 / 音频，贪心解码，记下展开后的提示 token、首步 logits 最大的几个 token 与生成结果，由
 pipeline/eval/mm_local.py --check 比较。音视频直接把视频文件交给融合 processor（use_audio_in_video = True，由它自己解码、
-按时间交错），与 vLLM 一侧读 mm_media.prepare_av 写出的文件对照。带时间标签的纯音频（tsaudio）：融合 processor 只在联合
-音视频时写时间标签，这里用它联合音视频时的 replace_video_token（_Qwen3_5AudioVideoProcessor，视频部分为空）写出序列，
-整串分词，与 vLLM 一侧逐个标签分词拼接的序列（mm_media.timed_audio_ids）对照；特征与纯音频相同。
+按时间交错），与 vLLM 一侧读 mm_media.prepare_av 写出的文件对照。
 
 模型：run_eval.load_model（融合模型目录，换上 --projector 与 --language-model），bfloat16，transformers 默认的注意力实现
 （sdpa）。视频与音视频的序列较长，线性注意力层需要 flash-linear-attention，所以这两类用 envs/mllm-train 运行；纯音频读
@@ -47,72 +45,14 @@ def video_metadata(meta: dict):
     )
 
 
-def timed_audio_reference(processor, samples: int) -> str:
-    """融合 processor 自己的代码写出的带时间标签音频序列（含首尾的 <|audio_start|>、<|audio_end|>）：联合音视频时的
-    _Qwen3_5AudioVideoProcessor.replace_video_token，音频各位置的秒数与 processor 联合音视频时相同（get_audio_token_timestamps，
-    纯音频从 0 秒开始），视频部分为空（没有帧组，归并后只有音频位置；帧网格只用来算每组帧的 token 数，用不到）。"""
-    from pipeline.eval.mm_media import fused_module
-
-    module = fused_module(processor = processor, name = None)
-    utils = fused_module(processor = processor, name = "audio_video_utils")
-    extractor = processor.feature_extractor
-    writer = module._Qwen3_5AudioVideoProcessor(
-        image_processor = processor.image_processor,
-        tokenizer = processor.tokenizer,
-        video_processor = processor.video_processor,
-        chat_template = processor.chat_template,
-    )
-    writer.audio_timestamps = [utils.get_audio_token_timestamps(
-        feature_length = int(samples) // extractor.hop_length,
-        n_window = processor.audio_n_window,
-        hop_length = extractor.hop_length,
-        sampling_rate = extractor.sampling_rate,
-    )]
-    writer.video_timestamps = [[]]
-    return writer.replace_video_token(video_inputs = {"video_grid_thw": [[1, 2, 2]]}, video_idx = 0)
-
-
-def timed_audio_inputs(processor, prompt: str, wave):
-    """带时间标签的纯音频的模型输入：特征由融合 processor 按纯音频算出（与 audio 相同），提示中的
-    <|audio_start|><|audio_pad|><|audio_end|> 换成 timed_audio_reference 的序列后整串分词；mm_token_type_ids 与 processor
-    的写法相同（音频位置为 3，其余为 0）。"""
-    import torch
-    from transformers.feature_extraction_utils import BatchFeature
-
-    from pipeline.eval.run_eval import SAMPLING_RATE
-
-    marker = processor.audio_start_token + processor.audio_token + processor.audio_end_token
-    if prompt.count(marker) != 1:
-        raise ValueError(f"带时间标签的音频要求提示中正好有一个音频标记，现在有 {prompt.count(marker)} 个")
-    plain = processor(text = [prompt], audio = [wave], sampling_rate = SAMPLING_RATE, return_tensors = "pt")
-    text = prompt.replace(marker, timed_audio_reference(processor = processor, samples = len(wave)))
-    input_ids = processor.tokenizer(text = [text], add_special_tokens = False, return_tensors = "pt")["input_ids"]
-    audio_id = processor.tokenizer.convert_tokens_to_ids(tokens = processor.audio_token)
-    plain_count = int((plain["input_ids"] == audio_id).sum())
-    if int((input_ids == audio_id).sum()) != plain_count:
-        raise ValueError(f"带时间标签的序列中 <|audio_pad|> 有 {int((input_ids == audio_id).sum())} 个，纯音频为 {plain_count} 个")
-    token_types = torch.zeros_like(input = input_ids)
-    token_types[input_ids == audio_id] = 3
-    return BatchFeature(data = {
-        "input_ids": input_ids,
-        "attention_mask": torch.ones_like(input = input_ids),
-        "mm_token_type_ids": token_types,
-        "input_features": plain["input_features"],
-        "feature_attention_mask": plain["feature_attention_mask"],
-    })
-
-
 def build_inputs(processor, prompt: str, media: dict):
     """一条提示的模型输入。media：{"images": [路径]}、{"video": {"frames", "meta"}}、{"audio": [波形]}、
-    {"tsaudio": 波形}（带时间标签的纯音频）、{"av": 视频文件路径} 之一或为空。图片与视频帧已经缩放好（mm_media），预处理
-    不再改变尺寸。"""
+    {"av": 视频文件路径} 之一或为空。图片与视频帧已经缩放好（mm_media），预处理不再改变尺寸。"""
     import numpy as np
     from PIL import Image
 
     from pipeline.eval.run_eval import SAMPLING_RATE
 
-    if media.get("tsaudio") is not None:
-        return timed_audio_inputs(processor = processor, prompt = prompt, wave = media["tsaudio"])
     kwargs = {"text": [prompt], "return_tensors": "pt"}
     if media.get("images"):
         images = []
@@ -238,10 +178,6 @@ def run(args, log) -> int:
                 from pipeline.eval.run_eval import load_waveform
 
                 media["audio"] = [load_waveform(path = path) for path in media.pop("audio_paths")]
-            if media.get("tsaudio_path"):
-                from pipeline.eval.run_eval import load_waveform
-
-                media["tsaudio"] = load_waveform(path = media.pop("tsaudio_path"))
             return build_inputs(processor = processor, prompt = request["prompt"], media = media), None
         except Exception as error:  # 单条失败（例如视频没有可解码的音轨）时记下原因，不中断
             return None, f"{type(error).__name__}: {error}"
