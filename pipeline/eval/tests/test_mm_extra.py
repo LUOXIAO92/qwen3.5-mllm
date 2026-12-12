@@ -4,23 +4,24 @@
 
 - PromptTest：各项目的提示（IFEval 只有原题；Speech-IFEval 的系统消息与「音频 + 指令」；级联参照的
   "Speech Input: …\\n\\n…"；时间段提问每个片段两条、X 与 Y 保留一位小数；纯文字变体为词级时间戳的 JSON、一个空行与提问；
-  音频加时间戳的变体先是音频，后面接与纯文字变体相同的文字），系统消息排在用户回合之前，只有文字的请求不带媒体、提示长度即
-  token 数，text 类的多模态上限与采样；有融合模型目录的 processor 时（仓库中的 qwen3.5-0.8b-mllm，chat template 与分词器与 2B
-  相同）另核对音频加时间戳的变体展开后的提示。
+  音频加时间戳的变体先是音频，后面接与纯文字变体相同的文字；带参考答案的变体在这段文字后再接一个空行与按提问语言写的参考
+  答案，请求编号与种子相同），系统消息排在用户回合之前，只有文字的请求不带媒体、提示长度即 token 数，text 类的多模态上限与
+  采样；有融合模型目录的 processor 时（仓库中的 qwen3.5-0.8b-mllm，chat template 与分词器与 2B 相同）另核对音频加时间戳的
+  两种变体展开后的提示。
 - RemovedTest：带时间标签的音频输入（tsaudio）已经完全去掉：没有这一类评测集、采样设置与多模态上限，计划表中没有，
   pipeline/eval 的代码中也没有。
 - MakeSenseScoreTest：手写回答的打分：旧的严格规则的各项（只答该段、转写整段、空回答、逐字比例、各语言平均与按指令分开、
   该段错误率）只放在 old_strict_rule 中，数值不变；预测中记下边界容差规则的判定；每种输入打分相同。
 - BoundaryRuleTest：边界容差规则：比较单位（NFKC、小写、去掉标点符号与数字，英语按词、中日韩按字）、半全局对齐的编辑距离
   （与逐格计算相同）与「答出」的阈值、按提问时间与容差分出必须答出的词、边界词与两侧不能答出的词（跨过 X、Y 的词，长度为 0
-  的词，没有必须答出的词时退回窗口，容差变大时的变化）、三类判定（一侧不到 3 个单位时不检查、空回答与翻译算没答出）、
+  的词，没有必须找到的词时退回窗口，容差变大时的变化）、三类判定（一侧不到 3 个单位时不检查、空回答与翻译算没找到）、
   词级时间戳超出音频长度的片段不计分、主指标与各分项的比例。
 - WindowTest：时间窗口从词的起点到词的终点、比例在范围内、不含全部词优先、结果只由种子决定；只有一个词时记下超出范围；
   长度为 0 的词不单独成窗；窗口比例的命令行写法。
 - HeldOutTest：从训练清单读出见过的片段（safe_id 写法）、默认只取没有进入训练的片段、另抽见过的片段的数量与固定性。
 - PrepareTest：makesense_ts 与 Speech-IFEval 的准备（需要 soundfile 与 ffmpeg，缺少时跳过）：音频转换、选项记进 done.json、
   设置不同时视为没有准备好、各部分 / 各语言轮流排列。
-- SummaryTest：第三批计划表（含时间段提问的两种变体）、纯文字一张表（ref 为原始 Qwen3.5-2B）、分项行、Speech-IFEval 遗忘率表、
+- SummaryTest：第三批计划表（含时间段提问的三种变体）、纯文字一张表（ref 为原始 Qwen3.5-2B）、分项行、Speech-IFEval 遗忘率表、
   时间段提问各模型与输入的对比表（行名写明模型与输入）与 --summary-only 重写；旧写法的时间段提问结果按 predictions.jsonl 与
   准备的题目重新打分（不改预测、其余字段不变，重复运行不再改动）。
 """
@@ -260,6 +261,121 @@ class PromptTest(unittest.TestCase):
             tokens = int(_get_feat_extract_output_lengths(input_lengths = 5 * 16000 // 160, n_window = 50))
             self.assertEqual(prompter.expected_len(ids = ids, content = request["content"]), len(ids) + tokens - 1)
 
+    def test_makesense_audiojson_answer(self):
+        item = ms_item(start = 1.04, end = 3.0)
+        item["q"]["tokens"][1]["word"] = "二"
+        bench = mm_bench.variant(name = "makesense_ts_audiojson_answer", mode = "nothink")
+        requests = bench.requests(items = [item])
+        audiojson_requests = mm_bench.variant(name = "makesense_ts_audiojson", mode = "nothink").requests(items = [item])
+        # 同样的请求编号（于是每题的种子也相同），与其余三种输入一致
+        rids = [request["rid"] for request in requests]
+        self.assertEqual(rids, ["en/EN_x_W000001#segment_en", "en/EN_x_W000001#segment_zh"])
+        for name in ("makesense_ts", "makesense_ts_json", "makesense_ts_audiojson"):
+            self.assertEqual([request["rid"] for request in mm_bench.variant(name = name, mode = "nothink").requests(items = [item])], rids)
+        self.assertEqual([request["instruction_id"] for request in requests], ["segment_en", "segment_zh"])
+        expected_json = (
+            '[{"word": "one", "start": 0.0, "end": 0.96}, {"word": "二", "start": 1.0, "end": 1.52}, '
+            '{"word": "three", "start": 1.6, "end": 3.04}, {"word": "four", "start": 3.2, "end": 3.6}, '
+            '{"word": "five", "start": 3.68, "end": 4.4}]'
+        )
+        expected = [
+            expected_json + "\n\nWhat is said between 1.0 and 3.0 seconds?\n\nReference answer: two three",
+            expected_json + "\n\n第 1.0 秒到第 3.0 秒之间说了什么？\n\n参考答案：two three",
+        ]
+        suffixes = ["\n\nReference answer: two three", "\n\n参考答案：two three"]
+        for request, audiojson_request, text, suffix in zip(requests, audiojson_requests, expected, suffixes):
+            # 依次为音频（与 makesense_ts_audiojson 相同）与一段文字：JSON、空行、提问、空行、参考答案；没有系统消息
+            self.assertEqual(len(request["content"]), 2)
+            self.assertEqual(request["content"][0], {"type": "audio", "path": "/p/EN_x_W000001.flac", "duration": 5.0})
+            self.assertEqual(request["content"][0], audiojson_request["content"][0])
+            self.assertEqual(request["content"][1], {"type": "text", "text": text})
+            # 文字部分即 makesense_ts_audiojson 的文字加上参考答案
+            self.assertEqual(request["content"][1]["text"], audiojson_request["content"][1]["text"] + suffix)
+            self.assertNotIn("system", request)
+        # 中文参考答案用全角冒号
+        self.assertIn("参考答案：", requests[1]["content"][1]["text"])
+        self.assertNotIn("参考答案:", requests[1]["content"][1]["text"])
+        # 参考答案取准备结果的 window_text 原样（中文窗口不加空格）
+        zh = ms_item(uid = "ZH_y_W000002", lang = "zh")
+        zh["q"].update(text = "一二三四五", window_text = "二三")
+        zh_requests = bench.requests(items = [zh])
+        self.assertTrue(zh_requests[0]["content"][1]["text"].endswith("\n\nReference answer: 二三"))
+        self.assertTrue(zh_requests[1]["content"][1]["text"].endswith("\n\n参考答案：二三"))
+        # 不改动准备的题目，也不影响同一题目在 makesense_ts_audiojson 中的请求
+        self.assertEqual(item["q"]["window_text"], "two three")
+        self.assertEqual(
+            mm_bench.variant(name = "makesense_ts_audiojson", mode = "nothink").requests(items = [item])[0]["content"],
+            audiojson_requests[0]["content"],
+        )
+        self.assertEqual(bench.kind, "audio")
+        self.assertEqual(bench.sampling, "card_text_nothink")
+        self.assertEqual(mm_bench.variant(name = "makesense_ts_audiojson_answer", mode = "think").sampling, "card_text_think")
+        self.assertTrue(mm_bench.variant(name = "makesense_ts_audiojson_answer", mode = "think").thinking)
+        self.assertEqual(bench.max_tokens, 81920)
+        self.assertEqual(mm_local.mm_limits(bench = bench), {"image": 0, "video": 0, "audio": 1, "av": 0})
+        self.assertEqual(mm_bench.prep_name(bench = "makesense_ts_audiojson_answer"), "makesense_ts")
+        self.assertIn("makesense_ts_audiojson_answer", mm_bench.MAKESENSE_BENCHES)
+        self.assertIn(("makesense_ts_audiojson_answer", "think"), mm_local.MINUTES)
+        # 打分与其余输入相同：看回答，不看提示
+        records = [
+            mm_bench.record_of(
+                bench = bench,
+                request = request,
+                text = "two three",
+                raw = "two three",
+            )
+            for request in bench.requests(items = [ms_item()])
+        ]
+        self.assertEqual([record["boundary_rule"]["outcome"] for record in records], ["ok", "ok"])
+        self.assertEqual(bench.summarize(records = records), mm_bench.BENCHES["makesense_ts"].summarize(records = records))
+        # worker 的请求：只带音频，种子由请求编号算出
+        prompter = mm_local.Prompter.__new__(mm_local.Prompter)
+        prompter.processor = FakeProcessor()
+        prompter.render(content = requests[1]["content"], thinking = True)
+        self.assertEqual(
+            prompter.processor.calls[-1],
+            [{"role": "user", "content": [{"type": "audio", "audio": "/p/EN_x_W000001.flac"}, {"type": "text", "text": expected[1]}]}],
+        )
+
+        class FakePrompter:
+            def render(self, content, thinking, system = None):
+                return "prompt"
+
+            def ids(self, text):
+                return [1, 2, 3]
+
+            def expected_len(self, ids, content):
+                return 99
+
+        row, length = mm_local.worker_request(
+            request = requests[1],
+            index = 0,
+            prompter = FakePrompter(),
+            bench = bench,
+            max_tokens = 81920,
+            check = False,
+        )
+        self.assertEqual(row["audio"], "/p/EN_x_W000001.flac")
+        self.assertFalse({"images", "video", "av"} & set(row))
+        self.assertEqual(row["seed"], mm_local.request_seed(rid = "en/EN_x_W000001#segment_zh"))
+        self.assertEqual(length, 99)
+
+    @unittest.skipUnless(HAS_PROCESSOR, "需要 transformers 与仓库中的 qwen3.5-0.8b-mllm")
+    def test_makesense_audiojson_answer_prompt(self):
+        """用融合模型的 chat template 展开：与 makesense_ts_audiojson 的提示只差用户回合末尾的空行与参考答案，没有系统回合。"""
+        prompter = mm_local.Prompter(model_dir = MODEL_DIR_08B)
+        item = ms_item(start = 1.04, end = 3.0)
+        for mode in mm_bench.MODES:
+            thinking = mode == "think"
+            answers = mm_bench.variant(name = "makesense_ts_audiojson_answer", mode = mode).requests(items = [item])
+            plains = mm_bench.variant(name = "makesense_ts_audiojson", mode = mode).requests(items = [item])
+            for request, plain, suffix in zip(answers, plains, ("\n\nReference answer: two three", "\n\n参考答案：two three")):
+                prompt = prompter.render(content = request["content"], thinking = thinking)
+                plain_prompt = prompter.render(content = plain["content"], thinking = thinking)
+                self.assertEqual(prompt, plain_prompt.replace("<|im_end|>\n<|im_start|>assistant\n", suffix + "<|im_end|>\n<|im_start|>assistant\n", 1))
+                self.assertIn("<|im_start|>user\n<|audio_start|><|audio_pad|><|audio_end|>[", prompt)
+                self.assertNotIn("<|im_start|>system", prompt)
+
     def test_render_and_worker_request(self):
         prompter = mm_local.Prompter.__new__(mm_local.Prompter)
         prompter.processor = FakeProcessor()
@@ -297,7 +413,7 @@ class RemovedTest(unittest.TestCase):
     def test_no_tsaudio(self):
         self.assertFalse([name for name, bench in mm_bench.BENCHES.items() if "tsaudio" in name or bench.kind == "tsaudio"])
         self.assertNotIn("tsaudio", mm_bench.MODE_SAMPLING)
-        self.assertEqual(mm_bench.MAKESENSE_BENCHES, ("makesense_ts", "makesense_ts_json", "makesense_ts_audiojson"))
+        self.assertEqual(mm_bench.MAKESENSE_BENCHES, ("makesense_ts", "makesense_ts_json", "makesense_ts_audiojson", "makesense_ts_audiojson_answer"))
         for bench in mm_bench.BENCHES.values():
             self.assertEqual(set(mm_local.mm_limits(bench = bench)), {"image", "video", "audio", "av"})
         plan = (mm_local.REPO / "pipeline" / "eval" / "mm_plan_t72_extra.json").read_text(encoding = "utf-8")
@@ -498,7 +614,7 @@ class BoundaryRuleTest(unittest.TestCase):
         self.assertEqual(outcome(text = "six seven eight nine ten hotel india juliet kilo lima"), "leak")
         # 只带出一侧的两个词（编辑距离 3 / 5）不算
         self.assertEqual(outcome(text = "foxtrot golf six seven eight"), "ok")
-        # 漏掉必须答出的词（1 / 3 不低于 0.3）、空回答、翻译都算没答出
+        # 漏掉必须找到的词（1 / 3 不低于 0.3）、空回答、翻译都算没找到
         self.assertEqual(outcome(text = "six eight"), "miss")
         self.assertEqual(outcome(text = " \n "), "miss")
         self.assertEqual(outcome(text = "六七八"), "miss")
@@ -545,7 +661,7 @@ class BoundaryRuleTest(unittest.TestCase):
         self.assertFalse(makesense_ts.overflows(q = q, duration = 7.2))
 
     def test_main_score(self):
-        """主指标为窗口不含全部词、计分的题中只答出该段的比例；三类的比例按条数合计；不计分的片段单独计数。"""
+        """主指标为找到该段的比例（窗口正常、计分的题）；三类的比例按条数合计；不计分的片段单独计数。"""
         bench = mm_bench.BENCHES["makesense_ts"]
 
         def item(uid, lang = "en", duration = 7.2, proper = True, seen = False, tokens = None):
@@ -580,7 +696,7 @@ class BoundaryRuleTest(unittest.TestCase):
         # d 的词级时间戳超出音频长度（7.0 > 6.0 + 0.5），两条回答不计分
         self.assertEqual(summary["excluded"], {"clips": 1, "answers": 2, "item_ids": ["en/d"]})
         self.assertEqual((summary["n"], summary["scored"], summary["clips"]), (8, 6, 4))
-        # 主指标：a、b 的 4 条中只答出该段 2 条（a 的中文提问带出右侧，b 的中文提问为空）→ 50%
+        # 主指标：a、b 的 4 条中找到该段 2 条（a 的中文提问带出右侧，b 的中文提问为空）→ 50%
         self.assertEqual(summary["score"], 50.0)
         self.assertEqual(summary["score_n"], 4)
         self.assertEqual(summary["score_metric"], "ok_share_proper")
@@ -808,10 +924,19 @@ class SummaryTest(unittest.TestCase):
     def test_extra_plan(self):
         plan = mm_local.load_plan(path = mm_local.REPO / "pipeline" / "eval" / "mm_plan_t72_extra.json")
         self.assertEqual(sorted({name for _, name, _ in plan}), sorted(mm_bench.EXTRA_BENCHES))
-        self.assertEqual(len(plan), 10 + 10)
+        self.assertEqual(len(plan), 10 + 12)
         self.assertEqual([item for item in plan if item[1] == "speech_ifeval_cascade"], [("ref", "speech_ifeval_cascade", "nothink"), ("ref", "speech_ifeval_cascade", "think")])
-        # 时间段提问的两种变体：纯文字用 ref（原始 Qwen3.5-2B）与 #80 最后一步，音频加时间戳只用 #80 最后一步
+        # 时间段提问的三种变体：纯文字用 ref（原始 Qwen3.5-2B）与 #80 最后一步，音频加时间戳与带参考答案的只用 #80 最后一步
         run = "c-frmix-kl32tail-lr1e-6-full@317483"
+        self.assertEqual(
+            [item for item in plan if item[1] == "makesense_ts_audiojson_answer"],
+            [(run, "makesense_ts_audiojson_answer", "nothink"), (run, "makesense_ts_audiojson_answer", "think")],
+        )
+        self.assertEqual(
+            mm_local.select_plan(plan = plan, benches = "makesense_ts_audiojson_answer", models = run),
+            [(run, "makesense_ts_audiojson_answer", "nothink"), (run, "makesense_ts_audiojson_answer", "think")],
+        )
+        self.assertIn("makesense_ts_audiojson_answer", mm_bench.EXTRA_BENCHES)
         self.assertEqual(
             [item for item in plan if item[1] == "makesense_ts_json"],
             [("ref", "makesense_ts_json", "nothink"), ("ref", "makesense_ts_json", "think"), (run, "makesense_ts_json", "nothink"), (run, "makesense_ts_json", "think")],
@@ -891,25 +1016,36 @@ class SummaryTest(unittest.TestCase):
             # 没有打分的 chain_of_thought 不列分项
             self.assertNotIn("chain_of_thought） |", table)
             audio = table.split("## 语音与音视频")[1].split("## 纯文字")[0]
-            # 主指标为边界容差规则下只答出该段的比例；分项为三类的比例、按提问与训练清单分开的主指标、旧的严格规则
-            metric = "只答出该段的比例（边界容差规则；窗口不含全部词的题，%，越高越好）"
+            # 主指标为边界容差规则下找到该段的比例（窗口正常的题）；分项为三类的比例、按提问与训练清单分开的主指标、旧的严格规则
+            metric = "找到该段的比例（窗口正常的题）（边界容差规则，%，越高越好）"
             self.assertIn(f"| makesense_ts | 思考 | {metric} | — | 40.0 |", audio)
-            self.assertIn("| makesense_ts（全部计分的题：只答出该段） | 思考 | 只答出该段的比例（%） | — | 45.0 |", audio)
-            self.assertIn("| makesense_ts（全部计分的题：多答窗口外） | 思考 | 答出该段、也答出窗口外紧邻的词的比例（%） | — | 25.0 |", audio)
-            self.assertIn("| makesense_ts（全部计分的题：没答出该段） | 思考 | 没答出该段的比例（%，含空回答） | — | 30.0 |", audio)
-            self.assertIn("| makesense_ts（英文提问） | 思考 | 只答出该段的比例（窗口不含全部词的题，%） | — | 44.0 |", audio)
-            self.assertIn("| makesense_ts（不在训练清单中的片段） | 思考 | 只答出该段的比例（窗口不含全部词的题，%） | — | 41.0 |", audio)
+            self.assertIn("| makesense_ts（全部计分的题：找到该段） | 思考 | 找到该段的比例（%） | — | 45.0 |", audio)
+            self.assertIn("| makesense_ts（全部计分的题：带出窗口外内容） | 思考 | 找到该段、也找到窗口外紧挨的词的比例（%） | — | 25.0 |", audio)
+            self.assertIn("| makesense_ts（全部计分的题：没找到该段） | 思考 | 没找到该段的比例（%，含空回答） | — | 30.0 |", audio)
+            self.assertIn("| makesense_ts（英文提问） | 思考 | 找到该段的比例（窗口正常的题）（%） | — | 44.0 |", audio)
+            self.assertIn("| makesense_ts（不在训练清单中的片段） | 思考 | 找到该段的比例（窗口正常的题）（%） | — | 41.0 |", audio)
             self.assertIn("| makesense_ts（旧的严格规则：只答该段） | 思考 |", audio)
-            self.assertIn("| makesense_ts（旧的严格规则：该段错误率） | 思考 | 回答对窗口内文字的 WER / CER（各语言平均，%，越低越好） | — | 61.5 |", audio)
+            self.assertIn("| makesense_ts（旧的严格规则：该段错误率） | 思考 | 旧的严格规则：回答对窗口内文字的 WER / CER（各语言平均，%，越低越好） | — | 61.5 |", audio)
+            self.assertIn("| makesense_ts（旧的严格规则：只答该段） | 思考 | 旧的严格规则下只答该段的比例：", audio)
+            # 边界容差规则的旧写法不再出现（旧的严格规则的「只答该段」照旧）
+            for old in ("只答出该段", "多答窗口外", "没答出该段", "窗口不含全部词的题"):
+                self.assertNotIn(old, table)
             # 音频加时间戳只计划了 #80 最后一步
             self.assertIn(f"| makesense_ts_audiojson | 非思考 | {metric} | 不评测 | 0.5 |", audio)
+            # 带参考答案的也只计划了 #80 最后一步，还没有结果
+            self.assertIn(f"| makesense_ts_audiojson_answer | 思考 | {metric} | 不评测 | — |", audio)
             self.assertIn(f"| makesense_ts_json | 非思考 | {metric} | 12.0 | 10.0 |", text)
             self.assertEqual(data["makesense_ts@think:old_strict_rule.rate"], {run: 61.5})
             # 各模型与输入放在一起的表：行名写明模型与输入（只有文字时 ref 是原始 Qwen3.5-2B，音频输入中是 #80 起点）
-            compare = table.split("## 时间段提问（三种输入）")[1]
+            compare = table.split("## 时间段提问（四种输入）")[1]
             self.assertIn("τ = 0.15 秒", compare)
             self.assertIn("词级时间戳超出音频长度 0.5 秒以上的片段不计分，这些结果中有 3 个片段、6 条回答。", compare)
-            header = "| 模型与输入 | 评测集 | 模式 | 主指标：只答出该段（窗口不含全部词的题，%） | 只答出该段（全部计分的题，%） | 多答窗口外（全部计分的题，%） | 没答出该段（全部计分的题，%） |"
+            self.assertIn("回答里能找到该段原文、且找不到窗口外紧挨的词即算找到；分析、解释等其他文字不计入判断。", compare)
+            self.assertIn("主指标为找到该段的比例（窗口正常的题），窗口正常指窗口不含片段的全部词", compare)
+            header = (
+                "| 模型与输入 | 评测集 | 模式 | 主指标：找到该段的比例（窗口正常的题）（%） | 找到该段（全部计分的题，%） | "
+                "带出窗口外内容（全部计分的题，%） | 没找到该段（全部计分的题，%） |"
+            )
             self.assertIn(header, compare)
             rows = [line for line in compare.splitlines() if line.startswith("| ") and line != header and not line.startswith("| ---")]
             self.assertEqual([row.split(" | ")[0] + " | " + row.split(" | ")[2] for row in rows], [
@@ -921,12 +1057,17 @@ class SummaryTest(unittest.TestCase):
                 "| #80 最后一步只听音频 | 思考",
                 "| #80 最后一步听音频并读词级时间戳 JSON | 非思考",
                 "| #80 最后一步听音频并读词级时间戳 JSON | 思考",
+                "| #80 最后一步听音频并读词级时间戳 JSON 和参考答案 | 非思考",
+                "| #80 最后一步听音频并读词级时间戳 JSON 和参考答案 | 思考",
                 "| #80 起点只听音频 | 非思考",
                 "| #80 起点只听音频 | 思考",
             ])
             self.assertIn("| #80 最后一步只听音频 | makesense_ts | 思考 | 40.0 | 45.0 | 25.0 | 30.0 |", compare)
             self.assertIn("| 原始 Qwen3.5-2B 只读词级时间戳 JSON（没有音频） | makesense_ts_json | 非思考 | 12.0 | 45.0 | 25.0 | 30.0 |", compare)
             self.assertIn("| #80 起点只听音频 | makesense_ts | 非思考 | — | — | — | — |", compare)
+            self.assertIn("| #80 最后一步听音频并读词级时间戳 JSON 和参考答案 | makesense_ts_audiojson_answer | 思考 | — | — | — | — |", compare)
+            self.assertIn("\"Reference answer: …\"", compare)
+            self.assertIn("「参考答案：…」", compare)
             self.assertIn("| #80 最后一步听音频并读词级时间戳 JSON | makesense_ts_audiojson | 非思考 | 旧写法（segment_share），未重算 | — | — | — |", compare)
             # 表下写明各简称是什么模型
             self.assertIn("- #80 起点（标签 ref）即「#80 起点（原始语言模型 + 只训练 2,700 步的 projector）」：", compare)
@@ -1015,7 +1156,7 @@ class SummaryTest(unittest.TestCase):
             for key, value in expected.items():
                 self.assertEqual(saved[key], value, msg = key)
             self.assertEqual(saved["excluded"]["answers"], 2)
-            # 两个计分片段都是正常窗口：英文提问 2 条只答出该段；中文提问 three four 漏了 two、另一条为空 → 50%
+            # 两个计分片段都是正常窗口：英文提问 2 条找到该段；中文提问 three four 漏了 two、另一条为空 → 50%
             self.assertEqual(saved["score"], 50.0)
             self.assertEqual(saved["score_metric"], "ok_share_proper")
             self.assertEqual(saved["score_rule"]["version"], makesense_ts.SCORE_RULE_VERSION)
@@ -1037,7 +1178,7 @@ class SummaryTest(unittest.TestCase):
             self.assertEqual((dirs["nothink"] / "predictions.jsonl").read_text(encoding = "utf-8"), predictions_text)
             self.assertEqual((other / "summary.json").read_text(encoding = "utf-8"), before)
             table = (out / "summary.md").read_text(encoding = "utf-8")
-            self.assertIn("| makesense_ts | 非思考 | 只答出该段的比例（边界容差规则；窗口不含全部词的题，%，越高越好） | 50.0 |", table)
+            self.assertIn("| makesense_ts | 非思考 | 找到该段的比例（窗口正常的题）（边界容差规则，%，越高越好） | 50.0 |", table)
             saved_batch = json.loads(s = (out / "summary.json").read_text(encoding = "utf-8"))
             self.assertEqual(saved_batch["makesense_score_rule"]["tau"], 0.15)
             self.assertEqual(saved_batch["makesense_score_rule"]["score_metric"], "ok_share_proper")

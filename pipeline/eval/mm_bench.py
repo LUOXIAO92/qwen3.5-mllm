@@ -607,15 +607,17 @@ def percent(value):
 
 class MakeSenseTS(Bench):
     """时间段提问（MakeSense 整理的 Emilia 中英日韩片段，词级时间戳；选题与窗口见 pipeline/eval/makesense_ts.py）。每个片段
-    问两条：用户回合为音频与 "What is said between X and Y seconds?" / "第 X 秒到第 Y 秒之间说了什么？"。另有两种输入的
+    问两条：用户回合为音频与 "What is said between X and Y seconds?" / "第 X 秒到第 Y 秒之间说了什么？"。另有三种输入的
     变体（同样的片段、窗口与两条提问，打分相同）：makesense_ts_json 把音频换成词级时间戳的 JSON（只有文字），
-    makesense_ts_audiojson 在音频之后加上同样的词级时间戳 JSON。
+    makesense_ts_audiojson 在音频之后加上同样的词级时间戳 JSON，makesense_ts_audiojson_answer 在 makesense_ts_audiojson
+    的文字之后再给出参考答案（窗口内的文字）。
 
-    打分用边界容差规则（用户 2026-12-13 确定，pipeline/eval/makesense_ts.py 的 judge）：每条回答归为 ok（只答出该段）、
-    leak（答出该段，也答出了窗口外紧邻的词）或 miss（没答出该段，含空回答），记在预测的 boundary_rule 中。词级时间戳超出
-    音频长度 0.5 秒以上的片段不计分（excluded）。主指标 score 为窗口不含全部词（proper）、计分的题中 ok 的比例（ok_share_proper，
-    按条数合计，%，越高越好）；另列全部计分的题中三类的比例，以及按语言、提问、是否在训练清单中分开的比例（每组都另附
-    proper 的比例）。summary.json 的 score_rule 记下规则的版本与设置。
+    打分用边界容差规则（用户 2026-12-13 确定，pipeline/eval/makesense_ts.py 的 judge）：每条回答归为 ok（找到该段）、
+    leak（带出窗口外内容：找到该段，也找到了窗口外紧挨的词）或 miss（没找到该段，含空回答），记在预测的 boundary_rule 中。
+    回答里能找到该段原文、且找不到窗口外紧挨的词即算找到；分析、解释等其他文字不计入判断。词级时间戳超出音频长度 0.5 秒
+    以上的片段不计分（excluded）。主指标 score 为找到该段的比例（窗口正常的题）：窗口正常（proper，窗口不含片段的全部词）、
+    计分的题中 ok 的比例（ok_share_proper，按条数合计，%，越高越好）；另列全部计分的题中三类的比例，以及按语言、提问、是否
+    在训练清单中分开的比例（每组都另附 proper 的比例）。summary.json 的 score_rule 记下规则的版本与设置。
 
     旧的严格规则（instruct_probe 的 timestamps，改用边界容差规则之前的主指标）放在 old_strict_rule 中作为参考：按与窗口内
     文字、与整段转写的字符错误率（基础规范化、去掉空白后按字符）把回答归为 segment（与窗口内文字的错误率低于 0.3，且不高于
@@ -624,8 +626,8 @@ class MakeSenseTS(Bench):
     WER / CER（pipeline/eval/scoring.py，英语 WER，其余 CER；基础规范化的语料级错误率在各语言上的平均，%，越低越好）。
     旧规则的各项包含不计分的片段，与改用新规则之前的数值相同。"""
 
-    # 主指标：summary.json 中 score 取窗口不含全部词的题中 ok 的比例（score_metric 记下它；mm_local 汇总时，主指标或规则版本
-    # 不是现在的写法的结果按预测重新打分）
+    # 主指标：summary.json 中 score 取找到该段的比例（窗口正常的题中 ok 的比例；score_metric 记下它；mm_local 汇总时，主指标
+    # 或规则版本不是现在的写法的结果按预测重新打分）
     SCORE_METRIC = "ok_share_proper"
     OUTCOMES = ("ok", "leak", "miss")
     # 改用边界容差规则之前 summarize 写出的字段：重算汇总时先从 summary.json 中去掉，再写入新的汇总
@@ -675,7 +677,7 @@ class MakeSenseTS(Bench):
     @staticmethod
     def boundary_fields(item: dict, text: str) -> dict:
         """一条回答按边界容差规则的判定（makesense_ts.judge）：规则版本、outcome（ok / leak / miss）、leak_side、检查了的一侧、
-        必须答出的词是否退回窗口的全部词，以及片段是否不计分（excluded：词级时间戳超出音频长度）。"""
+        必须找到的词是否退回窗口的全部词，以及片段是否不计分（excluded：词级时间戳超出音频长度）。"""
         from pipeline.eval import makesense_ts
 
         q = item["q"]
@@ -698,7 +700,7 @@ class MakeSenseTS(Bench):
 
     @classmethod
     def rule_block(cls, records: list) -> dict:
-        """一组计分的回答：全部的比例，另附窗口不含全部词的题（proper）的比例。"""
+        """一组计分的回答：全部的比例，另附窗口正常的题（proper，窗口不含片段的全部词）的比例。"""
         block = cls.shares(records = records)
         block["proper"] = cls.shares(records = [record for record in records if record["window"]["proper"]])
         return block
@@ -845,6 +847,27 @@ class MakeSenseTSAudioJson(MakeSenseTSJson):
         return [audio_part(item = item), text_part(text = self.timestamps_text(item = item, question = question))]
 
 
+# 带参考答案的变体中参考答案的写法（按提问的语言：英文提问用英文，中文提问用中文与全角冒号），后面直接接窗口内的文字
+REFERENCE_ANSWER_PREFIX = {"segment_en": "Reference answer: ", "segment_zh": "参考答案："}
+
+
+class MakeSenseTSAudioJsonAnswer(MakeSenseTSAudioJson):
+    """时间段提问的「音频、词级时间戳加参考答案」变体：用户回合与 makesense_ts_audiojson 相同（片段的音频，后面接词级时间戳
+    的 JSON、一个空行与提问），文字最后再接一个空行与参考答案：英文提问为 "Reference answer: {窗口内的文字}"，中文提问为
+    「参考答案：{窗口内的文字}」（窗口内的文字即准备结果的 q.window_text）。没有说明文字和系统提示。用户 12-13 要求补测，
+    看给了答案的模型能否照样答出，用来判断 OPD 中拿到答案的参考模型能否为这类问题打分。选题、窗口、提问、请求编号（于是每题
+    的种子）与打分都与 makesense_ts 相同。"""
+
+    def requests(self, items):
+        """makesense_ts_audiojson 的请求，文字部分末尾加上一个空行与按提问语言写的参考答案。"""
+        out = super().requests(items = items)
+        for request in out:
+            audio, text = request["content"]
+            answer = REFERENCE_ANSWER_PREFIX[request["instruction_id"]] + request["item"]["q"]["window_text"]
+            request["content"] = [audio, text_part(text = text["text"] + "\n\n" + answer)]
+        return out
+
+
 # 生成上限（max_tokens）：所有评测集统一用 Qwen3.5-2B 模型卡对复杂基准建议的最大输出长度 81,920（"For benchmarking on
 # highly complex problems, such as those found in math and programming competitions, we suggest setting the max output
 # length to 81,920 tokens."）。各评测集官方脚本中的上限是按 2023–2024 年没有长链思考的模型定的，不再沿用（用户
@@ -867,7 +890,8 @@ class MakeSenseTSAudioJson(MakeSenseTSJson):
 # 第三批（2026-12-12，同样统一用 81,920）：
 # - IFEval：google-research instruction_following_eval 只有打分，没有生成设置（本项目 text_bench 用过贪心、1,280）。
 # - Speech-IFEval：kehanlu/Speech-IFEval（e2e9c14）examples/ 的两个示例都是贪心（do_sample=False）、max_new_tokens=2048。
-# - makesense_ts（与它的两种输入变体 makesense_ts_json、makesense_ts_audiojson）：本项目的时间段提问，没有官方设置。
+# - makesense_ts（与它的三种输入变体 makesense_ts_json、makesense_ts_audiojson、makesense_ts_audiojson_answer）：本项目的
+#   时间段提问，没有官方设置。
 CARD_MAX_TOKENS = 81920
 CARD_SOURCE = "模型卡建议"
 BENCHES = {
@@ -937,13 +961,22 @@ BENCHES = {
         max_tokens = CARD_MAX_TOKENS,
         max_tokens_source = CARD_SOURCE,
     ),
+    "makesense_ts_audiojson_answer": MakeSenseTSAudioJsonAnswer(
+        name = "makesense_ts_audiojson_answer",
+        kind = "audio",
+        max_tokens = CARD_MAX_TOKENS,
+        max_tokens_source = CARD_SOURCE,
+    ),
 }
 # 第三批的评测集（第二轮的计划表 mm_plan.json 中没有）
-EXTRA_BENCHES = ("ifeval", "speech_ifeval_cascade", "speech_ifeval", "makesense_ts", "makesense_ts_json", "makesense_ts_audiojson")
-# 时间段提问的三种输入（同一份准备结果、同样的提问与打分）
-MAKESENSE_BENCHES = ("makesense_ts", "makesense_ts_json", "makesense_ts_audiojson")
+EXTRA_BENCHES = (
+    "ifeval", "speech_ifeval_cascade", "speech_ifeval",
+    "makesense_ts", "makesense_ts_json", "makesense_ts_audiojson", "makesense_ts_audiojson_answer",
+)
+# 时间段提问的四种输入（同一份准备结果、同样的提问与打分）
+MAKESENSE_BENCHES = ("makesense_ts", "makesense_ts_json", "makesense_ts_audiojson", "makesense_ts_audiojson_answer")
 # 评测集名称与准备目录（mm_prepare）的对应：VoiceBench 的三个子集共用一个准备目录，Video-MME 两种模式共用一个，
-# Speech-IFEval 的语音输入与级联参照共用一个，时间段提问的三种输入共用一个
+# Speech-IFEval 的语音输入与级联参照共用一个，时间段提问的四种输入共用一个
 PREP_NAME = {
     "mmbench": "mmbench_v11",
     "vb_openbookqa": "voicebench",
@@ -952,6 +985,7 @@ PREP_NAME = {
     "speech_ifeval_cascade": "speech_ifeval",
     "makesense_ts_json": "makesense_ts",
     "makesense_ts_audiojson": "makesense_ts",
+    "makesense_ts_audiojson_answer": "makesense_ts",
 }
 # 执行与汇总的顺序：识图四项，语音中较快的几项，Video-MME 与 Belebele，最后音视频两项（每做完一个评测集就能比较）；
 # 第三批排在最后（级联参照在语音输入之前，做完语音输入就能算遗忘率）
@@ -960,7 +994,8 @@ DEFAULT_ORDER = (
     "mmau", "mmar", "mmsu", "vb_openbookqa", "vb_mmsu", "vb_ifeval",
     "videomme", "belebele",
     "dailyomni", "worldsense",
-    "ifeval", "speech_ifeval_cascade", "speech_ifeval", "makesense_ts", "makesense_ts_json", "makesense_ts_audiojson",
+    "ifeval", "speech_ifeval_cascade", "speech_ifeval",
+    "makesense_ts", "makesense_ts_json", "makesense_ts_audiojson", "makesense_ts_audiojson_answer",
 )
 
 
