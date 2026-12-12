@@ -20,6 +20,7 @@ import matplotlib
 
 matplotlib.use(backend = "Agg")
 import matplotlib.pyplot as plt
+from matplotlib.patches import Polygon
 
 from pipeline.train.plot_curves import GRID, SURFACE, TEXT_PRIMARY, TEXT_SECONDARY
 
@@ -32,9 +33,8 @@ OURS = {
     "start_think": ("#80 start (thinking)", "#6250d6"),
 }
 OTHER = "#bdbcb7"
-# 图三的点：我们用 #80 最后一步的蓝色，其他模型用比条形深一些的灰色，点要在浅色网格上看得清
+# 图三的柱子：我们用 #80 最后一步的蓝色，其他模型与前两张图一样用灰色
 SERIES_OURS = "#2a78d6"
-OTHER_DOT = "#8f8e89"
 
 # 图一的评测：（#72 的评测名，图中标题）
 AUDIO_BENCHES = [
@@ -378,32 +378,70 @@ def amount(value: float, unit: str) -> str:
     return f"{value:.3g}"
 
 
-def dot_panel(axis, title: str, ours: tuple, others: list, unit: str, xlim: tuple, xlabel: str) -> None:
-    """对数横轴上的点图：第一行是我们（蓝色），下面是其他模型（灰色），按数量从小到大；点旁写数量和是我们的几倍。"""
-    rows = [(ours[0], ours[1], False, SERIES_OURS)] + [(name, value, partial, OTHER_DOT) for name, value, partial in sorted(others, key = lambda row: row[1])]
+def break_mark(axis, x: float, y: float, half: float) -> None:
+    """在柱子上画一道斜向的裂口：一条底色的斜带，两边各一条细线。x 是裂口左下角的位置（对数横轴上按倍数偏移）。"""
+    slant = 1.22
+    gap = 1.13
+    band = [(x, y - half), (x * slant, y + half), (x * slant * gap, y + half), (x * gap, y - half)]
+    axis.add_patch(Polygon(xy = band, closed = True, facecolor = SURFACE, edgecolor = "none", zorder = 4))
+    for offset in (1.0, gap):
+        axis.plot(
+            [x * offset, x * slant * offset],
+            [y - half, y + half],
+            color = TEXT_SECONDARY,
+            linewidth = 1.0,
+            zorder = 5,
+        )
+
+
+def bar_panel(axis, title: str, ours: tuple, others: list, unit: str, xlim: tuple, xlabel: str) -> None:
+    """对数横轴上的横向柱状图：第一行是我们（蓝色），下面是其他模型（灰色），按数量从小到大。
+
+    柱子都从横轴左端出发；每根柱子靠近起点处有一道裂口，横轴同一位置也断开，表示横轴是对数刻度、每格 10 倍。
+    柱子末端写数量和是我们的几倍。"""
+    rows = [(ours[0], ours[1], False, SERIES_OURS)] + [(name, value, partial, OTHER) for name, value, partial in sorted(others, key = lambda row: row[1])]
     positions = list(range(len(rows)))[::-1]
+    left = xlim[0]
+    mark = left * 1.9
     axis.set_facecolor(color = SURFACE)
     axis.set_xscale(value = "log")
     for position, (name, value, partial, color) in zip(positions, rows):
-        axis.scatter(
-            x = [value],
-            y = [position],
-            s = 90,
+        axis.barh(
+            y = position,
+            width = value - left,
+            left = left,
+            height = 0.62,
             color = color,
-            edgecolors = SURFACE,
-            linewidths = 1.5,
+            edgecolor = SURFACE,
+            linewidth = 1.0,
             zorder = 3,
+        )
+        break_mark(
+            axis = axis,
+            x = mark,
+            y = position,
+            half = 0.36,
         )
         ratio = value / ours[1]
         times = "" if color == SERIES_OURS else f"  (~{ratio:,.1f}\u00d7 ours)" if ratio < 10 else f"  (~{ratio:,.0f}\u00d7 ours)"
         axis.text(
-            x = value * 1.35,
+            x = value * 1.25,
             y = position,
             s = ("\u2265 " if partial else "") + amount(value = value, unit = unit) + times,
             va = "center",
             ha = "left",
             fontsize = 9,
             color = TEXT_PRIMARY,
+        )
+    for offset in (1.0, 1.13):
+        axis.plot(
+            [mark * offset, mark * 1.22 * offset],
+            [-0.025, 0.025],
+            color = TEXT_SECONDARY,
+            linewidth = 1.0,
+            transform = axis.get_xaxis_transform(),
+            clip_on = False,
+            zorder = 5,
         )
     axis.set_yticks(
         ticks = positions,
@@ -440,31 +478,32 @@ def data_figure(out: Path) -> None:
     figure, axes = plt.subplots(
         nrows = 1,
         ncols = 2,
-        figsize = (20, 6.2),
+        figsize = (20, 6.6),
         facecolor = SURFACE,
         gridspec_kw = {"width_ratios": [1.15, 1.0]},
     )
-    dot_panel(
+    bar_panel(
         axis = axes[0],
         title = "Training tokens reported",
         ours = ("Ours: #80 (all tokens, incl. self-replay)", OUR_TOKENS),
         others = TOKENS,
         unit = "tokens",
         xlim = (1e8, 3e14),
-        xlabel = "Tokens (log scale)",
+        xlabel = "Tokens (log scale: each grid step is 10\u00d7)",
     )
-    dot_panel(
+    bar_panel(
         axis = axes[1],
         title = "Audio hours reported",
         ours = ("Ours: #80 (external audio)", OUR_HOURS),
         others = HOURS,
         unit = "h",
-        xlim = (3e3, 2e9),
-        xlabel = "Hours of audio (log scale)",
+        xlim = (1e3, 2e9),
+        xlabel = "Hours of audio (log scale: each grid step is 10\u00d7)",
     )
     note = (
         "Ours: #80 stage 2 (one v2b epoch) 0.606B tokens = ASR side 0.549B (audio 0.437B, transcripts 0.102B, markers 0.010B) + self-generated replay 0.057B; "
         "stage 1 adds ~0.005B. No external SFT, no image or video data.\n"
+        "Bars start at the left edge ($10^{8}$ tokens, $10^{3}$ hours); the break mark on each bar and on the axis means the scale is logarithmic, not linear.\n"
         "Others: numbers as written in each report, summed over the stages that report them; \u2265 = some stages unreported. "
         "Token counts mix audio, text, image and video, and audio token rates differ (e.g. 6.25 Hz vs. ~13 Hz), so compare orders of magnitude only.\n"
         "Qwen3-Omni hours = supervised audio for its audio encoder; Kimi-Audio = pretraining audio; VITA-1.5 = audio alignment stage (the paper also states 110,000 h)."
@@ -473,7 +512,7 @@ def data_figure(out: Path) -> None:
         figure = figure,
         title = "Training data volume: our 2B model vs. published audio / omni models",
         note = note,
-        bottom = 0.14,
+        bottom = 0.17,
         out = out,
     )
 
