@@ -123,8 +123,9 @@ MINUTES = {
     # 时间段提问的纯文字变体：12-13 冒烟（ref，每项 8 条）每条的平均生成长度（非思考约 1,450、思考约 11,000 token），乘 608 条，
     # 按 makesense_ts 正式评测满载时约 10,000 token/s 的吞吐、约 1 分钟的载入与写到上限的尾部估计
     ("makesense_ts_json", "nothink"): 3, ("makesense_ts_json", "think"): 15,
-    # 音频加词级时间戳：暂按纯文字变体估计，冒烟后改为实测
-    ("makesense_ts_audiojson", "nothink"): 3, ("makesense_ts_audiojson", "think"): 15,
+    # 音频加词级时间戳：12-13 冒烟（#80 最后一步，每项 8 条）每条的平均生成长度（非思考约 230、思考约 8,600 token），乘 608 条；
+    # 提示与纯文字变体一样带整段 JSON，吞吐按纯文字变体正式评测的约 6,800 token/s，另加约 1 分钟的载入与写到上限的尾部
+    ("makesense_ts_audiojson", "nothink"): 3, ("makesense_ts_audiojson", "think"): 18,
 }
 METRIC = {
     "mmmu": "acc（validation）",
