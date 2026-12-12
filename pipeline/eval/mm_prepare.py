@@ -13,6 +13,10 @@ q（题目的原始字段，按评测集不同）、answer、meta（分类等）
 写出（--model-dir 为融合模型目录）；融合 processor 不接受的视频（音轨时间不连续等）对应的题目不评测，原因写进
 <准备目录>/<评测集>/arrays/failed.json。
 题目的提示与打分见 pipeline/eval/mm_bench.py。
+
+第三批：ifeval（只有文字，media 为空）、speech_ifeval（题目来自 --speech-ifeval-data，音频来自镜像的 audios.tar）、
+makesense_ts（来自 --makesense-root 与 --train-manifest，选题与时间窗口见 pipeline/eval/makesense_ts.py）。后两个的设置
+记进 done.json 的 config，与这次的选项不同时重新准备（已转换的音频沿用）。
 """
 
 from __future__ import annotations
