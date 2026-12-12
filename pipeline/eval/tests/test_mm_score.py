@@ -248,8 +248,10 @@ class PrepareTest(unittest.TestCase):
 class LocalTest(unittest.TestCase):
     def test_limits(self):
         self.assertEqual(mm_local.mm_limits(bench = mm_bench.BENCHES["mmmu"])["image"], 7)
-        self.assertEqual(mm_local.mm_limits(bench = mm_bench.BENCHES["mmau"]), {"image": 0, "video": 0, "audio": 1, "av": 0})
-        self.assertEqual(mm_local.mm_limits(bench = mm_bench.BENCHES["dailyomni"]), {"image": 0, "video": 1, "audio": 0, "av": 1})
+        # 每种模态都明确写出（没有写出的模态 vLLM 默认 999 个，会建不需要的音频塔）
+        self.assertEqual(mm_local.mm_limits(bench = mm_bench.BENCHES["mmau"]), {"image": 0, "video": 0, "audio": 1, "av": 0, "tsaudio": 0})
+        self.assertEqual(mm_local.mm_limits(bench = mm_bench.BENCHES["dailyomni"]), {"image": 0, "video": 1, "audio": 0, "av": 1, "tsaudio": 0})
+        self.assertEqual(mm_local.mm_limits(bench = mm_bench.BENCHES["mmmu"])["tsaudio"], 0)
 
     def test_seed(self):
         self.assertEqual(mm_local.request_seed(rid = "q1"), mm_local.request_seed(rid = "q1"))

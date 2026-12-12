@@ -11,6 +11,10 @@ real-makesense_emilia-<语言>-<uid>，uid 按 pipeline/realspeech/select.py 的
 时间窗口：在一个片段的词中选一段连续的词，从某个词的起点到某个词的终点，窗口长度占片段时长的比例在 [下限, 上限]
 （默认 0.3–0.6）之内。优先选不含全部词的窗口（问的这一段与整段转写不同）；没有落在范围内的窗口时（例如只有一两个词的
 片段），取比例离范围最近的窗口，记下 in_range = False。同样条件的候选中按「种子-uid」固定随机选一个，结果只由参数决定。
+
+三种输入（提问与打分见 pipeline/eval/mm_bench.py 的 MakeSenseTS）：makesense_ts 为音频加提问；makesense_ts_json 只有文字，
+用户回合为片段的词级时间戳（转写文件 tokens 字段的原样，timestamps_json）、一个空行与提问；makesense_ts_tsaudio 为带时间
+标签的音频（pipeline/eval/mm_media.py 的 timed_audio_ids）加提问。
 """
 
 from __future__ import annotations
@@ -77,6 +81,12 @@ def split_clips(uids, trained: set, seen_per_lang: int, seed: int, lang: str) ->
         rng = random.Random(x = f"{seed}-{lang}-seen")
         picked += [(uid, True) for uid in sorted(rng.sample(population = seen, k = min(seen_per_lang, len(seen))))]
     return picked
+
+
+def timestamps_json(tokens: list) -> str:
+    """词级时间戳写成提示中的 JSON 数组：转写文件 tokens 字段的原样（[{"word", "start", "end"}, …]，键的顺序与数值不变），
+    json.dumps 的默认分隔符（", "、": "），不转义非 ASCII 字符（与转写文件的写法相同）。"""
+    return json.dumps(obj = tokens, ensure_ascii = False)
 
 
 def join_words(words: list, lang: str) -> str:
