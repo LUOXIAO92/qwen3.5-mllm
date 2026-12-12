@@ -106,7 +106,7 @@ class Checker:
 
     def ask(self, text: str) -> dict:
         """返回 {"verdict": "yes" / "no" / None, "content", "prompt_tokens", "cached_tokens", "seconds", "error"}。"""
-        body = {"model": self.model, "messages": self.messages(text = text), "max_tokens": 16}
+        body = {"model": self.model, "messages": self.messages(text = text), "max_tokens": 16, "temperature": 0}
         if self.reasoning_effort is not None:
             body["reasoning_effort"] = self.reasoning_effort
         headers = {"Content-Type": "application/json", "User-Agent": "eval-client/1.0"}
