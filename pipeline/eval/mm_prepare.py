@@ -52,6 +52,10 @@ SOURCES = {
     "belebele": "facebook__2M-Belebele",
     "dailyomni": "liarliar__Daily-Omni",
     "worldsense": "honglyhly__WorldSense",
+    # 第三批（任务 #72 的补充项目）。Speech-IFEval 的题目文件不在 Hugging Face 镜像中（镜像只有音频压缩包），取自官方
+    # GitHub 仓库的 data/eval_data（--speech-ifeval-data）；makesense_ts 的数据不在评测集镜像中（--makesense-root）。
+    "ifeval": "google__IFEval",
+    "speech_ifeval": "kehanlu__Speech-IFEval",
 }
 # 2M-Belebele 中与项目语言对应的 16 种（没有马来语；阿拉伯语只有埃及方言 arz_Arab，不取）
 BELEBELE_LANGS = {
@@ -716,6 +720,191 @@ def prepare_worldsense(source: Path, out_dir: Path, raw_dir: Path, workers: int,
     return attach_av(items = items, arrays_dir = out_dir / "arrays", workers = workers, log = log, model_dir = model_dir, name = "WorldSense")
 
 
+# ---------------------------------------------------------------- 第三批：IFEval、Speech-IFEval、时间段提问
+
+
+def prepare_ifeval(source: Path, out_dir: Path, **_) -> list:
+    """IFEval（google/IFEval 的 ifeval_input_data.jsonl，541 条），只有文字。题目字段原样保留，打分用 pipeline/eval/ifeval。"""
+    items = []
+    with open(file = Path(source) / "ifeval_input_data.jsonl", encoding = "utf-8") as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            row = json.loads(s = line)
+            items.append({
+                "id": str(row["key"]),
+                "media": {},
+                "q": {key: row[key] for key in ("key", "prompt", "instruction_id_list", "kwargs")},
+                "answer": None,
+                "meta": {"instructions": len(row["instruction_id_list"])},
+            })
+    return items
+
+
+def prepare_speech_ifeval(source: Path, out_dir: Path, raw_dir: Path, workers: int, log, speech_ifeval_data: Path | None = None, **_) -> list:
+    """Speech-IFEval 的三个部分（closed_ended 933 条、creative_writing 400 条、chain_of_thought 200 条，题目来自官方仓库的
+    data/eval_data，--speech-ifeval-data）。音频从镜像的 audios.tar 中解压用到的文件、转成 16 kHz 单声道 FLAC（保留
+    <数据集>/<文件名> 的结构，扩展名换成 .flac），用完删除解压目录。三个部分轮流排列（冒烟测试的 --limit 能覆盖各部分）。"""
+    from pipeline.eval import speech_ifeval
+
+    if speech_ifeval_data is None:
+        raise ValueError("Speech-IFEval 需要 --speech-ifeval-data（官方仓库的 data/eval_data 目录）")
+    groups = []
+    for part, file_name in speech_ifeval.PARTS.items():
+        with open(file = Path(speech_ifeval_data) / file_name, encoding = "utf-8") as handle:
+            rows = [json.loads(s = line) for line in handle if line.strip()]
+        groups.append([(part, number, row) for number, row in enumerate(rows)])
+    wanted = {}
+    for group in groups:
+        for _, _, row in group:
+            relative = Path(row["audio_filepath"])
+            out_path = out_dir / "audio" / relative.with_suffix(".flac")
+            if wanted.setdefault(out_path, relative) != relative:
+                raise ValueError(f"Speech-IFEval 中 {relative} 与 {wanted[out_path]} 转换后的文件名相同")
+    missing = [relative for out_path, relative in wanted.items() if not out_path.exists()]
+    if missing:
+        raw_dir.mkdir(parents = True, exist_ok = True)
+        log(f"Speech-IFEval：从 audios.tar 解压 {len(missing)} 个音频")
+        names = {f"audios/{relative.as_posix()}" for relative in missing}
+        with tarfile.open(name = str(Path(source) / "audios.tar")) as handle:
+            members = [member for member in handle if member.isfile() and member.name in names]
+            handle.extractall(path = raw_dir, members = members, filter = "data")
+        if len(members) != len(names):
+            raise ValueError(f"audios.tar 中缺少 {len(names) - len(members)} 个音频")
+    jobs = [(str(raw_dir / "audios" / relative), out_path) for out_path, relative in wanted.items()]
+    durations = convert_many(jobs = jobs, workers = workers, log = log)
+    if raw_dir.exists():
+        shutil.rmtree(path = raw_dir)
+    items_by_part = []
+    for group in groups:
+        items = []
+        for part, number, row in group:
+            out_path = out_dir / "audio" / Path(row["audio_filepath"]).with_suffix(".flac")
+            items.append({
+                "id": f"{part}/{number:04d}",
+                "media": {"audio": {"path": str(out_path), "duration": durations.get(str(out_path))}},
+                "q": {
+                    "part": part,
+                    "instruction": row["instruction"],
+                    "textual_audio": row["textual_audio"],
+                    "instruction_id_list": list(row.get("instruction_id_list") or []),
+                    "kwargs": list(row.get("kwargs") or []),
+                    "metric": row["metric"],
+                    "label": row.get("label"),
+                    "official_id": row.get("id"),
+                    "key": row.get("key"),
+                    "audio_filepath": row["audio_filepath"],
+                },
+                "answer": row.get("label"),
+                "meta": {"part": part, "dataset": row["dataset"], "metric": row["metric"]},
+            })
+        items_by_part.append(items)
+    from pipeline.eval.makesense_ts import interleave
+
+    return interleave(groups = items_by_part)
+
+
+def prepare_makesense_ts(
+    out_dir: Path,
+    workers: int,
+    log,
+    makesense_root: Path | None = None,
+    makesense_audio_roots: list | None = None,
+    train_manifest: Path | None = None,
+    makesense_seen_per_lang: int = 0,
+    makesense_window: tuple = (0.3, 0.6),
+    makesense_seed: int = 0,
+    **_,
+) -> list:
+    """时间段提问（MakeSense 整理的 Emilia 中英日韩片段，词级时间戳；选题与时间窗口见 pipeline/eval/makesense_ts.py）。
+    默认只取 uid 不在训练清单（--train-manifest）中的片段，另可每种语言抽 --makesense-seen-per-lang 个见过的片段。音频转成
+    16 kHz 单声道 FLAC，窗口比例按转换后的时长计算。四种语言轮流排列。"""
+    from pipeline.eval import makesense_ts
+
+    if makesense_root is None or train_manifest is None:
+        raise ValueError("makesense_ts 需要 --makesense-root 与 --train-manifest")
+    low, high = makesense_window
+    roots = [Path(makesense_root)] + [Path(path) for path in (makesense_audio_roots or [])]
+    trained = makesense_ts.trained_uids(manifest = Path(train_manifest))
+    log(f"makesense_ts：训练清单中有 {', '.join(f'{lang} {len(uids)}' for lang, uids in sorted(trained.items()))} 个 MakeSense Emilia 片段")
+    groups = []
+    for code, lang in makesense_ts.LANG_CODES.items():
+        rows = makesense_ts.read_transcriptions(root = makesense_root, code = code)
+        clips = makesense_ts.split_clips(
+            uids = rows,
+            trained = trained.get(lang, set()),
+            seen_per_lang = makesense_seen_per_lang,
+            seed = makesense_seed,
+            lang = lang,
+        )
+        jobs = []
+        for uid, seen in clips:
+            audio = makesense_ts.find_audio(uid = uid, code = code, roots = roots)
+            if audio is None:
+                raise ValueError(f"makesense_ts：找不到 {code}/{uid}.wav（查找了 {', '.join(str(root) for root in roots)}）")
+            jobs.append((str(audio), out_dir / "audio" / code / f"{uid}.flac"))
+        durations = convert_many(jobs = jobs, workers = workers, log = log)
+        items = []
+        for (uid, seen), (source, out_path) in zip(clips, jobs):
+            row = rows[uid]
+            duration = durations.get(str(out_path))
+            if duration is None:
+                raise ValueError(f"makesense_ts：{source} 转换失败")
+            window = makesense_ts.pick_window(
+                tokens = row["tokens"],
+                duration = duration,
+                low = low,
+                high = high,
+                key = f"{makesense_seed}-{uid}",
+            )
+            words = [token["word"] for token in row["tokens"]]
+            items.append({
+                "id": f"{lang}/{uid}",
+                "media": {"audio": {"path": str(out_path), "duration": duration}},
+                "q": {
+                    "uid": uid,
+                    "lang": lang,
+                    "text": row["text"],
+                    "window_text": makesense_ts.join_words(words = words[window["first"]:window["last"] + 1], lang = lang),
+                    "words": len(words),
+                    **window,
+                },
+                "answer": None,
+                "meta": {"lang": lang, "seen": seen, "audio_source": source},
+            })
+        log(f"makesense_ts {lang}：{sum(not seen for _, seen in clips)} 个没有进入训练的片段，{sum(seen for _, seen in clips)} 个见过的片段")
+        groups.append(items)
+    return makesense_ts.interleave(groups = groups)
+
+
+def prep_config(name: str, options: dict | None) -> dict | None:
+    """准备结果取决于命令行选项的评测集（Speech-IFEval 的题目目录、makesense_ts 的选题与窗口设置）：要记进 done.json 的
+    设置，与已有的不同时重新准备。其余评测集为 None。"""
+    options = options or {}
+    if name == "speech_ifeval":
+        return {"speech_ifeval_data": str(options.get("speech_ifeval_data"))}
+    if name == "makesense_ts":
+        return {
+            "makesense_root": str(options.get("makesense_root")),
+            "makesense_audio_roots": [str(path) for path in options.get("makesense_audio_roots") or []],
+            "train_manifest": str(options.get("train_manifest")),
+            "seen_per_lang": int(options.get("makesense_seen_per_lang") or 0),
+            "window": list(options.get("makesense_window") or (0.3, 0.6)),
+            "seed": int(options.get("makesense_seed") or 0),
+        }
+    return None
+
+
+def done_matches(prep_dir: Path, limit: int | None, config: dict | None) -> bool:
+    """准备目录已经写完、覆盖要做的范围（limit 为 None 时要求完整准备过），并且设置与 config 相同（config 为 None 时不比较）。"""
+    if not is_done(prep_dir = prep_dir):
+        return False
+    done = json.loads(s = (Path(prep_dir) / DONE).read_text(encoding = "utf-8"))
+    if config is not None and done.get("config") != config:
+        return False
+    return done.get("limit") is None or (limit is not None and limit <= done["limit"])
+
+
 PREPARERS = {
     "mmmu": prepare_mmmu,
     "mmbench_v11": prepare_mmbench,
@@ -729,6 +918,9 @@ PREPARERS = {
     "belebele": prepare_belebele,
     "dailyomni": prepare_dailyomni,
     "worldsense": prepare_worldsense,
+    "ifeval": prepare_ifeval,
+    "speech_ifeval": prepare_speech_ifeval,
+    "makesense_ts": prepare_makesense_ts,
 }
 
 
@@ -742,26 +934,31 @@ def prepare(
     limit: int | None = None,
     force: bool = False,
     model_dir: Path = MODEL_DIR,
+    options: dict | None = None,
 ) -> Path:
-    """准备一个评测集（已有 done.json 时跳过），返回它的准备目录。"""
+    """准备一个评测集（已有 done.json 时跳过），返回它的准备目录。options 为第三批评测集的设置（见 prep_config 与 main 的
+    选项），记进 done.json，与已有的不同时重新准备（已转换的音频沿用）。"""
     out_dir = Path(prep_root) / name
-    if is_done(prep_dir = out_dir) and not force:
-        done = json.loads(s = (out_dir / DONE).read_text(encoding = "utf-8"))
-        # 完整准备过的可以用于任何 limit；只准备过一部分时，要求的范围更大就重新准备（已有的媒体文件沿用）
-        if done.get("limit") is None or (limit is not None and limit <= done["limit"]):
-            return out_dir
+    config = prep_config(name = name, options = options)
+    # 完整准备过的可以用于任何 limit；只准备过一部分时，要求的范围更大就重新准备（已有的媒体文件沿用）
+    if not force and done_matches(prep_dir = out_dir, limit = limit, config = config):
+        return out_dir
     start = time.perf_counter()
     items = PREPARERS[name](
-        source = Path(data_root) / SOURCES[name],
+        source = Path(data_root) / SOURCES[name] if name in SOURCES else None,
         out_dir = out_dir,
         raw_dir = Path(raw_root) / name,
         workers = workers,
         log = log,
         limit = limit,
         model_dir = Path(model_dir),
+        **(options or {}),
     )
     recorded = limit if name in LIMITED else None
-    write_items(out_dir = out_dir, items = items, extra = {"limit": recorded, "seconds": round(number = time.perf_counter() - start, ndigits = 1)})
+    extra = {"limit": recorded, "seconds": round(number = time.perf_counter() - start, ndigits = 1)}
+    if config is not None:
+        extra["config"] = config
+    write_items(out_dir = out_dir, items = items, extra = extra)
     log(f"{name}：{len(items)} 题，{time.perf_counter() - start:.0f} 秒，{out_dir}")
     return out_dir
 
@@ -776,6 +973,7 @@ def main(argv: list | None = None) -> int:
     parser.add_argument("--limit", default = None, type = int, help = "只准备前这么多题（冒烟测试；视频类只准备这些题用到的视频）")
     parser.add_argument("--force", action = "store_true")
     parser.add_argument("--model-dir", default = MODEL_DIR, type = Path, help = "融合模型目录（音视频混合的解码与 token 数用它的 processor）")
+    add_extra_arguments(parser = parser)
     args = parser.parse_args(args = argv)
 
     def log(message):
@@ -792,8 +990,44 @@ def main(argv: list | None = None) -> int:
             limit = args.limit,
             force = args.force,
             model_dir = args.model_dir,
+            options = extra_options(args = args),
         )
     return 0
+
+
+def add_extra_arguments(parser) -> None:
+    """第三批评测集（Speech-IFEval、makesense_ts）的选项，mm_prepare 与 mm_local 共用（默认值由 mm_local 给出）。"""
+    parser.add_argument("--speech-ifeval-data", default = None, type = Path, help = "Speech-IFEval 官方仓库的 data/eval_data 目录（题目文件）")
+    parser.add_argument("--makesense-root", default = None, type = Path, help = "MakeSense 整理的 Emilia 目录（transcription/、audio/ 按 EN、JA、KO、ZH 分目录）")
+    parser.add_argument(
+        "--makesense-audio-roots",
+        default = "",
+        help = "另外存放一部分音频的同结构目录（逗号分隔，按顺序在 --makesense-root 之后查找）",
+    )
+    parser.add_argument("--train-manifest", default = None, type = Path, help = "训练清单（makesense_ts 默认只用不在其中的片段）")
+    parser.add_argument("--makesense-seen-per-lang", default = 0, type = int, help = "makesense_ts 每种语言另抽多少个训练中见过的片段（默认 0）")
+    parser.add_argument(
+        "--makesense-window",
+        default = "0.3,0.6",
+        help = "makesense_ts 提问的时间窗口占片段时长的比例范围 \"下限,上限\"（默认 0.3,0.6）",
+    )
+    parser.add_argument("--makesense-seed", default = 0, type = int, help = "makesense_ts 选窗口与抽见过片段的种子（默认 0）")
+
+
+def extra_options(args) -> dict:
+    """命令行的第三批选项 → prepare 的 options（没有这些属性时用默认值）。"""
+    from pipeline.eval.makesense_ts import parse_window
+
+    roots = getattr(args, "makesense_audio_roots", "") or ""
+    return {
+        "speech_ifeval_data": getattr(args, "speech_ifeval_data", None),
+        "makesense_root": getattr(args, "makesense_root", None),
+        "makesense_audio_roots": [Path(path) for path in roots.split(",") if path],
+        "train_manifest": getattr(args, "train_manifest", None),
+        "makesense_seen_per_lang": int(getattr(args, "makesense_seen_per_lang", 0) or 0),
+        "makesense_window": parse_window(text = getattr(args, "makesense_window", "0.3,0.6") or "0.3,0.6"),
+        "makesense_seed": int(getattr(args, "makesense_seed", 0) or 0),
+    }
 
 
 if __name__ == "__main__":
