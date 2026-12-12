@@ -51,18 +51,15 @@ pipeline/eval/speech_ifeval（--py-ifeval），chain_of_thought 部分只在给�
 模型打分（pipeline/eval/speech_ifeval/cot_judge.py，也可以事后补判），没有判定时 IFrate 只计规则部分并注明；makesense_ts
 在本进程中按 pipeline/eval/scoring.py 打分。汇总表另有「纯文字」一张表与 Speech-IFEval 的遗忘率表。
 
-时间段提问另有两种输入（同样的片段、窗口、提问与打分，共用 makesense_ts 的准备结果）：makesense_ts_json（只有文字：词级
-时间戳的 JSON 加提问，ref 即原始 Qwen3.5-2B）与 makesense_ts_tsaudio（kind 为 tsaudio：音频写成每个音频 token 位置带时间
-标签的交错序列，vLLM 树外模型的 tsaudio 模态，见 pipeline/eval/vllm_mllm.py；核对时 transformers 一侧用融合 processor 自己的
-标签写法，见 pipeline/eval/mm_hf.py）。三者的主指标都是只答该段的比例（segment_share，越高越好），汇总表另有一张把三种
-输入放在一起的表。汇总前，主指标还是旧写法（该段错误率）的 makesense_ts 结果按 predictions.jsonl 重算汇总、改写
+时间段提问另有一种输入（同样的片段、窗口、提问与打分，共用 makesense_ts 的准备结果）：makesense_ts_json（只有文字：词级
+时间戳的 JSON 加提问，ref 即原始 Qwen3.5-2B）。两者的主指标都是只答该段的比例（segment_share，越高越好），汇总表另有一张把
+两种输入放在一起的表。汇总前，主指标还是旧写法（该段错误率）的 makesense_ts 结果按 predictions.jsonl 重算汇总、改写
 summary.json 与 summary.md（不重新生成），--summary-only 同样会做。
 
 --check K：对每个评测集取前 K 条，同一份提示与媒体分别用 vLLM（贪心、首步 logits）与 transformers（融合模型自己的
 forward / generate，pipeline/eval/mm_hf.py，贪心、首步 logits）生成，比较展开后的提示 token、首步 logits 最大的 5 个 token
-与生成结果，写 <out-root>/<模型标签>/<评测集>@<模式>/check.json。transformers 一侧：纯音频与带时间标签的音频用 --py-audio
-（有 soundfile），其余用 --py-hf（有 flash-linear-attention，长序列的线性注意力层需要它）；音视频直接读视频文件（融合
-processor 自己解码）；带时间标签的音频由融合 processor 联合音视频时的 replace_video_token（视频部分为空）写出序列。
+与生成结果，写 <out-root>/<模型标签>/<评测集>@<模式>/check.json。transformers 一侧：纯音频用 --py-audio（有 soundfile），
+其余用 --py-hf（有 flash-linear-attention，长序列的线性注意力层需要它）；音视频直接读视频文件（融合 processor 自己解码）。
 """
 
 from __future__ import annotations
@@ -122,11 +119,9 @@ MINUTES = {
     ("speech_ifeval_cascade", "nothink"): 6, ("speech_ifeval_cascade", "think"): 18,
     ("speech_ifeval", "nothink"): 6, ("speech_ifeval", "think"): 18,
     ("makesense_ts", "nothink"): 2, ("makesense_ts", "think"): 5,
-    # 时间段提问的两种变体：12-13 冒烟（各自计划的模型，每项 8 条）每条的平均生成长度（纯文字非思考约 1,450、思考约 11,000
-    # token；带时间标签的音频非思考约 270、思考约 6,600），乘 608 条，按 makesense_ts 正式评测满载时约 10,000 token/s 的吞吐、
-    # 约 1 分钟的载入与写到上限的尾部估计
+    # 时间段提问的纯文字变体：12-13 冒烟（ref，每项 8 条）每条的平均生成长度（非思考约 1,450、思考约 11,000 token），乘 608 条，
+    # 按 makesense_ts 正式评测满载时约 10,000 token/s 的吞吐、约 1 分钟的载入与写到上限的尾部估计
     ("makesense_ts_json", "nothink"): 3, ("makesense_ts_json", "think"): 15,
-    ("makesense_ts_tsaudio", "nothink"): 2, ("makesense_ts_tsaudio", "think"): 9,
 }
 METRIC = {
     "mmmu": "acc（validation）",
@@ -148,7 +143,6 @@ METRIC = {
     "speech_ifeval_cascade": "IFrate（已打分部分遵循率的平均，%）",
     "makesense_ts": "只答该段的比例（各语言平均，%，越高越好）",
     "makesense_ts_json": "只答该段的比例（各语言平均，%，越高越好）",
-    "makesense_ts_tsaudio": "只答该段的比例（各语言平均，%，越高越好）",
 }
 
 
@@ -218,8 +212,7 @@ class Prompter:
                 parts.append({"type": "image"})
             elif part["type"] in ("video", "av"):
                 parts.append({"type": "video"})
-            elif part["type"] in ("audio", "tsaudio"):
-                # 带时间标签的音频（tsaudio）在提示中同样写成一个音频标记，由 vLLM 换成带时间标签的序列
+            elif part["type"] == "audio":
                 parts.append({"type": "audio", "audio": part["path"]})
         conversation = [{"role": "user", "content": parts}]
         if system is not None:
@@ -263,10 +256,6 @@ class Prompter:
                 samples = round(float(part["duration"]) * mm_media.SAMPLING_RATE)
                 tokens = int(_get_feat_extract_output_lengths(input_lengths = samples // 160, n_window = 50))
                 length += tokens - 1
-            elif part["type"] == "tsaudio":
-                # 音频标记换成时间标签与 <|audio_pad|> 交错的序列（不含首尾的 <|audio_start|>、<|audio_end|>）
-                samples = round(float(part["duration"]) * mm_media.SAMPLING_RATE)
-                length += len(mm_media.timed_audio_ids(processor = self.processor, samples = samples)) - 1
             elif part["type"] == "av":
                 # prepare_av 记下的长度含外层 <|vision_start|>、<|vision_end|>，提示中已有这两个与一个 <|video_pad|>
                 length += part["tokens"] - 3
@@ -323,18 +312,15 @@ class GpuLock:
 
 
 def mm_limits(bench) -> dict:
-    """每条请求最多几张图、几段视频 / 音频 / 音视频 / 带时间标签的音频。av 需要视觉塔，video 至少为 1（vLLM 在 image、video
-    都为 0 时不建视觉塔）。只有文字的项目（text）与纯音频相同（载入的模型与纯音频的项目一样，请求中不带媒体）。每种模态都
-    明确写出（vLLM 对没有写出的模态默认每条 999 个，会在不需要时也建音频塔）。"""
-    limits = {"image": 0, "video": 0, "audio": 0, "av": 0, "tsaudio": 0}
+    """每条请求最多几张图、几段视频 / 音频 / 音视频。av 需要视觉塔，video 至少为 1（vLLM 在 image、video 都为 0 时不建视觉塔）。
+    只有文字的项目（text）与纯音频相同（载入的模型与纯音频的项目一样，请求中不带媒体）。"""
+    limits = {"image": 0, "video": 0, "audio": 0, "av": 0}
     if bench.kind == "image":
         limits["image"] = int(bench.limit_mm.get("image", 1))
     elif bench.kind == "video":
         limits["video"] = 1
     elif bench.kind in ("audio", "text"):
         limits["audio"] = 1
-    elif bench.kind == "tsaudio":
-        limits["tsaudio"] = 1
     else:
         limits["video"] = 1
         limits["av"] = 1
@@ -355,7 +341,6 @@ def worker_request(request: dict, index: int, prompter: Prompter, bench, max_tok
     images = [part["path"] for part in content if part["type"] == "image"]
     videos = [part for part in content if part["type"] == "video"]
     audios = [part["path"] for part in content if part["type"] == "audio"]
-    timed = [part["path"] for part in content if part["type"] == "tsaudio"]
     avs = [part["prep"] for part in content if part["type"] == "av"]
     if images:
         row["images"] = images
@@ -363,8 +348,6 @@ def worker_request(request: dict, index: int, prompter: Prompter, bench, max_tok
         row["video"] = {"frames": videos[0]["frames"], "meta": mm_media.vllm_video_metadata(meta = videos[0]["meta"])}
     if audios:
         row["audio"] = audios[0]
-    if timed:
-        row["tsaudio"] = timed[0]
     if avs:
         row["av"] = dict(avs[0])
     if check:
@@ -412,7 +395,6 @@ def run_vllm(args, model: dict, bench, requests: list, prompter: Prompter, job_d
             "video": args.max_inflight_video,
             "audio": args.max_inflight_audio,
             "av": args.max_inflight_av,
-            "tsaudio": args.max_inflight_audio,
             "text": args.max_inflight_text,
         }[bench.kind],
         "seed": SEED,
@@ -477,7 +459,6 @@ def run_hf(args, model: dict, bench, requests: list, prompter: Prompter, work_di
         images = [part["path"] for part in content if part["type"] == "image"]
         videos = [part for part in content if part["type"] == "video"]
         audios = [part["path"] for part in content if part["type"] == "audio"]
-        timed = [part["path"] for part in content if part["type"] == "tsaudio"]
         avs = [part["path"] for part in content if part["type"] == "av"]
         if images:
             media["images"] = images
@@ -485,8 +466,6 @@ def run_hf(args, model: dict, bench, requests: list, prompter: Prompter, work_di
             media["video"] = {"frames": videos[0]["frames"], "meta": videos[0]["meta"]}
         if audios:
             media["audio_paths"] = audios
-        if timed:
-            media["tsaudio_path"] = timed[0]
         if avs:
             media["av"] = avs[0]
         rows.append({
@@ -500,7 +479,7 @@ def run_hf(args, model: dict, bench, requests: list, prompter: Prompter, work_di
     out_path = work_dir / "hf-results.jsonl"
     requests_path.write_text(data = "\n".join(mm_bench.dumps(record = row) for row in rows) + "\n", encoding = "utf-8")
     out_path.unlink(missing_ok = True)
-    python = args.py_audio if bench.kind in ("audio", "tsaudio") else args.py_hf
+    python = args.py_audio if bench.kind == "audio" else args.py_hf
     command = [
         str(python), "-m", "pipeline.eval.mm_hf",
         "--model-dir", str(args.model_dir),
@@ -911,7 +890,7 @@ SPEECH_IFEVAL_ROWS = [
     ("parts.creative_writing", "（creative_writing）", "遵循率（%，官方规则判定）"),
     ("parts.chain_of_thought", "（chain_of_thought）", "遵循率（%，LLM 判定）"),
 ]
-# 时间段提问（三种输入相同）的分项：主指标为只答该段的比例，这里列其余几类的比例、按提问与窗口分开的只答该段比例，以及
+# 时间段提问（每种输入相同）的分项：主指标为只答该段的比例，这里列其余几类的比例、按提问与窗口分开的只答该段比例，以及
 # 次要指标该段错误率
 MAKESENSE_ROWS = [
     ("whole_share", "（转写整段）", "回答为整段片段转写的比例（%）"),
@@ -1036,7 +1015,7 @@ def near_wait_text(results: dict | None) -> str:
 # 汇总表分两张：识图与视频（输入不经过 projector）、语音与音视频。原版 Qwen3.5-2B 不能接收音频，ref 在两张表中是不同的
 # 模型，名称分开写清楚；标签名与目录名不变。
 VISION_KINDS = ("image", "video")
-AUDIO_KINDS = ("audio", "av", "tsaudio")
+AUDIO_KINDS = ("audio", "av")
 # 第三批的纯文字项目（IFEval、Speech-IFEval 级联参照）另成一张表，ref 为原始 Qwen3.5-2B
 TEXT_KINDS = ("text",)
 GROUP_KINDS = {"vision": VISION_KINDS, "audio": AUDIO_KINDS, "text": TEXT_KINDS}
@@ -1227,11 +1206,10 @@ def summary_table(out_root: Path, plan: list) -> tuple:
     return "\n".join(parts), data
 
 
-# 时间段提问三种输入的说明与对比表的列：(summary 中的字段, 列名)
+# 时间段提问两种输入的说明与对比表的列：(summary 中的字段, 列名)
 MAKESENSE_INPUTS = {
     "makesense_ts": "音频",
     "makesense_ts_json": "词级时间戳 JSON（只有文字）",
-    "makesense_ts_tsaudio": "音频，每个音频位置带时间标签",
 }
 MAKESENSE_COLUMNS = [
     ("score", "只答该段（主指标）"),
@@ -1243,7 +1221,7 @@ MAKESENSE_COLUMNS = [
 
 
 def makesense_table(results: dict, planned: set) -> str:
-    """时间段提问三种输入的对比表：每个（输入，模型，模式）一行（计划中有的与已有结果的），列为各类回答的比例与该段错误率。
+    """时间段提问两种输入的对比表：每个（输入，模型，模式）一行（计划中有的与已有结果的），列为各类回答的比例与该段错误率。
     模型名按输入取：只有文字的输入中 ref 为原始 Qwen3.5-2B，音频输入中为 #80 起点。没有任何时间段提问时为空。"""
     planned_labels = {key[0] for key in planned}
     keys = {key for key in set(planned) | set(results) if key[1] in mm_bench.MAKESENSE_BENCHES and key[0] in planned_labels}
@@ -1270,11 +1248,10 @@ def makesense_table(results: dict, planned: set) -> str:
                     f"| {name}：{MAKESENSE_INPUTS[name]} | {model_name(label = label, group = group)[0]} | {MODE_NAME[mode]} | " + " | ".join(cells) + " |"
                 )
     return (
-        "## 时间段提问（三种输入）\n\n"
+        "## 时间段提问（两种输入）\n\n"
         "同样的片段、时间窗口与两条提问（\"What is said between X and Y seconds?\" / \"第 X 秒到第 Y 秒之间说了什么？\"），只有输入不同："
         "makesense_ts 为音频；makesense_ts_json 只有文字，用户回合为片段的词级时间戳（MakeSense 转写的 tokens 字段原样写成 JSON）、"
-        "一个空行与提问；makesense_ts_tsaudio 为音频，提示中每个音频 token 位置前带时间标签 \"<t seconds>\"（与融合 processor 联合"
-        "音视频时的写法相同，没有视频帧）。每条回答按与窗口内文字、与整段转写的字符错误率（基础规范化、去掉空白后按字符）归为三类："
+        "一个空行与提问。每条回答按与窗口内文字、与整段转写的字符错误率（基础规范化、去掉空白后按字符）归为三类："
         "只答该段（与窗口内文字的错误率低于 0.3，且不高于与整段转写的错误率）、转写整段（与整段转写的错误率低于 0.3，且低于与"
         "窗口内文字的错误率）、"
         "其他（含空回答）。主指标为只答该段的比例（%，越高越好）；比例都是各语言（中、英、日、韩）的比例取平均。该段错误率为回答对"

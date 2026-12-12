@@ -1,11 +1,11 @@
 """多模态评测（任务 #72）的各评测集：提示、生成设置、打分与汇总。题目与媒体文件由 pipeline/eval/mm_prepare.py 准备。
 
 每个评测集给出：
-- kind：image / video / audio / av / tsaudio / text（决定推理路径，见 mm_local.py；tsaudio 为带时间标签的纯音频，text 只有文字）；
+- kind：image / video / audio / av / text（决定推理路径，见 mm_local.py；text 只有文字）；
 - thinking、sampling：由模式决定（variant(name, mode)，模式为 nothink 或 think，即 chat template 的 enable_thinking），
   采样都取自 Qwen3.5-2B 模型卡（见 SAMPLING 前的说明），每题一个固定种子；
 - max_tokens：每题最多生成的 token 数（统一用模型卡建议的 81,920，见 BENCHES 前的说明）；
-- requests(items)：每题的请求（content 为用户消息的内容列表：text / image / video / audio / av / tsaudio），MMBench 每题展开成
+- requests(items)：每题的请求（content 为用户消息的内容列表：text / image / video / audio / av），MMBench 每题展开成
   数据集自带的几个选项轮换版本（CircularEval）；
 - score(request, text)：一条请求的判定；summarize(records)：汇总（score 为主指标，百分数）。
 
@@ -46,8 +46,6 @@ MODE_SAMPLING = {
     "video": {"nothink": "card_nothink", "think": "card_think_video"},
     "audio": {"nothink": "card_text_nothink", "think": "card_text_think"},
     "av": {"nothink": "card_text_nothink", "think": "card_text_think"},
-    # 带时间标签的纯音频（第三批的时间段提问 makesense_ts_tsaudio）：与音频相同
-    "tsaudio": {"nothink": "card_text_nothink", "think": "card_text_think"},
     # 纯文字（第三批的 IFEval、Speech-IFEval 级联参照与时间段提问 makesense_ts_json）：模型卡「文本任务」的设置
     "text": {"nothink": "card_text_nothink", "think": "card_text_think"},
 }
@@ -84,12 +82,6 @@ def image_parts(item: dict) -> list:
 
 def audio_part(item: dict) -> dict:
     return {"type": "audio", **item["media"]["audio"]}
-
-
-def timed_audio_part(item: dict) -> dict:
-    """带时间标签的纯音频：音频文件与 audio_part 相同，提示中的音频写成每个音频 token 位置带 "<{t:.1f} seconds>" 的交错序列
-    （mm_media.timed_audio_ids）。"""
-    return {"type": "tsaudio", **item["media"]["audio"]}
 
 
 def av_part(item: dict) -> dict:
@@ -615,9 +607,8 @@ def percent(value):
 
 class MakeSenseTS(Bench):
     """时间段提问（MakeSense 整理的 Emilia 中英日韩片段，词级时间戳；选题与窗口见 pipeline/eval/makesense_ts.py）。每个片段
-    问两条：用户回合为音频与 "What is said between X and Y seconds?" / "第 X 秒到第 Y 秒之间说了什么？"。另有两种输入的
-    变体（同样的片段、窗口与两条提问，打分相同）：makesense_ts_json 把音频换成词级时间戳的 JSON（只有文字），
-    makesense_ts_tsaudio 的音频带时间标签。
+    问两条：用户回合为音频与 "What is said between X and Y seconds?" / "第 X 秒到第 Y 秒之间说了什么？"。另有一种输入的
+    变体（同样的片段、窗口与两条提问，打分相同）：makesense_ts_json 把音频换成词级时间戳的 JSON（只有文字）。
 
     打分（与 instruct_probe 的 timestamps 相同）：按 instruct_probe 的规则把每条回答归为 segment（问的这一段：与窗口内文字的
     字符错误率低于 0.3，且不高于与整段转写的字符错误率）、whole（整段片段的转写：与整段转写的字符错误率低于 0.3，且低于与
@@ -755,16 +746,6 @@ class MakeSenseTSJson(MakeSenseTS):
         return [text_part(text = timestamps_json(tokens = tokens) + "\n\n" + question)]
 
 
-class MakeSenseTSTimedAudio(MakeSenseTS):
-    """时间段提问的带时间标签音频变体：音频文件与 makesense_ts 相同，提示中的音频写成融合 processor 联合音视频时的交错写法、
-    只是没有视频帧：<|audio_start|>，每个音频 token 位置前写它的时间标签 "<{t:.1f} seconds>"（与前一个位置相同时共用），再写
-    <|audio_pad|>，最后 <|audio_end|>（mm_media.timed_audio_ids；秒数来自融合模型目录的 get_audio_token_timestamps）。
-    选题、窗口、提问与打分都与 makesense_ts 相同。"""
-
-    def content_for(self, item, question):
-        return [timed_audio_part(item = item), text_part(text = question)]
-
-
 # 生成上限（max_tokens）：所有评测集统一用 Qwen3.5-2B 模型卡对复杂基准建议的最大输出长度 81,920（"For benchmarking on
 # highly complex problems, such as those found in math and programming competitions, we suggest setting the max output
 # length to 81,920 tokens."）。各评测集官方脚本中的上限是按 2023–2024 年没有长链思考的模型定的，不再沿用（用户
@@ -787,7 +768,7 @@ class MakeSenseTSTimedAudio(MakeSenseTS):
 # 第三批（2026-12-12，同样统一用 81,920）：
 # - IFEval：google-research instruction_following_eval 只有打分，没有生成设置（本项目 text_bench 用过贪心、1,280）。
 # - Speech-IFEval：kehanlu/Speech-IFEval（e2e9c14）examples/ 的两个示例都是贪心（do_sample=False）、max_new_tokens=2048。
-# - makesense_ts（与它的两种输入变体 makesense_ts_json、makesense_ts_tsaudio）：本项目的时间段提问，没有官方设置。
+# - makesense_ts（与它的输入变体 makesense_ts_json）：本项目的时间段提问，没有官方设置。
 CARD_MAX_TOKENS = 81920
 CARD_SOURCE = "模型卡建议"
 BENCHES = {
@@ -851,19 +832,13 @@ BENCHES = {
         max_tokens = CARD_MAX_TOKENS,
         max_tokens_source = CARD_SOURCE,
     ),
-    "makesense_ts_tsaudio": MakeSenseTSTimedAudio(
-        name = "makesense_ts_tsaudio",
-        kind = "tsaudio",
-        max_tokens = CARD_MAX_TOKENS,
-        max_tokens_source = CARD_SOURCE,
-    ),
 }
 # 第三批的评测集（第二轮的计划表 mm_plan.json 中没有）
-EXTRA_BENCHES = ("ifeval", "speech_ifeval_cascade", "speech_ifeval", "makesense_ts", "makesense_ts_json", "makesense_ts_tsaudio")
-# 时间段提问的三种输入（同一份准备结果、同样的提问与打分）
-MAKESENSE_BENCHES = ("makesense_ts", "makesense_ts_json", "makesense_ts_tsaudio")
+EXTRA_BENCHES = ("ifeval", "speech_ifeval_cascade", "speech_ifeval", "makesense_ts", "makesense_ts_json")
+# 时间段提问的两种输入（同一份准备结果、同样的提问与打分）
+MAKESENSE_BENCHES = ("makesense_ts", "makesense_ts_json")
 # 评测集名称与准备目录（mm_prepare）的对应：VoiceBench 的三个子集共用一个准备目录，Video-MME 两种模式共用一个，
-# Speech-IFEval 的语音输入与级联参照共用一个，时间段提问的三种输入共用一个
+# Speech-IFEval 的语音输入与级联参照共用一个，时间段提问的两种输入共用一个
 PREP_NAME = {
     "mmbench": "mmbench_v11",
     "vb_openbookqa": "voicebench",
@@ -871,7 +846,6 @@ PREP_NAME = {
     "vb_ifeval": "voicebench",
     "speech_ifeval_cascade": "speech_ifeval",
     "makesense_ts_json": "makesense_ts",
-    "makesense_ts_tsaudio": "makesense_ts",
 }
 # 执行与汇总的顺序：识图四项，语音中较快的几项，Video-MME 与 Belebele，最后音视频两项（每做完一个评测集就能比较）；
 # 第三批排在最后（级联参照在语音输入之前，做完语音输入就能算遗忘率）
@@ -880,7 +854,7 @@ DEFAULT_ORDER = (
     "mmau", "mmar", "mmsu", "vb_openbookqa", "vb_mmsu", "vb_ifeval",
     "videomme", "belebele",
     "dailyomni", "worldsense",
-    "ifeval", "speech_ifeval_cascade", "speech_ifeval", "makesense_ts", "makesense_ts_json", "makesense_ts_tsaudio",
+    "ifeval", "speech_ifeval_cascade", "speech_ifeval", "makesense_ts", "makesense_ts_json",
 )
 
 
