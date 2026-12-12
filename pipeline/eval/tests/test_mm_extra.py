@@ -14,7 +14,7 @@
   该段错误率）只放在 old_strict_rule 中，数值不变；预测中记下边界容差规则的判定；每种输入打分相同。
 - BoundaryRuleTest：边界容差规则：比较单位（NFKC、小写、去掉标点符号与数字，英语按词、中日韩按字）、半全局对齐的编辑距离
   （与逐格计算相同）与「答出」的阈值、按提问时间与容差分出必须答出的词、边界词与两侧不能答出的词（跨过 X、Y 的词，长度为 0
-  的词，没有必须答出的词时退回窗口，容差变大时的变化）、三类判定（一侧不到 3 个单位时不检查、空回答与翻译算没答出）、
+  的词，没有必须找到的词时退回窗口，容差变大时的变化）、三类判定（一侧不到 3 个单位时不检查、空回答与翻译算没找到）、
   词级时间戳超出音频长度的片段不计分、主指标与各分项的比例。
 - WindowTest：时间窗口从词的起点到词的终点、比例在范围内、不含全部词优先、结果只由种子决定；只有一个词时记下超出范围；
   长度为 0 的词不单独成窗；窗口比例的命令行写法。
@@ -614,7 +614,7 @@ class BoundaryRuleTest(unittest.TestCase):
         self.assertEqual(outcome(text = "six seven eight nine ten hotel india juliet kilo lima"), "leak")
         # 只带出一侧的两个词（编辑距离 3 / 5）不算
         self.assertEqual(outcome(text = "foxtrot golf six seven eight"), "ok")
-        # 漏掉必须答出的词（1 / 3 不低于 0.3）、空回答、翻译都算没答出
+        # 漏掉必须找到的词（1 / 3 不低于 0.3）、空回答、翻译都算没找到
         self.assertEqual(outcome(text = "six eight"), "miss")
         self.assertEqual(outcome(text = " \n "), "miss")
         self.assertEqual(outcome(text = "六七八"), "miss")
@@ -661,7 +661,7 @@ class BoundaryRuleTest(unittest.TestCase):
         self.assertFalse(makesense_ts.overflows(q = q, duration = 7.2))
 
     def test_main_score(self):
-        """主指标为窗口不含全部词、计分的题中只答出该段的比例；三类的比例按条数合计；不计分的片段单独计数。"""
+        """主指标为找到该段的比例（窗口正常、计分的题）；三类的比例按条数合计；不计分的片段单独计数。"""
         bench = mm_bench.BENCHES["makesense_ts"]
 
         def item(uid, lang = "en", duration = 7.2, proper = True, seen = False, tokens = None):
@@ -696,7 +696,7 @@ class BoundaryRuleTest(unittest.TestCase):
         # d 的词级时间戳超出音频长度（7.0 > 6.0 + 0.5），两条回答不计分
         self.assertEqual(summary["excluded"], {"clips": 1, "answers": 2, "item_ids": ["en/d"]})
         self.assertEqual((summary["n"], summary["scored"], summary["clips"]), (8, 6, 4))
-        # 主指标：a、b 的 4 条中只答出该段 2 条（a 的中文提问带出右侧，b 的中文提问为空）→ 50%
+        # 主指标：a、b 的 4 条中找到该段 2 条（a 的中文提问带出右侧，b 的中文提问为空）→ 50%
         self.assertEqual(summary["score"], 50.0)
         self.assertEqual(summary["score_n"], 4)
         self.assertEqual(summary["score_metric"], "ok_share_proper")
@@ -1016,16 +1016,20 @@ class SummaryTest(unittest.TestCase):
             # 没有打分的 chain_of_thought 不列分项
             self.assertNotIn("chain_of_thought） |", table)
             audio = table.split("## 语音与音视频")[1].split("## 纯文字")[0]
-            # 主指标为边界容差规则下只答出该段的比例；分项为三类的比例、按提问与训练清单分开的主指标、旧的严格规则
-            metric = "只答出该段的比例（边界容差规则；窗口不含全部词的题，%，越高越好）"
+            # 主指标为边界容差规则下找到该段的比例（窗口正常的题）；分项为三类的比例、按提问与训练清单分开的主指标、旧的严格规则
+            metric = "找到该段的比例（窗口正常的题）（边界容差规则，%，越高越好）"
             self.assertIn(f"| makesense_ts | 思考 | {metric} | — | 40.0 |", audio)
-            self.assertIn("| makesense_ts（全部计分的题：只答出该段） | 思考 | 只答出该段的比例（%） | — | 45.0 |", audio)
-            self.assertIn("| makesense_ts（全部计分的题：多答窗口外） | 思考 | 答出该段、也答出窗口外紧邻的词的比例（%） | — | 25.0 |", audio)
-            self.assertIn("| makesense_ts（全部计分的题：没答出该段） | 思考 | 没答出该段的比例（%，含空回答） | — | 30.0 |", audio)
-            self.assertIn("| makesense_ts（英文提问） | 思考 | 只答出该段的比例（窗口不含全部词的题，%） | — | 44.0 |", audio)
-            self.assertIn("| makesense_ts（不在训练清单中的片段） | 思考 | 只答出该段的比例（窗口不含全部词的题，%） | — | 41.0 |", audio)
+            self.assertIn("| makesense_ts（全部计分的题：找到该段） | 思考 | 找到该段的比例（%） | — | 45.0 |", audio)
+            self.assertIn("| makesense_ts（全部计分的题：带出窗口外内容） | 思考 | 找到该段、也找到窗口外紧挨的词的比例（%） | — | 25.0 |", audio)
+            self.assertIn("| makesense_ts（全部计分的题：没找到该段） | 思考 | 没找到该段的比例（%，含空回答） | — | 30.0 |", audio)
+            self.assertIn("| makesense_ts（英文提问） | 思考 | 找到该段的比例（窗口正常的题）（%） | — | 44.0 |", audio)
+            self.assertIn("| makesense_ts（不在训练清单中的片段） | 思考 | 找到该段的比例（窗口正常的题）（%） | — | 41.0 |", audio)
             self.assertIn("| makesense_ts（旧的严格规则：只答该段） | 思考 |", audio)
-            self.assertIn("| makesense_ts（旧的严格规则：该段错误率） | 思考 | 回答对窗口内文字的 WER / CER（各语言平均，%，越低越好） | — | 61.5 |", audio)
+            self.assertIn("| makesense_ts（旧的严格规则：该段错误率） | 思考 | 旧的严格规则：回答对窗口内文字的 WER / CER（各语言平均，%，越低越好） | — | 61.5 |", audio)
+            self.assertIn("| makesense_ts（旧的严格规则：只答该段） | 思考 | 旧的严格规则下只答该段的比例：", audio)
+            # 边界容差规则的旧写法不再出现（旧的严格规则的「只答该段」照旧）
+            for old in ("只答出该段", "多答窗口外", "没答出该段", "窗口不含全部词的题"):
+                self.assertNotIn(old, table)
             # 音频加时间戳只计划了 #80 最后一步
             self.assertIn(f"| makesense_ts_audiojson | 非思考 | {metric} | 不评测 | 0.5 |", audio)
             # 带参考答案的也只计划了 #80 最后一步，还没有结果
@@ -1036,7 +1040,12 @@ class SummaryTest(unittest.TestCase):
             compare = table.split("## 时间段提问（四种输入）")[1]
             self.assertIn("τ = 0.15 秒", compare)
             self.assertIn("词级时间戳超出音频长度 0.5 秒以上的片段不计分，这些结果中有 3 个片段、6 条回答。", compare)
-            header = "| 模型与输入 | 评测集 | 模式 | 主指标：只答出该段（窗口不含全部词的题，%） | 只答出该段（全部计分的题，%） | 多答窗口外（全部计分的题，%） | 没答出该段（全部计分的题，%） |"
+            self.assertIn("回答里能找到该段原文、且找不到窗口外紧挨的词即算找到；分析、解释等其他文字不计入判断。", compare)
+            self.assertIn("主指标为找到该段的比例（窗口正常的题），窗口正常指窗口不含片段的全部词", compare)
+            header = (
+                "| 模型与输入 | 评测集 | 模式 | 主指标：找到该段的比例（窗口正常的题）（%） | 找到该段（全部计分的题，%） | "
+                "带出窗口外内容（全部计分的题，%） | 没找到该段（全部计分的题，%） |"
+            )
             self.assertIn(header, compare)
             rows = [line for line in compare.splitlines() if line.startswith("| ") and line != header and not line.startswith("| ---")]
             self.assertEqual([row.split(" | ")[0] + " | " + row.split(" | ")[2] for row in rows], [
@@ -1147,7 +1156,7 @@ class SummaryTest(unittest.TestCase):
             for key, value in expected.items():
                 self.assertEqual(saved[key], value, msg = key)
             self.assertEqual(saved["excluded"]["answers"], 2)
-            # 两个计分片段都是正常窗口：英文提问 2 条只答出该段；中文提问 three four 漏了 two、另一条为空 → 50%
+            # 两个计分片段都是正常窗口：英文提问 2 条找到该段；中文提问 three four 漏了 two、另一条为空 → 50%
             self.assertEqual(saved["score"], 50.0)
             self.assertEqual(saved["score_metric"], "ok_share_proper")
             self.assertEqual(saved["score_rule"]["version"], makesense_ts.SCORE_RULE_VERSION)
@@ -1169,7 +1178,7 @@ class SummaryTest(unittest.TestCase):
             self.assertEqual((dirs["nothink"] / "predictions.jsonl").read_text(encoding = "utf-8"), predictions_text)
             self.assertEqual((other / "summary.json").read_text(encoding = "utf-8"), before)
             table = (out / "summary.md").read_text(encoding = "utf-8")
-            self.assertIn("| makesense_ts | 非思考 | 只答出该段的比例（边界容差规则；窗口不含全部词的题，%，越高越好） | 50.0 |", table)
+            self.assertIn("| makesense_ts | 非思考 | 找到该段的比例（窗口正常的题）（边界容差规则，%，越高越好） | 50.0 |", table)
             saved_batch = json.loads(s = (out / "summary.json").read_text(encoding = "utf-8"))
             self.assertEqual(saved_batch["makesense_score_rule"]["tau"], 0.15)
             self.assertEqual(saved_batch["makesense_score_rule"]["score_metric"], "ok_share_proper")

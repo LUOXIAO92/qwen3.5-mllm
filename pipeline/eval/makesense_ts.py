@@ -18,9 +18,10 @@ real-makesense_emilia-<语言>-<uid>，uid 按 pipeline/realspeech/select.py 的
 参考答案（窗口内的文字）。
 
 打分（边界容差规则，用户 2026-12-13 确定，见 judge）：提问中的时间 X、Y 是窗口起止取一位小数，与时间戳有取整误差，所以
-离 X、Y 不到容差 τ（0.15 秒）的词答不答都可以。回答要答出完全落在 (X + τ, Y − τ) 内的词，不能答出窗口两侧紧邻的词，
-都按原文比较（改写或翻译不算答出）。每条回答归为 ok（只答出该段）、leak（答出该段，也答出了窗口外紧邻的词）或 miss
-（没答出该段）。词级时间戳超出音频长度 0.5 秒以上的片段不计分（excluded）。
+离 X、Y 不到容差 τ（0.15 秒）的词找不找得到都可以。回答里要能找到完全落在 (X + τ, Y − τ) 内的词，找不到窗口两侧紧挨的
+词，都按原文比较（改写或翻译不算找到）。回答里能找到该段原文、且找不到窗口外紧挨的词即算找到；分析、解释等其他文字不计入
+判断。每条回答归为 ok（找到该段）、leak（带出窗口外内容：找到该段，也找到了窗口外紧挨的词）或 miss（没找到该段）。词级
+时间戳超出音频长度 0.5 秒以上的片段不计分（excluded）。
 """
 
 from __future__ import annotations
@@ -40,9 +41,9 @@ DEFAULT_WINDOW = (0.3, 0.6)
 
 # 边界容差规则（用户 2026-12-13 确定）的设置；改动规则时提高 SCORE_RULE_VERSION，mm_local 汇总时会按预测重新打分
 SCORE_RULE_VERSION = 1
-# 容差 τ（秒）：提问时间取一位小数，离 X、Y 不到 τ 的词算边界词，答不答都可以
+# 容差 τ（秒）：提问时间取一位小数，离 X、Y 不到 τ 的词算边界词，找不找得到都可以
 BOUNDARY_TOLERANCE = 0.15
-# 「答出」一段词：半全局对齐的编辑距离 / 这段词的单位数低于它
+# 回答里「找到」一段词：半全局对齐的编辑距离 / 这段词的单位数低于它
 CONTAIN_THRESHOLD = 0.3
 # 窗口每一侧检查离窗口最近的几个词；这些词合起来至少有几个单位（字或词）时才检查这一侧
 FORBIDDEN_WORDS = 5
@@ -217,8 +218,8 @@ def semiglobal_distance(reference: list, hypothesis: list) -> int:
 
 
 def contains(reference: list, hypothesis: list, threshold: float = CONTAIN_THRESHOLD) -> bool:
-    """回答（单位列表）是否答出了 reference 这段词：半全局对齐的编辑距离 / reference 的单位数低于 threshold。reference 为空时
-    算答出。"""
+    """回答（单位列表）里是否找到了 reference 这段词：半全局对齐的编辑距离 / reference 的单位数低于 threshold。reference
+    为空时算找到。"""
     if not reference:
         return True
     return semiglobal_distance(reference = reference, hypothesis = hypothesis) / len(reference) < threshold
@@ -227,11 +228,11 @@ def contains(reference: list, hypothesis: list, threshold: float = CONTAIN_THRES
 def select_words(q: dict, tau: float = BOUNDARY_TOLERANCE, side_words: int = FORBIDDEN_WORDS) -> dict:
     """按提问时间把片段的词分组，返回词的序号（tokens 中的位置）。X、Y 为提问中显示的时间（窗口起止取一位小数）。
 
-    - required：必须答出的词，时间区间完全落在 (X + τ, Y − τ) 内（start > X + τ 且 end < Y − τ）；没有这样的词时取窗口的
-      全部词（first 到 last），required_fallback 为 True；
-    - boundary：边界词，时间区间与 [X − τ, X + τ] 或 [Y − τ, Y + τ] 相交（答不答都可以，不检查）；
-    - before、after：不能答出的词，窗口两侧完全在 [X − τ, Y + τ] 之外、又不是边界词的词中离窗口最近的各 side_words 个
-      （before 为 end < X − τ 的最后几个，after 为 start > Y + τ 的最前几个）。"""
+    - required：该段中必须找到的词，时间区间完全落在 (X + τ, Y − τ) 内（start > X + τ 且 end < Y − τ）；没有这样的词时取
+      窗口的全部词（first 到 last），required_fallback 为 True；
+    - boundary：边界词，时间区间与 [X − τ, X + τ] 或 [Y − τ, Y + τ] 相交（找不找得到都可以，不检查）；
+    - before、after：窗口外紧挨的词（回答里不能找到），窗口两侧完全在 [X − τ, Y + τ] 之外、又不是边界词的词中离窗口最近的
+      各 side_words 个（before 为 end < X − τ 的最后几个，after 为 start > Y + τ 的最前几个）。"""
     tokens = q["tokens"]
     x = round(number = float(q["start"]), ndigits = 1)
     y = round(number = float(q["end"]), ndigits = 1)
@@ -260,12 +261,14 @@ def select_words(q: dict, tau: float = BOUNDARY_TOLERANCE, side_words: int = FOR
 def judge(q: dict, lang: str, hypothesis: str, tau: float = BOUNDARY_TOLERANCE) -> dict:
     """一条回答按边界容差规则的判定（q 为准备的题目，含词级时间戳 tokens）。outcome：
 
-    - miss：回答为空，或没答出必须答出的词；
-    - leak：答出了必须答出的词，也答出了某一侧不能答出的词（leak_side 记下是哪一侧）；
-    - ok：其余，即只答出该段。
+    - miss（没找到该段）：回答为空，或回答里找不到必须找到的词；
+    - leak（带出窗口外内容）：找到了必须找到的词，也找到了某一侧窗口外紧挨的词（leak_side 记下是哪一侧）；
+    - ok（找到该段）：其余。
 
-    一侧不能答出的词合起来不到 MIN_SIDE_UNITS 个单位时不检查这一侧；checked_sides 为检查了的一侧。都按原文比较，
-    改写或翻译不算答出。"""
+    回答里能找到该段原文、且找不到窗口外紧挨的词即算找到；分析、解释等其他文字不计入判断。
+
+    一侧窗口外紧挨的词合起来不到 MIN_SIDE_UNITS 个单位时不检查这一侧；checked_sides 为检查了的一侧。都按原文比较，
+    改写或翻译不算找到。"""
     words = select_words(q = q, tau = tau)
     tokens = q["tokens"]
 

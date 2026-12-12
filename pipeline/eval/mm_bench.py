@@ -612,11 +612,12 @@ class MakeSenseTS(Bench):
     makesense_ts_audiojson 在音频之后加上同样的词级时间戳 JSON，makesense_ts_audiojson_answer 在 makesense_ts_audiojson
     的文字之后再给出参考答案（窗口内的文字）。
 
-    打分用边界容差规则（用户 2026-12-13 确定，pipeline/eval/makesense_ts.py 的 judge）：每条回答归为 ok（只答出该段）、
-    leak（答出该段，也答出了窗口外紧邻的词）或 miss（没答出该段，含空回答），记在预测的 boundary_rule 中。词级时间戳超出
-    音频长度 0.5 秒以上的片段不计分（excluded）。主指标 score 为窗口不含全部词（proper）、计分的题中 ok 的比例（ok_share_proper，
-    按条数合计，%，越高越好）；另列全部计分的题中三类的比例，以及按语言、提问、是否在训练清单中分开的比例（每组都另附
-    proper 的比例）。summary.json 的 score_rule 记下规则的版本与设置。
+    打分用边界容差规则（用户 2026-12-13 确定，pipeline/eval/makesense_ts.py 的 judge）：每条回答归为 ok（找到该段）、
+    leak（带出窗口外内容：找到该段，也找到了窗口外紧挨的词）或 miss（没找到该段，含空回答），记在预测的 boundary_rule 中。
+    回答里能找到该段原文、且找不到窗口外紧挨的词即算找到；分析、解释等其他文字不计入判断。词级时间戳超出音频长度 0.5 秒
+    以上的片段不计分（excluded）。主指标 score 为找到该段的比例（窗口正常的题）：窗口正常（proper，窗口不含片段的全部词）、
+    计分的题中 ok 的比例（ok_share_proper，按条数合计，%，越高越好）；另列全部计分的题中三类的比例，以及按语言、提问、是否
+    在训练清单中分开的比例（每组都另附 proper 的比例）。summary.json 的 score_rule 记下规则的版本与设置。
 
     旧的严格规则（instruct_probe 的 timestamps，改用边界容差规则之前的主指标）放在 old_strict_rule 中作为参考：按与窗口内
     文字、与整段转写的字符错误率（基础规范化、去掉空白后按字符）把回答归为 segment（与窗口内文字的错误率低于 0.3，且不高于
@@ -625,8 +626,8 @@ class MakeSenseTS(Bench):
     WER / CER（pipeline/eval/scoring.py，英语 WER，其余 CER；基础规范化的语料级错误率在各语言上的平均，%，越低越好）。
     旧规则的各项包含不计分的片段，与改用新规则之前的数值相同。"""
 
-    # 主指标：summary.json 中 score 取窗口不含全部词的题中 ok 的比例（score_metric 记下它；mm_local 汇总时，主指标或规则版本
-    # 不是现在的写法的结果按预测重新打分）
+    # 主指标：summary.json 中 score 取找到该段的比例（窗口正常的题中 ok 的比例；score_metric 记下它；mm_local 汇总时，主指标
+    # 或规则版本不是现在的写法的结果按预测重新打分）
     SCORE_METRIC = "ok_share_proper"
     OUTCOMES = ("ok", "leak", "miss")
     # 改用边界容差规则之前 summarize 写出的字段：重算汇总时先从 summary.json 中去掉，再写入新的汇总
@@ -676,7 +677,7 @@ class MakeSenseTS(Bench):
     @staticmethod
     def boundary_fields(item: dict, text: str) -> dict:
         """一条回答按边界容差规则的判定（makesense_ts.judge）：规则版本、outcome（ok / leak / miss）、leak_side、检查了的一侧、
-        必须答出的词是否退回窗口的全部词，以及片段是否不计分（excluded：词级时间戳超出音频长度）。"""
+        必须找到的词是否退回窗口的全部词，以及片段是否不计分（excluded：词级时间戳超出音频长度）。"""
         from pipeline.eval import makesense_ts
 
         q = item["q"]
@@ -699,7 +700,7 @@ class MakeSenseTS(Bench):
 
     @classmethod
     def rule_block(cls, records: list) -> dict:
-        """一组计分的回答：全部的比例，另附窗口不含全部词的题（proper）的比例。"""
+        """一组计分的回答：全部的比例，另附窗口正常的题（proper，窗口不含片段的全部词）的比例。"""
         block = cls.shares(records = records)
         block["proper"] = cls.shares(records = [record for record in records if record["window"]["proper"]])
         return block
