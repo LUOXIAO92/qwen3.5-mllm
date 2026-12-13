@@ -312,6 +312,8 @@ flock <工作目录>/gpu.lock python -m pipeline.opd.train \
     --gradient-checkpointing --offload-optimizer
 ```
 
+零外部标注的五类自回放造题与质检流水线位于 `pipeline/opd/selfplay/`：先由 `prepare_pools` 与 `stem_meta` 在 CPU 上抽样并预处理文本/STEM、语音、零泄漏开源裸图与纯视觉视频、有声视频音画联合、10 语种时间段定位五类各 50 条原始素材，再依次通过 `generate_questions` 与 `sample_answers` 调用原始参考模型生成题干并在 `nothink` 与 `think` 双模式下采样 `81,920` 上限特权教师回答（外部重复判定服务地址、密钥环境变量名、模型名与推理强度均经命令行参数传入）。最终由 `qc_dashboard` 汇总五类有效造题率、5-gram 近似重复率、防穿帮命中率、思考闭合率、三路循环触发率与 `makesense_ts` 时间段定位命中率，并输出带缩略图、时间轴窗口高亮与双模式折叠预览的单文件离线 HTML 质检看板。
+
 ## 11. 强制打轴与时间段窗口验证（#81）
 
 为生成全模态在线蒸馏（OPD）所需的外部词级时间轴验证集与时间段问答基准，流水线在 `pipeline/asr/` 提供了统一的音频/视频读入、强制打轴封装、选窗判分与跨分词对比工具。通用读入逻辑位于 `pipeline/asr/audio_io.py`，按 `offset_s` 与 `duration_s` 在内存中截取 16 kHz 单声道波形（视频音轨通过 `torchcodec.decoders.AudioDecoder` 解码），同时清理标点符号并保留泰语、阿拉伯语组合音标与英文撇号，供打轴与转写模块共用。

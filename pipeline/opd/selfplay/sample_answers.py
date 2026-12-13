@@ -102,6 +102,7 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
     parser.add_argument("--llm-base-url", default = None, help = "外部重复判定服务 OpenAI 兼容 URL")
     parser.add_argument("--llm-api-key-env", default = None, help = "外部重复判定 API Key 环境变量名")
     parser.add_argument("--llm-model", default = None, help = "外部重复判定模型名称")
+    parser.add_argument("--llm-reasoning-effort", default = None, help = "外部重复判定可选推理强度")
     parser.add_argument("--llm-prompt-version", type = int, default = None)
     parser.add_argument("--dry-run", action = "store_true", help = "仅在 CPU 上验证 500 条双模式请求展开与采样配置")
     return parser.parse_args(args = argv)
@@ -154,6 +155,7 @@ def run_sample_answers(args: argparse.Namespace) -> dict:
             "base_url": args.llm_base_url,
             "model": args.llm_model,
             "api_key": api_key,
+            "reasoning_effort": args.llm_reasoning_effort,
             "workers": 8,
             **({"prompt_version": args.llm_prompt_version} if args.llm_prompt_version is not None else {}),
         }
