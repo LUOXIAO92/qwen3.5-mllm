@@ -116,6 +116,97 @@ class PreparePoolsTest(unittest.TestCase):
             )
         )
 
+    def test_scan_replay_rows_filters_fragments_and_script_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "samples.jsonl"
+            rows = [
+                # 短碎片段 (< 20 字符)
+                {"sample_id": "r1", "keep": True, "lang": "th", "user_lang": "th", "user_text": "ขยาย"},
+                # 含思考标签
+                {
+                    "sample_id": "r2",
+                    "keep": True,
+                    "lang": "en",
+                    "user_lang": "en",
+                    "user_text": "Consider<think>reasoning here</think> this question carefully.",
+                },
+                # user_lang 与 lang 不一致
+                {
+                    "sample_id": "r3",
+                    "keep": True,
+                    "lang": "fil",
+                    "user_lang": "ps",
+                    "user_text": "Assertion: ټيغه (teige) example phrase.",
+                },
+                # 非法混入阿拉伯字符到 fil
+                {
+                    "sample_id": "r4",
+                    "keep": True,
+                    "lang": "fil",
+                    "user_lang": "fil",
+                    "user_text": "Ano ang kahulugan ng ټيغه sa pangungusap?",
+                },
+                # 德语混入 CJK
+                {
+                    "sample_id": "r5",
+                    "keep": True,
+                    "lang": "de",
+                    "user_lang": "de",
+                    "user_text": "Welche Musik方向 gefällt dir heute Abend?",
+                },
+                # 抄写系统提示
+                {
+                    "sample_id": "r6",
+                    "keep": True,
+                    "lang": "en",
+                    "user_lang": "en",
+                    "system_lang": "en",
+                    "system_text": "You are a helpful marine biologist answering concise ocean questions.",
+                    "user_text": "You are a helpful marine biologist answering concise ocean questions.",
+                },
+                # 正常带零宽字符的波斯语与正常英语（short_spoken 应清除零宽字符并保留）
+                {
+                    "sample_id": "r7",
+                    "keep": True,
+                    "lang": "fa",
+                    "user_lang": "fa",
+                    "system_lang": "fa",
+                    "system_text": "شما یک راهنمای دقیق و صبور در حوزه تاریخ علم هستید.",
+                    "user_text": "چرا آسمان در طول\u200c روز به رنگ آبی دیده می‌شود؟",
+                },
+                {
+                    "sample_id": "r8",
+                    "keep": True,
+                    "lang": "en",
+                    "user_lang": "en",
+                    "system_lang": "en",
+                    "system_text": "Answer clearly in two sentences without jargon.",
+                    "user_text": "Why do coastal winds change direction between day and night?",
+                },
+            ]
+            write_jsonl(path = p, rows = rows)
+            spoken = prepare_pools._scan_replay_rows(
+                path = p,
+                langs = {"th", "en", "fil", "de", "fa"},
+                require_system = False,
+                short_spoken = True,
+            )
+            self.assertEqual([r["source_sample_id"] for r in spoken.get("fa", [])], ["r7"])
+            self.assertNotIn("\u200c", spoken["fa"][0]["user_text"])
+            self.assertEqual([r["source_sample_id"] for r in spoken.get("en", [])], ["r6", "r8"])
+            self.assertEqual(spoken.get("th", []), [])
+            self.assertEqual(spoken.get("fil", []), [])
+            self.assertEqual(spoken.get("de", []), [])
+
+            sys_rows = prepare_pools._scan_replay_rows(
+                path = p,
+                langs = {"en", "fa"},
+                require_system = True,
+                short_spoken = False,
+            )
+            self.assertEqual([r["source_sample_id"] for r in sys_rows.get("en", [])], ["r8"])
+            self.assertEqual([r["source_sample_id"] for r in sys_rows.get("fa", [])], ["r7"])
+
 
 class GenerateAndSampleTest(unittest.TestCase):
     """验证采样参数、防穿帮、无时间标签与 --dry-run 流程。"""

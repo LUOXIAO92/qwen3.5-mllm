@@ -26,8 +26,13 @@ from pipeline.eval import mm_media
 from pipeline.opd import selfplay
 from pipeline.opd.selfplay import stem_meta
 from pipeline.opd.store import read_jsonl, write_jsonl
+from pipeline.replay.meta_prompts import user_problem
 
 SAMPLING_RATE = mm_media.SAMPLING_RATE
+_ZERO_WIDTH_RE = re.compile(pattern = r"[\u200b\u200c]")
+_CJK_HAN_RE = re.compile(pattern = r"[\u4e00-\u9fff\u3400-\u4dbf]")
+_ARABIC_SCRIPT_RE = re.compile(pattern = r"[\u0600-\u06ff]")
+_FORBIDDEN_REPLAY_TAGS = ("<think>", "</think>", "<|im_")
 
 
 def load_audio(path: Path, start_s: float | None = None, stop_s: float | None = None, data: bytes | None = None) -> np.ndarray:
@@ -303,7 +308,7 @@ def stratified_pick(
 
 
 def _scan_replay_rows(path: Path, langs: set[str], require_system: bool, short_spoken: bool = False) -> dict[str, list[dict]]:
-    """流式扫描 #70 回放 samples.jsonl，只保留系统/用户提示，彻底丢弃旧回答。"""
+    """流式扫描 #70 回放 samples.jsonl，只保留通过语种与碎片校验的系统/用户提示，彻底丢弃旧回答。"""
     by_lang: dict[str, list[dict]] = defaultdict(list)
     with open(file = path, mode = "r", encoding = "utf-8") as handle:
         for line in handle:
@@ -315,14 +320,28 @@ def _scan_replay_rows(path: Path, langs: set[str], require_system: bool, short_s
             lang = row.get("lang")
             if lang not in langs:
                 continue
-            user_text = str(row.get("user_text") or "").strip()
-            if not user_text:
+            if row.get("user_lang") != lang:
+                continue
+            if require_system and row.get("system_lang") != lang:
+                continue
+            user_raw = str(row.get("user_text") or "")
+            user_text = _ZERO_WIDTH_RE.sub(repl = "", string = user_raw).strip() if short_spoken else user_raw.strip()
+            if len(user_text) < 20 or any(tag in user_text for tag in _FORBIDDEN_REPLAY_TAGS):
                 continue
             system_text = str(row.get("system_text") or "").strip() if require_system else None
-            if require_system and not system_text:
+            if require_system and (not system_text or any(tag in system_text for tag in _FORBIDDEN_REPLAY_TAGS)):
+                continue
+            if user_problem(system = system_text or "", user = user_text) is not None:
                 continue
             if short_spoken:
-                if len(user_text) < 8 or len(user_text) > 160 or "\n" in user_text or "```" in user_text or "http" in user_text:
+                if (
+                    len(user_text) > 160
+                    or any(tok in user_text for tok in ("\n", "```", "http", "\\", "$"))
+                ):
+                    continue
+                if lang not in ("zh", "ja", "ko") and _CJK_HAN_RE.search(string = user_text) is not None:
+                    continue
+                if lang not in ("ar", "fa") and _ARABIC_SCRIPT_RE.search(string = user_text) is not None:
                     continue
             by_lang[lang].append({
                 "source_sample_id": row["sample_id"],
