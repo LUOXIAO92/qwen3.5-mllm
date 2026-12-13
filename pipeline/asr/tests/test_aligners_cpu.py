@@ -1,0 +1,299 @@
+"""CPU 单元测试：权重映射、FunASR CTC/CIF 后处理、跨分词误差统计与 timestamp_window 选窗判分。"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import torch
+
+from pipeline.asr.align_compare import (
+    align_char_spans,
+    compare_pair,
+    expand_tokens_to_chars,
+    summarize_deltas,
+    zero_duration_stats,
+)
+from pipeline.asr.audio_io import clean_text_for_alignment
+from pipeline.asr.fun_asr_aligner import (
+    align_ctc_logits,
+    merge_fazh_subwords,
+    merge_utf8_ctc_tokens,
+)
+from pipeline.asr.qwen3_aligner import (
+    build_align_prompt,
+    build_hf_config_from_thinker,
+    map_thinker_state_dict,
+)
+from pipeline.asr.timestamp_window import build_window_sample, verify_window_answer
+
+
+class _DummyByteTokenizer:
+    """模拟可能把多字节 UTF-8 拆进两个 BPE id 的 tiktoken 分词器。"""
+
+    def __init__(self) -> None:
+        # 1 -> b'\xec\x95', 2 -> b'\x88' ("안"), 3 -> b'hello', 4 -> b' world'
+        self._bytes = {
+            1: b"\xec\x95",
+            2: b"\x88",
+            3: b"hello",
+            4: b" world",
+        }
+
+    def encode(self, text: str) -> list[int]:
+        if text == "안 hello world":
+            return [1, 2, 3, 4]
+        return [3, 4]
+
+    def decode(self, ids: list[int]) -> str:
+        raw = b"".join(self._bytes[i] for i in ids)
+        return raw.decode(encoding = "utf-8", errors = "replace")
+
+
+class TestAlignersCPU(unittest.TestCase):
+    def test_qwen3_config_and_state_dict_mapping(self) -> None:
+        raw_cfg = {
+            "timestamp_token_id": 151705,
+            "timestamp_segment_time": 80,
+            "thinker_config": {
+                "classify_num": 5000,
+                "audio_token_id": 151676,
+                "audio_config": {
+                    "model_type": "qwen3_asr_audio_encoder",
+                    "d_model": 1024,
+                    "output_dim": 1024,
+                    "encoder_layers": 2,
+                    "encoder_attention_heads": 8,
+                    "encoder_ffn_dim": 2048,
+                },
+                "text_config": {
+                    "model_type": "qwen3",
+                    "hidden_size": 1024,
+                    "intermediate_size": 3072,
+                    "num_hidden_layers": 2,
+                    "num_attention_heads": 16,
+                    "num_key_value_heads": 8,
+                    "head_dim": 128,
+                    "vocab_size": 152064,
+                    "rope_theta": 1000000,
+                    "rope_scaling": {"rope_type": "default"},
+                },
+            },
+        }
+        cfg = build_hf_config_from_thinker(raw_cfg = raw_cfg)
+        self.assertEqual(cfg.num_labels, 5000)
+        self.assertFalse(cfg.token_classification_bias)
+        self.assertEqual(cfg.audio_config.model_type, "qwen3_asr_encoder")
+        self.assertEqual(cfg.text_config.hidden_size, 1024)
+        self.assertEqual(cfg.timestamp_token_id, 151705)
+
+        src = {
+            "thinker.lm_head.weight": torch.zeros(5000, 1024),
+            "thinker.audio_tower.proj1.weight": torch.zeros(1024, 1024),
+            "thinker.audio_tower.proj2.bias": torch.zeros(1024),
+            "thinker.audio_tower.ln_post.weight": torch.zeros(1024),
+            "thinker.model.embed_tokens.weight": torch.zeros(152064, 1024),
+        }
+        mapped = map_thinker_state_dict(state = src)
+        self.assertIn("score.weight", mapped)
+        self.assertIn("model.multi_modal_projector.linear_1.weight", mapped)
+        self.assertIn("model.multi_modal_projector.linear_2.bias", mapped)
+        self.assertIn("model.audio_tower.ln_post.weight", mapped)
+        self.assertIn("model.language_model.embed_tokens.weight", mapped)
+        self.assertNotIn("thinker.lm_head.weight", mapped)
+
+        prompt = build_align_prompt(word_list = ["你好", "世界"])
+        self.assertEqual(
+            prompt,
+            "<|audio_start|><|audio_pad|><|audio_end|>你好<timestamp><timestamp>世界<timestamp><timestamp>",
+        )
+
+    def test_clean_text_and_funasr_postprocess(self) -> None:
+        cleaned = clean_text_for_alignment(text = "Olá, it's 100%! 今天天气很好。")
+        self.assertEqual(cleaned, "Olá it's 100 今天天气很好")
+
+        tok = _DummyByteTokenizer()
+        merged = merge_utf8_ctc_tokens(
+            raw_items = [(1, 0.06, 0.12), (2, 0.12, 0.18), (3, 0.24, 0.48), (4, 0.54, 0.84)],
+            tokenizer = tok,
+        )
+        self.assertEqual(
+            merged,
+            [
+                {"word": "안", "start": 0.06, "end": 0.18},
+                {"word": "hello", "start": 0.24, "end": 0.48},
+                {"word": "world", "start": 0.54, "end": 0.84},
+            ],
+        )
+
+        # 合成 10 帧 CTC log_probs，blank = 0，目标 [3, 4] ("hello world")
+        log_probs = torch.full(size = (10, 5), fill_value = -5.0)
+        for frame in range(10):
+            log_probs[frame, 0] = -0.1
+        log_probs[2, 3] = 0.0
+        log_probs[3, 3] = 0.0
+        log_probs[6, 4] = 0.0
+        log_probs[7, 4] = 0.0
+        ctc_toks, err = align_ctc_logits(
+            log_probs = log_probs,
+            text = "hello world",
+            tokenizer = tok,
+            blank_id = 0,
+            frame_seconds = 0.06,
+        )
+        self.assertIsNone(err)
+        self.assertEqual(len(ctc_toks), 2)
+        self.assertEqual(ctc_toks[0]["word"], "hello")
+        self.assertAlmostEqual(ctc_toks[0]["start"], 0.12, places = 3)
+        self.assertAlmostEqual(ctc_toks[0]["end"], 0.24, places = 3)
+
+        fazh = merge_fazh_subwords(
+            token_strs = ["今", "天", "hel@@", "lo", "2", "<unk>"],
+            timestamps_ms = [[100, 260], [260, 420], [500, 620], [620, 780], [800, 920], [920, 960]],
+        )
+        self.assertEqual(
+            fazh,
+            [
+                {"word": "今", "start": 0.1, "end": 0.26},
+                {"word": "天", "start": 0.26, "end": 0.42},
+                {"word": "hello", "start": 0.5, "end": 0.78},
+                {"word": "2", "start": 0.8, "end": 0.92},
+            ],
+        )
+
+    def test_cross_tokenizer_compare_metrics(self) -> None:
+        tokens_qwen = [
+            {"word": "hello", "start": 0.0, "end": 0.5},
+            {"word": "world", "start": 0.6, "end": 1.0},
+            {"word": "today", "start": 1.2, "end": 1.2},  # 零时长词
+            {"word": "test", "start": 1.3, "end": 1.8},
+        ]
+        tokens_ctc = [
+            {"word": "he", "start": 0.02, "end": 0.22},
+            {"word": "llo", "start": 0.22, "end": 0.52},
+            {"word": "world", "start": 0.58, "end": 1.02},
+            {"word": "today", "start": 1.14, "end": 1.26},
+            {"word": "test", "start": 1.32, "end": 1.80},
+        ]
+        chars_a = expand_tokens_to_chars(tokens = tokens_qwen)
+        chars_b = expand_tokens_to_chars(tokens = tokens_ctc)
+        pairs = align_char_spans(chars_a = chars_a, chars_b = chars_b)
+        self.assertEqual(len(pairs), 19)  # hello(5)+world(5)+today(5)+test(4)
+
+        ds = summarize_deltas(values = [abs(sa.start - sb.start) for _, _, sa, sb in pairs])
+        self.assertEqual(ds["count"], 19)
+        self.assertLess(ds["median"], 0.1)
+
+        zstats = zero_duration_stats(
+            rows = [{"sample_id": "s1", "split_group": "short_v2b", "tokens": tokens_qwen}]
+        )
+        self.assertEqual(zstats["zero_tokens"], 1)
+        self.assertAlmostEqual(zstats["zero_rate"], 0.25, places = 4)
+
+        pair_summary = compare_pair(
+            ref_rows = {"s1": {"sample_id": "s1", "lang": "en", "duration_s": 2.0, "tokens": tokens_qwen}},
+            other_rows = {"s1": {"sample_id": "s1", "lang": "en", "duration_s": 2.0, "tokens": tokens_ctc}},
+            meta_by_id = {"s1": {"sample_id": "s1", "split_group": "short_v2b", "duration_s": 2.0}},
+        )
+        self.assertEqual(pair_summary["n_samples"], 1)
+        self.assertEqual(pair_summary["window_agreement"]["n_windows"], 1)
+        self.assertGreaterEqual(pair_summary["window_agreement"]["mean_edit_similarity"], 0.5)
+
+    def test_timestamp_window_select_and_judge_cli(self) -> None:
+        tokens = [
+            {"word": "We", "start": 0.0, "end": 0.3},
+            {"word": "are", "start": 0.3, "end": 0.6},
+            {"word": "going", "start": 0.6, "end": 1.0},
+            {"word": "to", "start": 1.0, "end": 1.2},
+            {"word": "Beijing", "start": 1.2, "end": 1.8},
+            {"word": "tomorrow", "start": 1.8, "end": 2.4},
+            {"word": "morning", "start": 2.4, "end": 3.0},
+            {"word": "early", "start": 3.0, "end": 3.5},
+        ]
+        sample = build_window_sample(
+            tokens = tokens,
+            duration_s = 3.6,
+            lang = "en",
+            key = "1234-s1",
+        )
+        # 确认 timestamps_json 为纯 JSON 数组，不含多模态特殊时间标签
+        parsed_ts = json.loads(s = sample["timestamps_json"])
+        self.assertEqual(len(parsed_ts), len(tokens))
+        self.assertNotIn("<timestamp>", sample["timestamps_json"])
+        self.assertNotIn("<|audio_pad|>", sample["timestamps_json"])
+
+        ok_res = verify_window_answer(
+            sample = sample,
+            lang = "en",
+            hypothesis = f"The speaker said: {sample['window_text']}",
+        )
+        self.assertEqual(ok_res["outcome"], "ok")
+
+        miss_res = verify_window_answer(sample = sample, lang = "en", hypothesis = "unrelated words")
+        self.assertEqual(miss_res["outcome"], "miss")
+
+        leak_res = verify_window_answer(
+            sample = sample,
+            lang = "en",
+            hypothesis = "We are going to Beijing tomorrow morning early",
+        )
+        self.assertEqual(leak_res["outcome"], "leak")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            in_path = tmp_dir / "aligned.jsonl"
+            win_path = tmp_dir / "windows.jsonl"
+            pred_path = tmp_dir / "preds.jsonl"
+            in_path.write_text(
+                data = json.dumps(
+                    obj = {"sample_id": "s1", "lang": "en", "duration_s": 3.6, "tokens": tokens},
+                    ensure_ascii = False,
+                ) + "\n",
+                encoding = "utf-8",
+            )
+            subprocess.run(
+                args = [
+                    sys.executable,
+                    "-m",
+                    "pipeline.asr.timestamp_window",
+                    "select",
+                    "--input",
+                    str(in_path),
+                    "--output",
+                    str(win_path),
+                ],
+                check = True,
+            )
+            win_row = json.loads(s = win_path.read_text(encoding = "utf-8").splitlines()[0])
+            pred_path.write_text(
+                data = json.dumps(
+                    obj = {"sample_id": "s1", "hypothesis": win_row["window_text"]},
+                    ensure_ascii = False,
+                ) + "\n",
+                encoding = "utf-8",
+            )
+            proc = subprocess.run(
+                args = [
+                    sys.executable,
+                    "-m",
+                    "pipeline.asr.timestamp_window",
+                    "judge",
+                    "--windows",
+                    str(win_path),
+                    "--predictions",
+                    str(pred_path),
+                ],
+                check = True,
+                capture_output = True,
+                text = True,
+            )
+            summary = json.loads(s = proc.stdout.strip())
+            self.assertEqual(summary["counts"].get("ok"), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

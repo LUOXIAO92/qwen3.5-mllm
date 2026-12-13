@@ -29,58 +29,18 @@ import time
 from pathlib import Path
 
 import numpy as np
-import soundfile as sf
 import torch
-import torchaudio
+
+from pipeline.asr.audio_io import (
+    SAMPLE_RATE,
+    duration_batches,
+    load_audio,
+    read_jsonl,
+    resolve_audio_path,
+)
 
 DEFAULT_MODEL = "Qwen/Qwen3-ASR-1.7B-hf"
 ASR_MODEL_NAME = "qwen3-asr-1.7b"
-SAMPLE_RATE = 16000
-
-
-def load_audio(path: Path, offset_s: float | None = None, duration_s: float | None = None) -> np.ndarray:
-    """读取音频，转为 16 kHz 单声道 float32。给出 offset_s 时只读从这里开始、长 duration_s 秒的一段（虚拟切分的片段）。"""
-    if offset_s is None:
-        data, sr = sf.read(file = str(path), dtype = "float32", always_2d = True)
-    else:
-        sr = sf.info(file = str(path)).samplerate
-        data, sr = sf.read(
-            file = str(path),
-            start = round(offset_s * sr),
-            frames = round(duration_s * sr),
-            dtype = "float32",
-            always_2d = True,
-        )
-    data = data.mean(axis = 1)
-    if sr != SAMPLE_RATE:
-        wave = torch.from_numpy(data).unsqueeze(0)
-        wave = torchaudio.functional.resample(waveform = wave, orig_freq = sr, new_freq = SAMPLE_RATE)
-        data = wave.squeeze(0).numpy()
-    return data
-
-
-def read_jsonl(path: Path) -> list[dict]:
-    with open(path, encoding = "utf-8") as f:
-        return [json.loads(line) for line in f if line.strip()]
-
-
-def resolve_audio_path(audio_path: str, audio_root: Path) -> Path:
-    p = Path(audio_path)
-    return p if p.is_absolute() else audio_root / p
-
-
-def duration_batches(order: list, seconds: list, max_items: int, max_seconds: float) -> list:
-    """把按时长升序排好的下标切成批：每批不超过 max_items 条；max_seconds 大于 0 时，
-    「条数 × 批内最长时长」（补零后的总时长）也不超过它。短音频一批能放更多条，长音频一批放得少，显存峰值相近。"""
-    batches, current = [], []
-    for i in order:
-        if current and (len(current) >= max_items or (max_seconds > 0 and (len(current) + 1) * seconds[i] > max_seconds)):
-            batches.append(current)
-            current = []
-        current.append(i)
-    if current:
-        batches.append(current)
-    return batches
 
 
 def main() -> None:
