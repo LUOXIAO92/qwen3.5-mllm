@@ -87,7 +87,7 @@ from pipeline.replay.teacher import SUFFIXES as TEACHER_SUFFIXES
 from pipeline.replay.teacher import teacher_paths
 from pipeline.train.data import IGNORE_INDEX
 
-REPLAY_LOSSES = ("ntp", "kl32")
+REPLAY_LOSSES = ("ntp", "kl32", "rkl32")
 REPLAY_NORMS = ("step", "asr")
 REPLAY_SPLITS = ("train", "eval")
 # 损失来源的编号：0 是 ASR，回放各组从 1 开始。日志按它分组统计，取样顺序的随机数也用它区分各组。
@@ -579,7 +579,8 @@ class Replay:
             seed = seed,
         )
         self.ratio = float(ratio)
-        self.kl = loss == "kl32"
+        self.loss_type = loss
+        self.kl = loss in ("kl32", "rkl32")
         self.norm = norm
         self.inline_max_tokens = int(inline_max_tokens)
         self.micro_batch_tokens = int(micro_batch_tokens)
@@ -589,7 +590,7 @@ class Replay:
         """开始训练时打印的概况：各组样本数、损失 token 总数、按比例估计的每步 token 数。"""
         return {
             "ratio": self.ratio,
-            "loss": "kl32" if self.kl else "ntp",
+            "loss": self.loss_type,
             "norm": self.norm,
             "inline_max_tokens": self.inline_max_tokens,
             "micro_batch_tokens": self.micro_batch_tokens,

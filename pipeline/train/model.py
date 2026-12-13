@@ -145,6 +145,33 @@ def load_projector(model, state):
         raise ValueError(f"意外的键：{result.unexpected_keys}")
 
 
+def load_language_model(model, state):
+    """把语言模型权重载入模型；键必须恰好覆盖模型全部语言模型参数，形状一致，保持词嵌入与输出层共用权重。"""
+    expected = {
+        name: parameter.shape
+        for name, parameter in model.named_parameters()
+        if name.startswith(LANGUAGE_MODEL_PREFIXES)
+    }
+    missing = sorted(set(expected) - set(state))
+    extra = sorted(set(state) - set(expected))
+    if missing or extra:
+        raise ValueError(
+            f"语言模型权重的键与模型不一致。缺少：{missing[:5]}；多余：{extra[:5]}",
+        )
+    for name, shape in expected.items():
+        if tuple(state[name].shape) != tuple(shape):
+            raise ValueError(
+                f"{name} 形状不一致：检查点 {tuple(state[name].shape)}，模型 {tuple(shape)}",
+            )
+    embedding = model.get_input_embeddings().weight
+    tied = model.lm_head.weight.data_ptr() == embedding.data_ptr()
+    result = model.load_state_dict(state_dict = state, strict = False)
+    if result.unexpected_keys:
+        raise ValueError(f"意外的键：{result.unexpected_keys}")
+    if tied and model.lm_head.weight.data_ptr() != model.get_input_embeddings().weight.data_ptr():
+        raise ValueError("载入后输出层不再与词嵌入共用权重")
+
+
 def frozen_fingerprint(model, trainable = ()):
     """对 projector 和 trainable 中的参数以外的全部参数和缓冲区逐个计算 SHA-256，用来确认训练前后没有变化。
 
@@ -489,6 +516,177 @@ def linear_top_kl(
     return LinearTopKL.apply(hidden_states, weight, top_ids, top_lp, targets, tail, chunk_size)
 
 
+class LinearReverseTopKL(torch.autograd.Function):
+    """在线蒸馏的 rkl32 损失（任务 #83）：词表投影与「学生分布 q 到教师 top-32 分布 p_ref 的反向 KL」合在一起分块计算。
+
+    学生分布 q = softmax(z)；教师分布 p_j = exp(top_lp_j)（j ∈ S），tail 为真时教师尾部质量
+    p_tail = clamp(1 - Σ_{j∈S} p_j, min = 0)，log p_tail = log(clamp(p_tail, min = 1e-12))。
+    学生尾部概率 Q_tail = exp(lse_tail - lse)，与 Σ_{j∉S} q_j 相等且不会因相减损失精度。
+
+        tail 为真：L_i = Σ_{j∈S} q_{i,j} (log q_{i,j} - log p_{i,j}) + Q_{tail,i} (log Q_{tail,i} - log p_{tail,i})
+        tail 为假：L_i = Σ_{j∈S} q_{i,j} (log q_{i,j} - log p_{i,j})
+
+    对分数的梯度（乘以传回的系数）：
+    - tail 为真：利用 Σ_{j∈S} q_j + Q_tail = 1，对任意词表位置 v，∂L/∂z_v = q_v (r_v - L)，
+      其中 v ∈ S 时 r_v = log q_v - log p_v，v ∉ S 时 r_v = log Q_tail - log p_tail。
+    - tail 为假：设 c = L + Σ_{j∈S} q_j = Σ_{j∈S} q_j (r_j + 1)，
+      v ∈ S 时 ∂L/∂z_v = q_v (r_v + 1 - c)，v ∉ S 时 ∂L/∂z_v = -c q_v。
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        hidden_states,
+        weight,
+        top_ids,
+        top_lp,
+        targets,
+        tail,
+        chunk_size,
+    ):
+        count = hidden_states.shape[0]
+        device = hidden_states.device
+        losses = torch.empty(size = (count,), device = device, dtype = torch.float32)
+        nll = torch.empty(size = (count,), device = device, dtype = torch.float32)
+        correct = torch.empty(size = (count,), device = device, dtype = torch.bool)
+        normalizers = torch.empty(size = (count,), device = device, dtype = torch.float32)
+        tail_normalizers = torch.empty(size = (count,), device = device, dtype = torch.float32) if tail else None
+        ref_lp = top_lp.float()
+        ref_p = ref_lp.exp()
+        if tail:
+            ref_tail = (1.0 - ref_p.sum(dim = -1)).clamp(min = 0.0)
+            log_ref_tail = ref_tail.clamp(min = 1e-12).log()
+        else:
+            log_ref_tail = None
+        for start in range(0, count, chunk_size):
+            end = min(start + chunk_size, count)
+            logits = F.linear(input = hidden_states[start:end], weight = weight).float()
+            ids = top_ids[start:end]
+            target = targets[start:end]
+            log_normalizer = torch.logsumexp(input = logits, dim = -1)
+            log_q_top = logits.gather(dim = -1, index = ids) - log_normalizer[:, None]
+            q_top = log_q_top.exp()
+            r_top = log_q_top - ref_lp[start:end]
+            loss = (q_top * r_top).sum(dim = -1)
+            nll[start:end] = log_normalizer - logits.gather(dim = -1, index = target[:, None]).squeeze(dim = -1)
+            correct[start:end] = logits.argmax(dim = -1) == target
+            normalizers[start:end] = log_normalizer
+            if tail:
+                logits.scatter_(dim = -1, index = ids, value = float("-inf"))
+                tail_normalizer = torch.logsumexp(input = logits, dim = -1)
+                log_q_tail = tail_normalizer - log_normalizer
+                q_tail = log_q_tail.exp()
+                r_tail = torch.where(
+                    condition = torch.isfinite(input = tail_normalizer),
+                    input = log_q_tail - log_ref_tail[start:end],
+                    other = torch.zeros_like(input = log_q_tail),
+                )
+                loss = loss + q_tail * r_tail
+                tail_normalizers[start:end] = tail_normalizer
+            losses[start:end] = loss
+        ctx.tail = tail
+        ctx.chunk_size = chunk_size
+        if tail:
+            ctx.save_for_backward(
+                hidden_states,
+                weight,
+                top_ids,
+                ref_lp,
+                log_ref_tail,
+                normalizers,
+                tail_normalizers,
+                losses,
+            )
+        else:
+            ctx.save_for_backward(
+                hidden_states,
+                weight,
+                top_ids,
+                ref_lp,
+                normalizers,
+                losses,
+            )
+        ctx.mark_non_differentiable(nll, correct)
+        return losses, nll, correct
+
+    @staticmethod
+    def backward(ctx, grad_losses, grad_nll, grad_correct):
+        if ctx.tail:
+            (
+                hidden_states,
+                weight,
+                top_ids,
+                ref_lp,
+                log_ref_tail,
+                normalizers,
+                tail_normalizers,
+                losses,
+            ) = ctx.saved_tensors
+        else:
+            (
+                hidden_states,
+                weight,
+                top_ids,
+                ref_lp,
+                normalizers,
+                losses,
+            ) = ctx.saved_tensors
+        count = hidden_states.shape[0]
+        grad_hidden = torch.empty_like(input = hidden_states) if ctx.needs_input_grad[0] else None
+        grad_weight = torch.zeros_like(input = weight) if (count == 0 and ctx.needs_input_grad[1]) else None
+        for start in range(0, count, ctx.chunk_size):
+            end = min(start + ctx.chunk_size, count)
+            chunk = hidden_states[start:end]
+            ids = top_ids[start:end]
+            logits = F.linear(input = chunk, weight = weight).float()
+            log_normalizer = normalizers[start:end, None]
+            top_logits = logits.gather(dim = -1, index = ids)
+            log_q_top = top_logits - log_normalizer
+            q_top = log_q_top.exp()
+            r_top = log_q_top - ref_lp[start:end]
+            loss_chunk = losses[start:end, None]
+            if ctx.tail:
+                tail_normalizer = tail_normalizers[start:end, None]
+                log_q_tail = tail_normalizer - log_normalizer
+                r_tail = torch.where(
+                    condition = torch.isfinite(input = tail_normalizer),
+                    input = log_q_tail - log_ref_tail[start:end, None],
+                    other = torch.zeros_like(input = log_q_tail),
+                )
+                logits.scatter_(dim = -1, index = ids, value = float("-inf"))
+                grads = logits.sub_(other = log_normalizer).exp_()
+                grads.mul_(other = r_tail - loss_chunk)
+                grads.scatter_(dim = -1, index = ids, src = q_top * (r_top - loss_chunk))
+            else:
+                # Σ_{j∈S} q_j (r_j + 1) = L + Σ_{j∈S} q_j
+                shift = loss_chunk + q_top.sum(dim = -1, keepdim = True)
+                grads = logits.sub_(other = log_normalizer).exp_()
+                grads.mul_(other = -shift)
+                grads.scatter_(dim = -1, index = ids, src = q_top * (r_top + 1.0 - shift))
+            scaled = grads.mul_(other = grad_losses[start:end, None]).to(dtype = weight.dtype)
+            if grad_hidden is not None:
+                grad_hidden[start:end] = scaled @ weight
+            if ctx.needs_input_grad[1]:
+                if grad_weight is None:
+                    grad_weight = scaled.t() @ chunk
+                else:
+                    grad_weight.addmm_(mat1 = scaled.t(), mat2 = chunk)
+        return grad_hidden, grad_weight, None, None, None, None, None
+
+
+def linear_reverse_top_kl(
+    hidden_states,
+    weight,
+    top_ids,
+    top_lp,
+    targets,
+    tail = False,
+    chunk_size = 1024,
+):
+    """在线蒸馏位置的 rkl32 损失，返回 (每个位置的反向 KL float32, 对实际 token 的负对数似然, 预测是否正确)，见 LinearReverseTopKL。"""
+    return LinearReverseTopKL.apply(hidden_states, weight, top_ids, top_lp, targets, tail, chunk_size)
+
+
 def hidden_states_precomputed(model, inputs):
     """语言模型最后一层的隐状态（形状同 input_ids 加隐藏维度），使用 data.batch_metadata 预先算好的位置与索引。
 
@@ -632,13 +830,14 @@ def mixed_token_losses(
     chunk_size = 1024,
     loss_impl = "chunked",
     kl_tail = False,
+    kl_mode = "kl32",
 ):
     """带回放的拼接批次（replay.append_samples、replay.text_batch）的损失，返回 (损失, 是否预测正确, 负对数似然)，
     三者都按计损失的位置排列，顺序与 inputs["loss_source"] 相同。
 
-    没有 kl_start 时（--replay-loss ntp，或 kl32 时这一批没有回放样本）全部位置都是交叉熵，负对数似然就是损失本身。
-    有 kl_start 时，前 kl_start 个位置（ASR）是交叉熵，之后的位置（回放）是 linear_top_kl 的 kl32 损失，负对数似然
-    另外算出，只用于日志。两部分都在同一次语言模型前向的隐状态上计算。
+    没有 kl_start 时（--replay-loss ntp，或 kl32/rkl32 时这一批没有回放样本）全部位置都是交叉熵，负对数似然就是损失本身。
+    有 kl_start 时，前 kl_start 个位置（ASR）是交叉熵，之后的位置（回放）由 kl_mode 选择 linear_top_kl（kl32）或
+    linear_reverse_top_kl（rkl32），负对数似然另外算出，只用于日志。两部分都在同一次语言模型前向的隐状态上计算。
     """
     hidden_states = hidden_states_precomputed(model = model, inputs = inputs)
     flat = hidden_states.reshape(shape = (-1, hidden_states.shape[-1])).index_select(dim = 0, index = inputs["loss_index"])
@@ -664,7 +863,13 @@ def mixed_token_losses(
             impl = loss_impl,
         )
         parts.append((ce_losses, ce_correct, ce_losses.detach()))
-    kl_losses, kl_nll, kl_correct = linear_top_kl(
+    if kl_mode == "kl32":
+        kl_fn = linear_top_kl
+    elif kl_mode == "rkl32":
+        kl_fn = linear_reverse_top_kl
+    else:
+        raise ValueError(f"未知的 KL 损失类型：{kl_mode}")
+    kl_losses, kl_nll, kl_correct = kl_fn(
         hidden_states = flat[kl_start:],
         weight = weight,
         top_ids = inputs["teacher_ids"],

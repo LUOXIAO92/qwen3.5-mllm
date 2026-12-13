@@ -856,8 +856,8 @@ def check_replay_args(args):
         )
     if not args.pack_sequences:
         raise SystemExit("回放需要拼接批次（--pack-sequences）：短样本接在 ASR 拼接行后面，长样本另成拼接的纯文本微批。")
-    if args.replay_kl_tail and args.replay_loss != "kl32":
-        raise SystemExit("--replay-kl-tail 只用于 --replay-loss kl32。")
+    if args.replay_kl_tail and args.replay_loss not in ("kl32", "rkl32"):
+        raise SystemExit("--replay-kl-tail 只用于 --replay-loss kl32 或 rkl32。")
     if args.replay_inline_max_tokens < 0 or args.replay_micro_batch_tokens <= 0:
         raise SystemExit("--replay-inline-max-tokens 不能为负，--replay-micro-batch-tokens 应大于 0。")
 
@@ -871,6 +871,7 @@ def replay_forward_backward(
     forward_context,
     loss_impl = "chunked",
     kl_tail = False,
+    kl_mode = "kl32",
     after_backward = None,
 ):
     """开启回放时一步内各微批的前向与反传（ASR 微批接上了短样本，另有纯文本微批），梯度累积在可训练参数上。
@@ -894,6 +895,7 @@ def replay_forward_backward(
                 inputs = inputs,
                 loss_impl = loss_impl,
                 kl_tail = kl_tail,
+                kl_mode = kl_mode,
             )
         (losses.sum() / n_tokens).backward()
         if after_backward is not None:
@@ -1563,6 +1565,7 @@ def main(argv = None):
                             forward_context = optimized.forward_context,
                             loss_impl = args.loss_impl,
                             kl_tail = args.replay_kl_tail,
+                            kl_mode = args.replay_loss if args.replay_loss in ("kl32", "rkl32") else "kl32",
                             after_backward = language.end_micro_batch if language is not None else None,
                         )
                 except torch.OutOfMemoryError:

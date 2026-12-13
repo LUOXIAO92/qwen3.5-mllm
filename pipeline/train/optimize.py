@@ -399,6 +399,7 @@ def apply(
     train_language_model = False,
     host_problem = None,
     stream_problem = None,
+    keep_visual = False,
 ):
     """按 options 设置模型（模型已在 device 上），返回 Applied。
 
@@ -414,7 +415,7 @@ def apply(
         stream_problem = stream_problem,
     )
     inner = model.model
-    if getattr(inner, "visual", None) is not None:
+    if not keep_visual and getattr(inner, "visual", None) is not None:
         inner.visual.to(device = "cpu")
     dtype = inner.language_model.layers[0].mlp.down_proj.weight.dtype
     if _covers(choice = options["fp8_frozen"], part = "lm"):

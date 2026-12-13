@@ -204,6 +204,16 @@ def read_projector(path):
     return state
 
 
+def read_language_model(path):
+    """读取语言模型权重。path 可以是 safetensors 文件，也可以是检查点目录。"""
+    from safetensors.torch import load_file
+
+    path = Path(path)
+    if path.is_dir():
+        path = path / LANGUAGE_MODEL_FILE
+    return load_file(filename = str(path), device = "cpu")
+
+
 def _weight_files(model_dir):
     index_path = model_dir / "model.safetensors.index.json"
     if index_path.is_file():
