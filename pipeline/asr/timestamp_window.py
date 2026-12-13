@@ -97,13 +97,17 @@ def _cmd_select(args: argparse.Namespace) -> None:
             skipped += 1
             continue
         key = f"{args.seed}-{row['sample_id']}"
-        sample = build_window_sample(
-            tokens = tokens,
-            duration_s = float(duration_s),
-            lang = row["lang"],
-            key = key,
-            window_range = window_range,
-        )
+        try:
+            sample = build_window_sample(
+                tokens = tokens,
+                duration_s = float(duration_s),
+                lang = row["lang"],
+                key = key,
+                window_range = window_range,
+            )
+        except ValueError:
+            skipped += 1
+            continue
         out_rows.append({"sample_id": row["sample_id"], **sample})
     write_jsonl(path = Path(args.output), rows = out_rows)
     print(f"已选窗 {len(out_rows)} 条，跳过 {skipped} 条，写出到 {args.output}")

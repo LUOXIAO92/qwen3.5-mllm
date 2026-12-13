@@ -370,14 +370,24 @@ class TestAlignersCPU(unittest.TestCase):
             in_path = tmp_dir / "aligned.jsonl"
             win_path = tmp_dir / "windows.jsonl"
             pred_path = tmp_dir / "preds.jsonl"
+            zero_span_row = {
+                "sample_id": "s_zero_span",
+                "lang": "ru",
+                "duration_s": 30.0,
+                "tokens": [{"word": f"w{i}", "start": 1.0, "end": 1.0} for i in range(9)],
+            }
+            # 确认全词落入同一极窄桶（pos_spans == 0）时 select 跳过而不崩溃
             in_path.write_text(
-                data = json.dumps(
-                    obj = {"sample_id": "s1", "lang": "en", "duration_s": 3.6, "tokens": tokens},
-                    ensure_ascii = False,
-                ) + "\n",
+                data = "\n".join([
+                    json.dumps(
+                        obj = {"sample_id": "s1", "lang": "en", "duration_s": 3.6, "tokens": tokens},
+                        ensure_ascii = False,
+                    ),
+                    json.dumps(obj = zero_span_row, ensure_ascii = False),
+                ]) + "\n",
                 encoding = "utf-8",
             )
-            subprocess.run(
+            sel_proc = subprocess.run(
                 args = [
                     sys.executable,
                     "-m",
@@ -389,8 +399,13 @@ class TestAlignersCPU(unittest.TestCase):
                     str(win_path),
                 ],
                 check = True,
+                capture_output = True,
+                text = True,
             )
-            win_row = json.loads(s = win_path.read_text(encoding = "utf-8").splitlines()[0])
+            self.assertIn("已选窗 1 条，跳过 1 条", sel_proc.stdout)
+            win_rows = [json.loads(s = line) for line in win_path.read_text(encoding = "utf-8").splitlines() if line.strip()]
+            self.assertEqual(len(win_rows), 1)
+            win_row = win_rows[0]
             pred_path.write_text(
                 data = json.dumps(
                     obj = {"sample_id": "s1", "hypothesis": win_row["window_text"]},
