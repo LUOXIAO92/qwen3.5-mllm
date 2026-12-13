@@ -1,10 +1,14 @@
-"""FunASR 强制打轴封装：支持 Fun-ASR-MLT CTC 与 fa-zh CIF 两种模式。
+"""FunASR 强制打轴封装：支持 Fun-ASR-Nano/MLT CTC、SenseVoiceSmall CTC 与 fa-zh CIF 模式。
 
 模型与模式：
+- `--mode nano-ctc`：加载 ModelScope `FunAudioLLM/Fun-ASR-Nano-2512`（需 `--funasr-src` 指向 `src/Fun-ASR`），
+  计算 50 层 SANM 编码器 + 5 层 `ctc_decoder` + `ctc.log_softmax`（帧移 60 ms），再用 `torchaudio.functional.forced_align`
+  对齐给定参考文本，支持 `zh en ja` 3 种语言。
 - `--mode mlt-ctc`：加载 `FunAudioLLM/Fun-ASR-MLT-Nano-2512`（需 `--funasr-src` 指向 `src/Fun-ASR`），
-  计算 50 层 SANM 编码器 + 5 层 CTC 解码器的帧级对数概率（帧移 60 ms），再用 `torchaudio.functional.forced_align`
-  对齐给定参考文本，并合并跨 BPE 子词的 UTF-8 字节序列。支持 11 种项目语言：
-  `zh en ja ko pt id ms th vi fil ar`。
+  同样以 60 ms CTC 对齐给定参考文本，支持 `zh en ja ko pt id ms th vi fil ar` 11 种项目语言。
+- `--mode sensevoice-ctc`：加载 ModelScope `iic/SenseVoiceSmall`，在编码前拼接 4 个查询前缀帧，编码后切去
+  前 4 帧（`encoder_out[:, 4:, :]` 与 `encoder_out_lens - 4`）消除 `0.24s` 右偏，再用 `ctc.log_softmax`（帧移 60 ms）
+  和 `torchaudio.functional.forced_align` 对齐，支持 `zh en ja ko` 4 种项目语言。
 - `--mode fa-zh`：加载 ModelScope `fa-zh`（`iic/speech_timestamp_prediction-v1-16k-offline`，`float32`），
   使用 `MonotonicAligner`（30 层 SANM + 3 倍升采样 `CifPredictorV3`，时间分辨率 20 ms）对中文音频与已知文本打轴，
   仅支持 `zh`。
@@ -12,8 +16,11 @@
 环境：envs/asr-funasr-mlt（funasr 1.4.24、modelscope 1.40.2、torch 2.13.0、torchaudio 2.11.0）。
 
 用法：
-    python -m pipeline.asr.fun_asr_aligner --mode mlt-ctc --input samples.jsonl --output aligned.jsonl \
+    python -m pipeline.asr.fun_asr_aligner --mode nano-ctc --input samples.jsonl --output aligned.jsonl \
         [--funasr-src /path/to/src/Fun-ASR] [--batch-size 16] [--max-batch-seconds 480] [--stats-json stats.json]
+
+    python -m pipeline.asr.fun_asr_aligner --mode sensevoice-ctc --input samples.jsonl --output aligned.jsonl \
+        [--batch-size 16] [--max-batch-seconds 480] [--stats-json stats.json]
 
     python -m pipeline.asr.fun_asr_aligner --mode fa-zh --input samples.jsonl --output aligned.jsonl \
         [--stats-json stats.json]
@@ -29,6 +36,7 @@ import sys
 import time
 from itertools import groupby
 from pathlib import Path
+from typing import Callable
 
 import numpy as np
 import torch
@@ -45,12 +53,21 @@ from pipeline.asr.audio_io import (
     write_jsonl,
 )
 
+DEFAULT_NANO_MODEL = "FunAudioLLM/Fun-ASR-Nano-2512"
 DEFAULT_MLT_MODEL = "FunAudioLLM/Fun-ASR-MLT-Nano-2512"
+DEFAULT_SENSEVOICE_MODEL = "iic/SenseVoiceSmall"
 DEFAULT_FA_ZH_MODEL = "fa-zh"
-ALIGNER_NAME_MLT = "fun-asr-mlt-nano-2512-ctc"
-ALIGNER_NAME_FA_ZH = "funasr-fa-zh"
-CTC_FRAME_SECONDS = 0.06  # Fun-ASR-MLT frontend frame_shift=10ms, lfr_n=6 -> 60ms
 
+ALIGNER_NAME_NANO = "fun-asr-nano-2512-ctc"
+ALIGNER_NAME_MLT = "fun-asr-mlt-nano-2512-ctc"
+ALIGNER_NAME_SENSEVOICE = "sensevoice-small-ctc"
+ALIGNER_NAME_FA_ZH = "funasr-fa-zh"
+
+CTC_FRAME_SECONDS = 0.06  # Fun-ASR-Nano/MLT 与 SenseVoiceSmall frontend frame_shift=10ms, lfr_n=6 -> 60ms
+SENSEVOICE_PREFIX_FRAMES = 4
+
+NANO_SUPPORTED_LANGS = {"zh", "en", "ja"}
+SENSEVOICE_SUPPORTED_LANGS = {"zh", "en", "ja", "ko"}
 MLT_SUPPORTED_LANGS = {
     "zh",
     "en",
@@ -74,20 +91,12 @@ def default_funasr_src() -> Path:
     return Path(__file__).resolve().parents[3] / "qwen3.5-asr-work" / "src" / "Fun-ASR"
 
 
-def resolve_fa_zh_model() -> str:
-    """优先使用本地 ModelScope 缓存的 fa-zh 目录，否则返回别名 fa-zh。"""
-    local_cache = (
-        Path.home()
-        / ".cache"
-        / "modelscope"
-        / "hub"
-        / "models"
-        / "iic"
-        / "speech_timestamp_prediction-v1-16k-offline"
-    )
-    if local_cache.exists():
+def resolve_cached_ms_dir(repo_subpath: str, fallback: str) -> str:
+    """优先使用本地 ModelScope 缓存目录，否则返回模型 ID 或别名。"""
+    local_cache = Path.home() / ".cache" / "modelscope" / "hub" / "models" / repo_subpath
+    if local_cache.exists() and (local_cache / "model.pt").exists():
         return str(local_cache)
-    return DEFAULT_FA_ZH_MODEL
+    return fallback
 
 
 def pick_text(row: dict, text_field: str | None) -> str:
@@ -140,12 +149,43 @@ def merge_utf8_ctc_tokens(raw_items: list[tuple[int, float, float]], tokenizer) 
     return tokens
 
 
+def merge_spm_ctc_tokens(raw_items: list[tuple[int, float, float]], tokenizer) -> list[dict]:
+    """合并 SenseVoiceSmall SentencePiece 子词（按 ▁ 分词，并合并连续英文 ASCII 字母子词）。"""
+    tokens: list[dict] = []
+    prev_ascii = False
+    for tok_id, start_s, end_s in raw_items:
+        piece = tokenizer.ids2tokens([tok_id])[0]
+        if piece in ("<unk>", "<s>", "</s>", "▁"):
+            prev_ascii = False
+            continue
+        has_prefix = piece.startswith("▁")
+        clean = piece[1:] if has_prefix else piece
+        if not clean:
+            prev_ascii = False
+            continue
+        is_ascii_alpha = clean.isascii() and clean.isalpha()
+        if not has_prefix and prev_ascii and is_ascii_alpha and tokens:
+            tokens[-1]["word"] += clean
+            tokens[-1]["end"] = round(number = float(end_s), ndigits = 3)
+        else:
+            tokens.append(
+                {
+                    "word": clean,
+                    "start": round(number = float(start_s), ndigits = 3),
+                    "end": round(number = float(end_s), ndigits = 3),
+                }
+            )
+        prev_ascii = is_ascii_alpha
+    return tokens
+
+
 def align_ctc_logits(
     log_probs: torch.Tensor,
     text: str,
     tokenizer,
     blank_id: int,
     frame_seconds: float = CTC_FRAME_SECONDS,
+    merge_fn: Callable[[list[tuple[int, float, float]], object], list[dict]] = merge_utf8_ctc_tokens,
 ) -> tuple[list[dict], str | None]:
     """用 torchaudio.functional.forced_align 将 CTC 帧对数概率对齐到给定文本。"""
     cleaned = clean_text_for_alignment(text = text)
@@ -172,10 +212,49 @@ def align_ctc_logits(
         end_s = (frames[-1] + 1) * frame_seconds
         raw_items.append((int(tok), start_s, end_s))
 
-    tokens = merge_utf8_ctc_tokens(raw_items = raw_items, tokenizer = tokenizer)
+    tokens = merge_fn(raw_items, tokenizer)
     if not tokens:
         return [], "empty_alignment"
     return tokens, None
+
+
+def encode_sensevoice_speech(
+    model,
+    speech: torch.Tensor,
+    speech_lengths: torch.Tensor,
+    langs: list[str],
+    use_itn: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """按 SenseVoiceSmall.inference 在特征前拼接 4 个查询帧，并在编码后切掉前 4 帧。"""
+    device = speech.device
+    batch_size = speech.shape[0]
+    if len(langs) != batch_size:
+        raise ValueError(f"langs 长度 ({len(langs)}) 与 batch_size ({batch_size}) 不一致")
+
+    lid_ids = [[model.lid_dict.get(lang, 0)] for lang in langs]
+    language_query = model.embed(torch.tensor(data = lid_ids, dtype = torch.long, device = device))
+    textnorm_key = "withitn" if use_itn else "woitn"
+    textnorm_query = model.embed(
+        torch.tensor(data = [[model.textnorm_dict[textnorm_key]]], dtype = torch.long, device = device)
+    ).repeat(batch_size, 1, 1)
+    event_emo_query = model.embed(
+        torch.tensor(data = [[1, 2]], dtype = torch.long, device = device)
+    ).repeat(batch_size, 1, 1)
+
+    prefixed = torch.cat(
+        tensors = (language_query, event_emo_query, textnorm_query, speech),
+        dim = 1,
+    )
+    prefixed_lengths = speech_lengths + SENSEVOICE_PREFIX_FRAMES
+
+    encoder_out, encoder_out_lens = model.encoder(prefixed, prefixed_lengths)
+    if isinstance(encoder_out, tuple):
+        encoder_out = encoder_out[0]
+
+    # 切掉开头 4 个查询前缀帧（language + event_emo(2) + textnorm），避免时间戳整体右偏 0.24s
+    trimmed_out = encoder_out[:, SENSEVOICE_PREFIX_FRAMES:, :]
+    trimmed_lens = encoder_out_lens - SENSEVOICE_PREFIX_FRAMES
+    return trimmed_out, trimmed_lens
 
 
 def merge_fazh_subwords(token_strs: list[str], timestamps_ms: list[list[int]]) -> list[dict]:
@@ -229,30 +308,14 @@ def merge_fazh_subwords(token_strs: list[str], timestamps_ms: list[list[int]]) -
     return tokens
 
 
-def _run_mlt_ctc(args: argparse.Namespace, rows: list[dict], audio_root: Path) -> tuple[dict, dict, dict, dict, float, float]:
-    src = Path(args.funasr_src).resolve() if args.funasr_src else default_funasr_src().resolve()
-    if not (src / "model.py").exists():
-        raise FileNotFoundError(f"找不到 Fun-ASR model.py：{src / 'model.py'}")
-    sys.path.insert(0, str(src))
-
-    from funasr import AutoModel
+def _prepare_fbank_inputs(
+    rows: list[dict],
+    supported_langs: set[str],
+    audio_root: Path,
+    text_field: str | None,
+    frontend,
+) -> tuple[dict[int, torch.Tensor], dict[int, str], dict[int, float], dict[int, str]]:
     from funasr.utils.load_utils import extract_fbank
-
-    model_name = args.model or DEFAULT_MLT_MODEL
-    model_kwargs = dict(
-        model = model_name,
-        trust_remote_code = True,
-        remote_code = str(src / "model.py"),
-        device = "cuda:0",
-        disable_update = True,
-    )
-    if not Path(model_name).exists():
-        model_kwargs["hub"] = "hf"
-    auto = AutoModel(**model_kwargs)
-    asr = auto.model
-    frontend = auto.kwargs["frontend"]
-    if asr.ctc_decoder is None or asr.ctc is None:
-        raise RuntimeError(f"模型 {model_name} 未加载 ctc_decoder / ctc 权重，无法执行 CTC 打轴")
 
     feats: dict[int, torch.Tensor] = {}
     texts: dict[int, str] = {}
@@ -261,10 +324,10 @@ def _run_mlt_ctc(args: argparse.Namespace, rows: list[dict], audio_root: Path) -
 
     for i, row in enumerate(rows):
         lang = row["lang"]
-        if lang not in MLT_SUPPORTED_LANGS:
+        if lang not in supported_langs:
             errors[i] = f"unsupported_lang: {lang}"
             continue
-        text = pick_text(row = row, text_field = args.text_field)
+        text = pick_text(row = row, text_field = text_field)
         texts[i] = text
         if not text:
             errors[i] = "empty_text"
@@ -285,6 +348,48 @@ def _run_mlt_ctc(args: argparse.Namespace, rows: list[dict], audio_root: Path) -
             feats[i] = speech[0]
         except Exception as exc:
             errors[i] = f"load_failed: {exc}"
+    return feats, texts, durations, errors
+
+
+def _run_funasr_nano_ctc(
+    args: argparse.Namespace,
+    rows: list[dict],
+    audio_root: Path,
+    default_model: str,
+    default_hub: str,
+    supported_langs: set[str],
+) -> tuple[dict, dict, dict, dict, float, float]:
+    src = Path(args.funasr_src).resolve() if args.funasr_src else default_funasr_src().resolve()
+    if not (src / "model.py").exists():
+        raise FileNotFoundError(f"找不到 Fun-ASR model.py：{src / 'model.py'}")
+    sys.path.insert(0, str(src))
+
+    from funasr import AutoModel
+
+    model_name = args.model or default_model
+    model_kwargs = dict(
+        model = model_name,
+        trust_remote_code = True,
+        remote_code = str(src / "model.py"),
+        device = "cuda:0",
+        disable_update = True,
+    )
+    if not Path(model_name).exists():
+        hub = default_hub if args.hub == "auto" else args.hub
+        model_kwargs["hub"] = hub
+    auto = AutoModel(**model_kwargs)
+    asr = auto.model
+    frontend = auto.kwargs["frontend"]
+    if asr.ctc_decoder is None or asr.ctc is None:
+        raise RuntimeError(f"模型 {model_name} 未加载 ctc_decoder / ctc 权重，无法执行 CTC 打轴")
+
+    feats, texts, durations, errors = _prepare_fbank_inputs(
+        rows = rows,
+        supported_langs = supported_langs,
+        audio_root = audio_root,
+        text_field = args.text_field,
+        frontend = frontend,
+    )
 
     order = sorted(feats, key = lambda i: durations[i])
     batches = duration_batches(
@@ -340,12 +445,105 @@ def _run_mlt_ctc(args: argparse.Namespace, rows: list[dict], audio_root: Path) -
     return tokens_by_idx, texts, durations, errors, audio_seconds, wall
 
 
+def _run_sensevoice_ctc(
+    args: argparse.Namespace,
+    rows: list[dict],
+    audio_root: Path,
+) -> tuple[dict, dict, dict, dict, float, float]:
+    from funasr import AutoModel
+
+    model_name = args.model or resolve_cached_ms_dir(
+        repo_subpath = "iic/SenseVoiceSmall",
+        fallback = DEFAULT_SENSEVOICE_MODEL,
+    )
+    model_kwargs = dict(
+        model = model_name,
+        device = "cuda:0",
+        disable_update = True,
+    )
+    if not Path(model_name).exists():
+        model_kwargs["hub"] = "ms" if args.hub == "auto" else args.hub
+    auto = AutoModel(**model_kwargs)
+    model = auto.model
+    frontend = auto.kwargs["frontend"]
+    tokenizer = auto.kwargs["tokenizer"]
+
+    feats, texts, durations, errors = _prepare_fbank_inputs(
+        rows = rows,
+        supported_langs = SENSEVOICE_SUPPORTED_LANGS,
+        audio_root = audio_root,
+        text_field = args.text_field,
+        frontend = frontend,
+    )
+
+    order = sorted(feats, key = lambda i: durations[i])
+    batches = duration_batches(
+        order = order,
+        seconds = durations,
+        max_items = args.batch_size,
+        max_seconds = args.max_batch_seconds,
+    )
+
+    tokens_by_idx: dict[int, list[dict]] = {}
+    device = next(model.parameters()).device
+    audio_seconds = 0.0
+    torch.cuda.reset_peak_memory_stats()
+    torch.cuda.synchronize()
+    t0 = time.time()
+
+    with torch.inference_mode():
+        for chunk in batches:
+            try:
+                batch_feats = [feats[i] for i in chunk]
+                lengths = torch.tensor(
+                    data = [f.shape[0] for f in batch_feats],
+                    dtype = torch.int32,
+                    device = device,
+                )
+                speech = pad_sequence(
+                    sequences = batch_feats,
+                    batch_first = True,
+                    padding_value = 0.0,
+                ).to(device = device)
+                encoder_out, encoder_out_lens = encode_sensevoice_speech(
+                    model = model,
+                    speech = speech,
+                    speech_lengths = lengths,
+                    langs = [rows[i]["lang"] for i in chunk],
+                )
+                ctc_logits = model.ctc.log_softmax(encoder_out)
+
+                for pos, idx in enumerate(chunk):
+                    valid_len = int(encoder_out_lens[pos].item())
+                    toks, err = align_ctc_logits(
+                        log_probs = ctc_logits[pos, :valid_len, :],
+                        text = texts[idx],
+                        tokenizer = tokenizer,
+                        blank_id = model.blank_id,
+                        merge_fn = merge_spm_ctc_tokens,
+                    )
+                    tokens_by_idx[idx] = toks
+                    if err is not None:
+                        errors[idx] = err
+                audio_seconds += sum(durations[i] for i in chunk)
+            except Exception as exc:
+                for idx in chunk:
+                    errors[idx] = f"align_failed: {exc}"
+
+    torch.cuda.synchronize()
+    wall = time.time() - t0
+    return tokens_by_idx, texts, durations, errors, audio_seconds, wall
+
+
 def _run_fa_zh(args: argparse.Namespace, rows: list[dict], audio_root: Path) -> tuple[dict, dict, dict, dict, float, float]:
     from funasr import AutoModel
     from funasr.utils.load_utils import extract_fbank
     from funasr.utils.timestamp_tools import ts_prediction_lfr6_standard
 
-    model_name = args.model or resolve_fa_zh_model()
+    model_name = args.model or resolve_cached_ms_dir(
+        repo_subpath = "iic/speech_timestamp_prediction-v1-16k-offline",
+        fallback = DEFAULT_FA_ZH_MODEL,
+    )
     auto = AutoModel(
         model = model_name,
         model_revision = "v2.0.4",
@@ -441,19 +639,25 @@ def _run_fa_zh(args: argparse.Namespace, rows: list[dict], audio_root: Path) -> 
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description = "FunASR 批量强制打轴（mlt-ctc / fa-zh）")
-    parser.add_argument("--mode", required = True, choices = ("mlt-ctc", "fa-zh"), help = "打轴后端模式")
+    parser = argparse.ArgumentParser(description = "FunASR 批量强制打轴（nano-ctc / mlt-ctc / sensevoice-ctc / fa-zh）")
+    parser.add_argument(
+        "--mode",
+        required = True,
+        choices = ("nano-ctc", "mlt-ctc", "sensevoice-ctc", "fa-zh"),
+        help = "打轴后端模式",
+    )
     parser.add_argument("--input", required = True, help = "含 sample_id、audio_path、lang 与文本的 JSONL")
     parser.add_argument("--output", required = True, help = "打轴结果 JSONL")
-    parser.add_argument("--batch-size", type = int, default = 16, help = "mlt-ctc 每批条数上限")
+    parser.add_argument("--batch-size", type = int, default = 16, help = "CTC 模式每批条数上限")
     parser.add_argument(
         "--max-batch-seconds",
         type = float,
         default = 480.0,
-        help = "mlt-ctc 按补零总时长组批上限（秒）",
+        help = "CTC 模式按补零总时长组批上限（秒）",
     )
     parser.add_argument("--model", default = None, help = "模型 ID 或本地目录（默认随模式选择）")
-    parser.add_argument("--funasr-src", default = None, help = "mlt-ctc 使用的 Fun-ASR 上游目录")
+    parser.add_argument("--hub", default = "auto", choices = ("auto", "ms", "hf"), help = "模型下载源")
+    parser.add_argument("--funasr-src", default = None, help = "nano-ctc / mlt-ctc 使用的 Fun-ASR 上游目录")
     parser.add_argument("--audio-root", default = None, help = "相对 audio_path 的根目录，默认为输入文件所在目录")
     parser.add_argument("--text-field", default = None, help = "参考文本字段名，默认依次读取 text/hypothesis/original")
     parser.add_argument("--stats-json", default = None, help = "可选，保存耗时、吞吐与显存统计 JSON")
@@ -463,9 +667,33 @@ def main() -> None:
     audio_root = Path(args.audio_root) if args.audio_root else input_path.resolve().parent
     rows = read_jsonl(path = input_path)
 
-    if args.mode == "mlt-ctc":
+    if args.mode == "nano-ctc":
+        aligner_name = ALIGNER_NAME_NANO
+        nano_default = resolve_cached_ms_dir(
+            repo_subpath = "FunAudioLLM/Fun-ASR-Nano-2512",
+            fallback = DEFAULT_NANO_MODEL,
+        )
+        tokens_by_idx, texts, durations, errors, audio_seconds, wall = _run_funasr_nano_ctc(
+            args = args,
+            rows = rows,
+            audio_root = audio_root,
+            default_model = nano_default,
+            default_hub = "ms",
+            supported_langs = NANO_SUPPORTED_LANGS,
+        )
+    elif args.mode == "mlt-ctc":
         aligner_name = ALIGNER_NAME_MLT
-        tokens_by_idx, texts, durations, errors, audio_seconds, wall = _run_mlt_ctc(
+        tokens_by_idx, texts, durations, errors, audio_seconds, wall = _run_funasr_nano_ctc(
+            args = args,
+            rows = rows,
+            audio_root = audio_root,
+            default_model = DEFAULT_MLT_MODEL,
+            default_hub = "hf",
+            supported_langs = MLT_SUPPORTED_LANGS,
+        )
+    elif args.mode == "sensevoice-ctc":
+        aligner_name = ALIGNER_NAME_SENSEVOICE
+        tokens_by_idx, texts, durations, errors, audio_seconds, wall = _run_sensevoice_ctc(
             args = args,
             rows = rows,
             audio_root = audio_root,

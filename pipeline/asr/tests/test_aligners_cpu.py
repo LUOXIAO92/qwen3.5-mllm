@@ -23,7 +23,9 @@ from pipeline.asr.align_compare import (
 from pipeline.asr.audio_io import clean_text_for_alignment
 from pipeline.asr.fun_asr_aligner import (
     align_ctc_logits,
+    encode_sensevoice_speech,
     merge_fazh_subwords,
+    merge_spm_ctc_tokens,
     merge_utf8_ctc_tokens,
 )
 from pipeline.asr.qwen3_aligner import (
@@ -34,6 +36,29 @@ from pipeline.asr.qwen3_aligner import (
     resolve_model_dir,
 )
 from pipeline.asr.timestamp_window import build_window_sample, verify_window_answer
+
+
+class _DummySpmTokenizer:
+    def __init__(self) -> None:
+        self._vocab = {1: "▁hello", 2: "▁wo", 3: "rld", 4: "今", 5: "天"}
+
+    def ids2tokens(self, ids: list[int]) -> list[str]:
+        return [self._vocab[i] for i in ids]
+
+
+class _DummySenseVoiceModel:
+    """模拟 SenseVoiceSmall：编码器输出每帧值等于帧下标，验证切去 4 个查询前缀帧。"""
+
+    def __init__(self) -> None:
+        self.lid_dict = {"auto": 0, "zh": 3, "en": 4, "ja": 11, "ko": 12}
+        self.textnorm_dict = {"withitn": 14, "woitn": 15}
+        self.embed = torch.nn.Embedding(num_embeddings = 20, embedding_dim = 8)
+
+    def encoder(self, speech: torch.Tensor, speech_lengths: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        bsz, total_t, dim = speech.shape
+        pos = torch.arange(end = total_t, dtype = speech.dtype, device = speech.device)
+        out = pos.view(1, total_t, 1).expand(bsz, total_t, dim).clone()
+        return out, speech_lengths
 
 
 class _DummyByteTokenizer:
@@ -184,6 +209,43 @@ class TestAlignersCPU(unittest.TestCase):
                 {"word": "天", "start": 0.26, "end": 0.42},
                 {"word": "hello", "start": 0.5, "end": 0.78},
                 {"word": "2", "start": 0.8, "end": 0.92},
+            ],
+        )
+
+    def test_sensevoice_prefix_frames_trimmed_and_spm_merge(self) -> None:
+        sv_model = _DummySenseVoiceModel()
+        speech = torch.zeros(size = (2, 10, 8), dtype = torch.float32)
+        speech_lengths = torch.tensor(data = [10, 6], dtype = torch.int32)
+        enc_out, enc_lens = encode_sensevoice_speech(
+            model = sv_model,
+            speech = speech,
+            speech_lengths = speech_lengths,
+            langs = ["zh", "en"],
+        )
+        # 确认切除了开头 4 个前缀帧，且输出帧长与输入语音帧长一致
+        self.assertEqual(tuple(enc_out.shape), (2, 10, 8))
+        self.assertEqual(enc_lens.tolist(), [10, 6])
+        self.assertEqual(float(enc_out[0, 0, 0].item()), 4.0)
+        self.assertEqual(float(enc_out[1, 5, 0].item()), 9.0)
+
+        spm_tok = _DummySpmTokenizer()
+        merged = merge_spm_ctc_tokens(
+            raw_items = [
+                (1, 0.06, 0.24),
+                (2, 0.30, 0.42),
+                (3, 0.42, 0.60),
+                (4, 0.66, 0.78),
+                (5, 0.78, 0.90),
+            ],
+            tokenizer = spm_tok,
+        )
+        self.assertEqual(
+            merged,
+            [
+                {"word": "hello", "start": 0.06, "end": 0.24},
+                {"word": "world", "start": 0.30, "end": 0.60},
+                {"word": "今", "start": 0.66, "end": 0.78},
+                {"word": "天", "start": 0.78, "end": 0.90},
             ],
         )
 

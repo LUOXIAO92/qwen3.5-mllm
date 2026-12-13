@@ -311,3 +311,13 @@ flock <工作目录>/gpu.lock python -m pipeline.opd.train \
     --max-steps <步数> --lr <projector学习率> --language-model-lr <语言模型学习率> \
     --gradient-checkpointing --offload-optimizer
 ```
+
+## 11. 强制打轴与时间段窗口验证（#81）
+
+为生成全模态在线蒸馏（OPD）所需的外部词级时间轴验证集与时间段问答基准，流水线在 `pipeline/asr/` 提供了统一的音频/视频读入、强制打轴封装、选窗判分与跨分词对比工具。通用读入逻辑位于 `pipeline/asr/audio_io.py`，按 `offset_s` 与 `duration_s` 在内存中截取 16 kHz 单声道波形（视频音轨通过 `torchcodec.decoders.AudioDecoder` 解码），同时清理标点符号并保留泰语、阿拉伯语组合音标与英文撇号，供打轴与转写模块共用。
+
+`pipeline/asr/qwen3_aligner.py` 在 `envs/asr-qwen3`（`transformers` 5.16.1 加 `nagisa`、`soynlp`）中加载本地缓存的 `Qwen/Qwen3-ForcedAligner-0.6B`（`bfloat16`），覆盖 `zh`、`yue`、`en`、`de`、`es`、`fr`、`it`、`pt`、`ru`、`ko`、`ja` 共 11 种语言，最长支持 300 秒音频。加载阶段自动将原版嵌套 `thinker_config` 与 `thinker.*` 权重键名映射到原生 `Qwen3ASRForTokenClassification`，并将特征提取器显式替换为 `Qwen3ASRFeatureExtractor`（使 mel 帧长度右补齐到 `2 * n_window = 100` 的整数倍），随后以 `<|audio_start|><|audio_pad|><|audio_end|>` 加双 `<timestamp>` 槽位进行单次非自回归前向推理，以 80 ms 离散时间桶输出字/词级时间戳。
+
+`pipeline/asr/fun_asr_aligner.py` 在 `envs/asr-funasr-mlt` 中提供三套 FunASR 对照打轴模式。`--mode nano-ctc` 加载 ModelScope `FunAudioLLM/Fun-ASR-Nano-2512`（支持 `zh`、`en`、`ja`），通过 50 层 SANM 编码器与 5 层 `ctc_decoder` 得到 60 ms 帧移的对数概率，再用 `torchaudio.functional.forced_align` 对齐参考文本并合并跨字节 BPE 子词。`--mode sensevoice-ctc` 加载 ModelScope `iic/SenseVoiceSmall`（支持 `zh`、`en`、`ja`、`ko`），在编码后切去开头 4 个查询前缀帧以消除 0.24 秒整体偏移，再以 60 ms CTC 对齐 SentencePiece 子词。`--mode fa-zh` 加载本地缓存的 `iic/speech_timestamp_prediction-v1-16k-offline`（`float32`），利用 30 层 SANM 与 3 倍升采样 `CifPredictorV3` 输出 20 ms 分辨率的中文时间戳。
+
+`pipeline/asr/timestamp_window.py` 复用 `pipeline/eval/makesense_ts.py` 的选窗与边界容差规则，提供 `select` 与 `judge` 两个独立子命令：`select` 在词级时间轴中按时长占比 `0.3–0.6` 固定随机选窗，将起止边界取一位小数并生成纯文本词级时间戳 JSON 与窗口内原话（不向音频标记之间插入时间标记）；`judge` 以容差 `τ = 0.15` 秒检查模型回答是否完整命中窗口内部且未带出窗口外相邻词，输出 `ok`、`leak` 或 `miss` 判定。`pipeline/asr/align_compare.py` 则将不同分词粒度的词表统一展开为规范化字符序列对齐，统计 `|Δstart|` 与 `|Δend|` 分位数、超 0.15 秒比例、短语音与长视频首尾 25% 漂移、零时长词比例及时间窗口词集一致率。
