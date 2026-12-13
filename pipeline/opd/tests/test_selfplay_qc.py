@@ -203,6 +203,19 @@ class GenerateAndSampleTest(unittest.TestCase):
             )
             self.assertTrue(q_summary["dry_run"])
 
+            for mode in ("text", "mm"):
+                settings = generate_questions.build_vllm_settings(mode = mode, stop_ids = [248044, 248046], max_prompt = 1024)
+                for req_key in (
+                    "gpu_memory_utilization",
+                    "max_num_seqs",
+                    "max_num_batched_tokens",
+                    "inflight_factor",
+                    "max_inflight",
+                    "limit_mm_per_prompt",
+                    "seed",
+                ):
+                    self.assertIn(req_key, settings)
+
             questions_path = root / "questions.jsonl"
             write_jsonl(path = questions_path, rows = direct)
             a_summary = sample_answers.run_sample_answers(

@@ -104,11 +104,13 @@ def validate_generated_question(pool_id: int, row: dict, text: str) -> str | Non
 def build_generation_jobs(
     pools_rows: list[dict],
     aligned_by_id: dict[str, dict] | None = None,
+    windows_by_id: dict[str, dict] | None = None,
 ) -> tuple[list[dict], list[dict]]:
     """把 5 类原始素材拆分为：已自带题目的直通样本 + 需调用原始 Qwen3.5-2B 造题的请求列表。"""
     direct_items = []
     gen_jobs = []
     aligned = aligned_by_id or {}
+    windows = windows_by_id or {}
 
     for row in pools_rows:
         pool_id = int(row["pool"])
@@ -182,29 +184,48 @@ def build_generation_jobs(
                 ],
             })
         elif pool_id == 5:
-            align = aligned.get(sid)
-            if not align or not align.get("tokens"):
-                continue
-            tokens = align["tokens"]
+            win_sample = windows.get(sid)
+            if win_sample is None:
+                align = aligned.get(sid)
+                if not align or not align.get("tokens"):
+                    continue
+                try:
+                    from pipeline.asr import timestamp_window
+
+                    win_sample = timestamp_window.build_window_sample(
+                        tokens = align["tokens"],
+                        duration_s = float(row["duration_s"]),
+                        lang = row["lang"],
+                        key = f"{selfplay.SEED}-{sid}",
+                    )
+                except ImportError:
+                    win = makesense_ts.pick_window(
+                        tokens = align["tokens"],
+                        duration = float(row["duration_s"]),
+                        low = 0.3,
+                        high = 0.6,
+                        key = f"{selfplay.SEED}-{sid}",
+                    )
+                    win_sample = {**win, "tokens": align["tokens"]}
+            tokens = win_sample["tokens"]
             duration = float(row["duration_s"])
-            win = makesense_ts.pick_window(
-                tokens = tokens,
-                duration = duration,
-                low = 0.3,
-                high = 0.6,
-                key = sid,
-            )
             question = format_time_window_question(
                 lang = row["lang"],
-                start_s = win["start"],
-                end_s = win["end"],
+                start_s = win_sample["start"],
+                end_s = win_sample["end"],
             )
             q_obj = {
-                **win,
+                "first": win_sample["first"],
+                "last": win_sample["last"],
+                "start": win_sample["start"],
+                "end": win_sample["end"],
+                "coverage": win_sample.get("coverage"),
+                "in_range": win_sample.get("in_range"),
+                "proper": win_sample.get("proper"),
                 "tokens": tokens,
                 "duration": duration,
             }
-            ts_json = makesense_ts.timestamps_json(tokens = tokens)
+            ts_json = win_sample.get("timestamps_json") or makesense_ts.timestamps_json(tokens = tokens)
             if row["media_type"] == "audio":
                 student_content = [{"type": "audio", "path": row["audio_path"]}, {"type": "text", "text": question}]
                 teacher_content = [{"type": "text", "text": f"{ts_json}\n\n{question}"}]
@@ -231,22 +252,31 @@ def build_generation_jobs(
     return direct_items, gen_jobs
 
 
-def _vllm_sampling_settings(mode: str, stop_ids: list, max_prompt: int) -> dict:
+def build_vllm_settings(mode: str, stop_ids: list, max_prompt: int) -> dict:
+    """构造完整的 mm_vllm_worker job 设置（含资源参数与固定模型卡非思考采样参数）。"""
     preset = selfplay.QUESTION_GEN_SAMPLING[mode]
     return {
         "max_tokens": preset["max_tokens"],
         "stop_token_ids": stop_ids,
+        "gpu_memory_utilization": 0.8,
+        "max_model_len": min(262144, max_prompt + preset["max_tokens"] + 32),
+        "max_num_seqs": 128,
+        "max_num_batched_tokens": 16384,
+        "inflight_factor": 1.25,
+        "max_inflight": 16,
+        "seed": selfplay.SEED,
         "temperature": preset["temperature"],
         "top_p": preset["top_p"],
         "top_k": preset["top_k"],
         "min_p": preset["min_p"],
         "presence_penalty": preset["presence_penalty"],
         "repetition_penalty": preset["repetition_penalty"],
-        "max_model_len": min(262144, max_prompt + preset["max_tokens"] + 32),
+        "limit_mm_per_prompt": {"image": 1, "video": 1, "audio": 0, "av": 0} if mode == "mm" else {"image": 0, "video": 0, "audio": 1, "av": 0},
+        "mm_processor_kwargs": {"cap_pixels_per_frame": True} if mode == "mm" else {},
         "loop_check_every": selfplay.LOOP_CHECK_EVERY,
         "loop_near_wait": selfplay.LOOP_NEAR_WAIT,
         "return_prompt_ids": False,
-        "skip_mm_profiling": False,
+        "skip_mm_profiling": mode != "mm",
         "log_every": 30.0,
     }
 
@@ -345,7 +375,9 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
     parser.add_argument("--out-dir", required = True, type = Path, help = "输出目录")
     parser.add_argument("--model-dir", default = Path("qwen3.5-2b-mllm"), type = Path, help = "原始 Qwen3.5-2B 融合模型目录")
     parser.add_argument("--aligned-jsonl", default = None, type = Path, help = "#81 产出的第 4/5 类词级时间戳 JSONL")
+    parser.add_argument("--windows-jsonl", default = None, type = Path, help = "pipeline.asr.timestamp_window select 输出的第 5 类窗口 JSONL")
     parser.add_argument("--tts-results", default = None, type = Path, help = "第 2 类前 25 条的 TTS 合成结果 results.jsonl")
+    parser.add_argument("--attach-tts-only", action = "store_true", help = "仅将 --tts-results 挂载到已生成的 out-dir/questions.jsonl")
     parser.add_argument("--export-dir", default = None, type = Path)
     parser.add_argument("--job-dir", default = None, type = Path)
     parser.add_argument("--docker-home", default = None, type = Path)
@@ -355,13 +387,29 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
 
 
 def run_generate_questions(args: argparse.Namespace) -> dict:
+    if args.attach_tts_only:
+        if args.tts_results is None or not args.tts_results.exists():
+            raise SystemExit("--attach-tts-only 需要有效的 --tts-results。")
+        q_path = args.out_dir / "questions.jsonl"
+        items = attach_tts_audio(items = read_jsonl(path = q_path), tts_results_path = args.tts_results)
+        write_jsonl(path = q_path, rows = items)
+        return {"total": len(items), "attached_tts": sum(1 for r in items if r.get("needs_tts"))}
+
     pools_rows = read_jsonl(path = args.pools)
     aligned_by_id = {}
     if args.aligned_jsonl is not None and args.aligned_jsonl.exists():
         for row in read_jsonl(path = args.aligned_jsonl):
             aligned_by_id[row["sample_id"]] = row
+    windows_by_id = {}
+    if args.windows_jsonl is not None and args.windows_jsonl.exists():
+        for row in read_jsonl(path = args.windows_jsonl):
+            windows_by_id[row["sample_id"]] = row
 
-    direct_items, gen_jobs = build_generation_jobs(pools_rows = pools_rows, aligned_by_id = aligned_by_id)
+    direct_items, gen_jobs = build_generation_jobs(
+        pools_rows = pools_rows,
+        aligned_by_id = aligned_by_id,
+        windows_by_id = windows_by_id,
+    )
     if args.dry_run:
         summary = {
             "dry_run": True,
@@ -429,10 +477,7 @@ def run_generate_questions(args: argparse.Namespace) -> dict:
                             else {}
                         ),
                     })
-                settings = _vllm_sampling_settings(mode = mode, stop_ids = stop_ids, max_prompt = max_prompt)
-                if mode == "mm":
-                    settings["limit_mm_per_prompt"] = {"image": 1, "video": 1, "audio": 0, "av": 0}
-                    settings["mm_processor_kwargs"] = {"cap_pixels_per_frame": True}
+                settings = build_vllm_settings(mode = mode, stop_ids = stop_ids, max_prompt = max_prompt)
                 results, _ = mm_vllm.run_mm_job(
                     model_path = export_dir,
                     requests = requests,
