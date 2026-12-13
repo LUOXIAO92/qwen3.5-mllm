@@ -9,7 +9,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import numpy as np
 import torch
+from transformers import AutoProcessor, Qwen3ASRFeatureExtractor
 
 from pipeline.asr.align_compare import (
     align_char_spans,
@@ -27,7 +29,9 @@ from pipeline.asr.fun_asr_aligner import (
 from pipeline.asr.qwen3_aligner import (
     build_align_prompt,
     build_hf_config_from_thinker,
+    build_qwen3_feature_extractor,
     map_thinker_state_dict,
+    resolve_model_dir,
 )
 from pipeline.asr.timestamp_window import build_window_sample, verify_window_answer
 
@@ -111,6 +115,24 @@ class TestAlignersCPU(unittest.TestCase):
             prompt,
             "<|audio_start|><|audio_pad|><|audio_end|>你好<timestamp><timestamp>世界<timestamp><timestamp>",
         )
+
+    def test_qwen3_feature_extractor_pads_to_100_frames(self) -> None:
+        model_dir = resolve_model_dir(model_id_or_path = "Qwen/Qwen3-ForcedAligner-0.6B")
+        processor = AutoProcessor.from_pretrained(
+            pretrained_model_name_or_path = str(model_dir),
+            local_files_only = True,
+        )
+        processor.feature_extractor = build_qwen3_feature_extractor(n_window = 50)
+        self.assertIsInstance(processor.feature_extractor, Qwen3ASRFeatureExtractor)
+
+        # 2.816s -> 45056 采样点 -> 281 mel 帧（非整秒、非 100 整数倍），应右补齐到 300 帧
+        wav = np.zeros(shape = int(2.816 * 16000), dtype = np.float32)
+        prompt = build_align_prompt(word_list = ["hello", "world"])
+        inputs = processor(text = [prompt], audio = [wav])
+        self.assertEqual(inputs["input_features"].shape[-1] % 100, 0)
+        self.assertEqual(inputs["input_features"].shape[-1], 300)
+        self.assertEqual(inputs["input_features_mask"].shape[-1], 300)
+        self.assertEqual(int(inputs["input_features_mask"].sum().item()), 281)
 
     def test_clean_text_and_funasr_postprocess(self) -> None:
         cleaned = clean_text_for_alignment(text = "Olá, it's 100%! 今天天气很好。")

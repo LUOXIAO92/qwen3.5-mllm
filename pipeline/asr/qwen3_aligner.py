@@ -31,6 +31,7 @@ from safetensors import safe_open
 from transformers import (
     AutoProcessor,
     Qwen3ASRConfig,
+    Qwen3ASRFeatureExtractor,
     Qwen3ASRForTokenClassification,
 )
 
@@ -146,6 +147,18 @@ def _load_safetensors_state(model_dir: Path) -> dict[str, torch.Tensor]:
     return state
 
 
+def build_qwen3_feature_extractor(n_window: int = 50) -> Qwen3ASRFeatureExtractor:
+    """构造将 mel 帧右补齐到 2 * n_window 整数倍的 Qwen3ASRFeatureExtractor。"""
+    return Qwen3ASRFeatureExtractor(
+        feature_size = 128,
+        sampling_rate = SAMPLE_RATE,
+        hop_length = 160,
+        n_fft = 400,
+        dither = 0.0,
+        n_window = n_window,
+    )
+
+
 def load_qwen3_aligner(
     model_id_or_path: str,
     device: str = "cuda",
@@ -164,6 +177,8 @@ def load_qwen3_aligner(
     processor.timestamp_segment_time = segment_ms
 
     if "thinker_config" in raw_cfg:
+        n_window = int(raw_cfg["thinker_config"]["audio_config"].get("n_window", 50))
+        processor.feature_extractor = build_qwen3_feature_extractor(n_window = n_window)
         cfg = build_hf_config_from_thinker(raw_cfg = raw_cfg)
         model = Qwen3ASRForTokenClassification(config = cfg).to(dtype = dtype)
         raw_state = _load_safetensors_state(model_dir = model_dir)
@@ -172,6 +187,9 @@ def load_qwen3_aligner(
         model = model.to(device = device).eval()
         ts_token_id = int(raw_cfg.get("timestamp_token_id", DEFAULT_TIMESTAMP_TOKEN_ID))
     else:
+        n_window = int(raw_cfg.get("audio_config", {}).get("n_window", 50))
+        if not isinstance(processor.feature_extractor, Qwen3ASRFeatureExtractor):
+            processor.feature_extractor = build_qwen3_feature_extractor(n_window = n_window)
         model = Qwen3ASRForTokenClassification.from_pretrained(
             pretrained_model_name_or_path = str(model_dir),
             dtype = dtype,
