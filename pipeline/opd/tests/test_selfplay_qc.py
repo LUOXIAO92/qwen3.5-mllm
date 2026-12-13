@@ -194,6 +194,96 @@ class GenerateAndSampleTest(unittest.TestCase):
             self.assertNotIn("seconds>", student_text)
             self.assertNotIn("seconds>", teacher_text)
             self.assertIn('[{"word":', teacher_text)
+            self.assertIn("\n\nReference answer: ", teacher_text)
+            self.assertIn(p5_item["q"]["window_text"], teacher_text)
+
+            # 中文第 5 类样本须包含「参考答案：{window_text}」
+            p5_zh_pool = [
+                {
+                    "sample_id": "p5-av-zh-00",
+                    "pool": 5,
+                    "media_type": "av",
+                    "lang": "zh",
+                    "av_source_path": str(root / "v.mp4"),
+                    "av_prep": {"frames": "f.npy", "audio": "a.npy", "meta": "m.json"},
+                    "video_frames": str(root / "f.npy"),
+                    "video_meta": {
+                        "total_num_frames": 60,
+                        "fps": 2.0,
+                        "duration": 30.0,
+                        "width": 640,
+                        "height": 360,
+                        "frames_indices": list(range(0, 60, 1)),
+                    },
+                    "duration_s": 30.0,
+                }
+            ]
+            p5_zh_aligned = {
+                "p5-av-zh-00": {
+                    "sample_id": "p5-av-zh-00",
+                    "tokens": [
+                        {"word": "今天", "start": 1.0, "end": 3.0},
+                        {"word": "天气", "start": 4.0, "end": 8.0},
+                        {"word": "很好", "start": 10.0, "end": 16.0},
+                        {"word": "适合", "start": 18.0, "end": 22.0},
+                        {"word": "散步", "start": 24.0, "end": 28.0},
+                    ],
+                }
+            }
+            p5_zh_direct, _ = generate_questions.build_generation_jobs(
+                pools_rows = p5_zh_pool,
+                aligned_by_id = p5_zh_aligned,
+            )
+            zh_teacher = p5_zh_direct[0]["teacher_content"][-1]["text"]
+            self.assertIn("\n\n参考答案：", zh_teacher)
+            self.assertIn(p5_zh_direct[0]["q"]["window_text"], zh_teacher)
+
+            # 视频造题 max_model_len 必须大于展开后的视觉 token 长度
+            from pipeline.eval import mm_local
+
+            fake_prompter = mm_local.Prompter.__new__(mm_local.Prompter)
+            fake_prompter.stamp_cache = {}
+            fake_prompter.tokenizer = type(
+                "FakeTok",
+                (),
+                {"encode": staticmethod(lambda text, add_special_tokens = False: list(range(5)))},
+            )()
+            video_meta = {
+                "total_num_frames": 120,
+                "fps": 2.0,
+                "duration": 60.0,
+                "width": 640,
+                "height": 480,
+                "frames_indices": list(range(120)),
+            }
+            video_content = [{"type": "video", "frames": "v.npy", "meta": video_meta}, {"type": "text", "text": "Q?"}]
+            expanded_len = fake_prompter.expected_len(ids = list(range(40)), content = video_content)
+            self.assertGreater(expanded_len, 10000)
+            v_settings = generate_questions.build_vllm_settings(
+                mode = "mm",
+                stop_ids = [248044, 248046],
+                max_prompt = expanded_len + 64,
+            )
+            self.assertGreater(v_settings["max_model_len"], expanded_len)
+
+            # sample_answers 构造教师视图与采样分组绝不能包含 audio/av
+            p2_audio_item = {
+                "sample_id": "p2-v2b-00",
+                "pool": 2,
+                "lang": "zh",
+                "modality": "audio",
+                "student_content": [{"type": "audio", "path": str(root / "a.flac")}],
+                "teacher_content": [{"type": "text", "text": "转写内容\n\n请总结"}],
+            }
+            manifest_rows = sample_answers.build_answer_manifest(questions = [p2_audio_item, p5_zh_direct[0]])
+            self.assertEqual(sample_answers.sampling_key_for(item = p2_audio_item, thinking = True), "text_think")
+            self.assertEqual(sample_answers.sampling_key_for(item = p5_zh_direct[0], thinking = False), "mm_nothink")
+            teacher_view = sample_answers.build_teacher_view(items = manifest_rows)
+            for row in teacher_view:
+                modalities = {p["type"] for p in row["student_content"]}
+                self.assertFalse(modalities & {"audio", "av"})
+                with self.assertRaises(ValueError):
+                    sample_answers.build_teacher_view(items = [{**row, "teacher_content": [{"type": "audio", "path": "x.flac"}]}])
 
             q_out = root / "q_out"
             q_summary = generate_questions.run_generate_questions(

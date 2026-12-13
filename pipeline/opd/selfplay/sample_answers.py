@@ -23,12 +23,33 @@ from pipeline.opd.store import read_jsonl, write_jsonl
 
 
 def sampling_key_for(item: dict, thinking: bool) -> str:
-    """根据题目是否为纯文本与是否思考，映射到模型卡采样预设键名。"""
-    modality = str(item.get("modality") or "text")
-    is_text = modality == "text"
-    if is_text:
-        return "text_think" if thinking else "text_nothink"
-    return "mm_think" if thinking else "mm_nothink"
+    """按特权教师输入是否包含视觉模态（image/video）与是否思考，映射到模型卡采样预设键名。"""
+    content = item.get("teacher_content") or item.get("student_content") or []
+    modalities = {part.get("type") for part in content if part.get("type") != "text"}
+    forbidden = modalities & {"audio", "av"}
+    if forbidden:
+        raise ValueError(f"特权教师输入不允许包含音频或音视频模态：{sorted(forbidden)}")
+    has_vision = bool(modalities & {"image", "video"})
+    if has_vision:
+        return "mm_think" if thinking else "mm_nothink"
+    return "text_think" if thinking else "text_nothink"
+
+
+def build_teacher_view(items: list[dict]) -> list[dict]:
+    """构造无音频特权教师视角清单副本，严禁把含 audio/av 的 student_content 送给原始 Qwen3.5-2B。"""
+    view = []
+    for item in items:
+        teacher_content = item["teacher_content"]
+        modalities = {part.get("type") for part in teacher_content if part.get("type") != "text"}
+        forbidden = modalities & {"audio", "av"}
+        if forbidden:
+            raise ValueError(f"{item.get('sample_id')} 的 teacher_content 含禁止模态：{sorted(forbidden)}")
+        view.append({
+            **item,
+            "student_content": teacher_content,
+            "system": item.get("teacher_system", item.get("system")),
+        })
+    return view
 
 
 def build_answer_manifest(questions: list[dict], modes: tuple = ("nothink", "think")) -> list[dict]:
@@ -141,19 +162,20 @@ def run_sample_answers(args: argparse.Namespace) -> dict:
     try:
         for group_name, items in groups.items():
             preset = selfplay.ANSWER_SAMPLING[group_name]
+            teacher_items = build_teacher_view(items = items)
             base_prompts = {
-                item["sample_id"]: prompter.ids(
+                t_item["sample_id"]: prompter.ids(
                     text = render_messages(
                         processor = prompter.processor,
-                        content = item["student_content"],
-                        thinking = bool(item["thinking"]),
-                        system = item.get("system"),
+                        content = t_item["student_content"],
+                        thinking = bool(t_item["thinking"]),
+                        system = t_item.get("system"),
                     )
                 )
-                for item in items
+                for t_item in teacher_items
             }
             sm = RolloutStateMachine(
-                items = items,
+                items = teacher_items,
                 base_prompt_ids = base_prompts,
                 max_tokens = preset["max_tokens"],
                 max_resamples = args.max_resamples,
@@ -163,9 +185,9 @@ def run_sample_answers(args: argparse.Namespace) -> dict:
                 temperature = preset["temperature"],
                 top_p = preset["top_p"],
             )
-            items_by_id = {item["sample_id"]: item for item in items}
-            limits = rollout_mm_limits(items = items)
-            mounts = collect_mounts(items = items)
+            teacher_by_id = {t_item["sample_id"]: t_item for t_item in teacher_items}
+            limits = rollout_mm_limits(items = teacher_items)
+            mounts = collect_mounts(items = teacher_items)
             round_idx = 0
             while sm.has_pending():
                 requests = sm.current_requests()
@@ -173,7 +195,7 @@ def run_sample_answers(args: argparse.Namespace) -> dict:
                     expected_prompt_len(
                         prompter = prompter,
                         ids = req["prompt_token_ids"],
-                        content = items_by_id[req["sample_id"]]["student_content"],
+                        content = teacher_by_id[req["sample_id"]]["student_content"],
                     )
                     for req in requests
                 )

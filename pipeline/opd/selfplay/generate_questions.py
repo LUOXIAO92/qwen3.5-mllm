@@ -156,10 +156,11 @@ def build_generation_jobs(
         elif pool_id == 3:
             if row["media_type"] == "image":
                 meta_prompt = IMAGE_META_PROMPTS[row["image_domain"]]
+                img_part = {"type": "image", "path": row["image_path"], "tokens": int(row.get("tokens") or 1024)}
                 gen_jobs.append({
                     "row": row,
                     "mode": "mm",
-                    "content": [{"type": "image", "path": row["image_path"]}, {"type": "text", "text": meta_prompt}],
+                    "content": [img_part, {"type": "text", "text": meta_prompt}],
                 })
             else:
                 gen_jobs.append({
@@ -214,6 +215,10 @@ def build_generation_jobs(
                 start_s = win_sample["start"],
                 end_s = win_sample["end"],
             )
+            window_text = win_sample.get("window_text") or makesense_ts.join_words(
+                words = [str(tokens[i]["word"]) for i in range(win_sample["first"], win_sample["last"] + 1)],
+                lang = row["lang"],
+            )
             q_obj = {
                 "first": win_sample["first"],
                 "last": win_sample["last"],
@@ -222,13 +227,16 @@ def build_generation_jobs(
                 "coverage": win_sample.get("coverage"),
                 "in_range": win_sample.get("in_range"),
                 "proper": win_sample.get("proper"),
+                "window_text": window_text,
                 "tokens": tokens,
                 "duration": duration,
             }
             ts_json = win_sample.get("timestamps_json") or makesense_ts.timestamps_json(tokens = tokens)
+            ref_answer = f"参考答案：{window_text}" if row["lang"] == "zh" else f"Reference answer: {window_text}"
+            teacher_text = f"{ts_json}\n\n{question}\n\n{ref_answer}"
             if row["media_type"] == "audio":
                 student_content = [{"type": "audio", "path": row["audio_path"]}, {"type": "text", "text": question}]
-                teacher_content = [{"type": "text", "text": f"{ts_json}\n\n{question}"}]
+                teacher_content = [{"type": "text", "text": teacher_text}]
                 modality = "audio"
             else:
                 student_content = [
@@ -237,7 +245,7 @@ def build_generation_jobs(
                 ]
                 teacher_content = [
                     {"type": "video", "frames": row["video_frames"], "meta": row["video_meta"]},
-                    {"type": "text", "text": f"{ts_json}\n\n{question}"},
+                    {"type": "text", "text": teacher_text},
                 ]
                 modality = "av"
             direct_items.append({
@@ -315,7 +323,10 @@ def _finalize_generated_item(job: dict, text: str) -> dict:
         }
     if pool_id == 3:
         if row["media_type"] == "image":
-            content = [{"type": "image", "path": row["image_path"]}, {"type": "text", "text": text}]
+            content = [
+                {"type": "image", "path": row["image_path"], "tokens": int(row.get("tokens") or 1024)},
+                {"type": "text", "text": text},
+            ]
             modality = "image"
         else:
             content = [
@@ -456,7 +467,8 @@ def run_generate_questions(args: argparse.Namespace) -> dict:
                 for idx, job in enumerate(pending):
                     prompt_text = prompter.render(content = job["content"], thinking = False)
                     ids = prompter.ids(text = prompt_text)
-                    max_prompt = max(max_prompt, len(ids) + 512)
+                    expanded_len = prompter.expected_len(ids = ids, content = job["content"])
+                    max_prompt = max(max_prompt, expanded_len + 64)
                     requests.append({
                         "index": idx,
                         "sample_id": job["row"]["sample_id"],
