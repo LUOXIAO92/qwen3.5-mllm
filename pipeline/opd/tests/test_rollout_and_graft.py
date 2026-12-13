@@ -155,6 +155,97 @@ class RolloutStateMachineTest(unittest.TestCase):
                 sm.clean["s-path-a"]["gen_ids"],
             )
 
+    def test_mixed_thinking_nothink_sampling_params(self):
+        """同一批混排思考与非思考样本时，按各自配置发出 per-request temperature 与 top_p 并由 sampling_params 正确覆盖。"""
+        from pipeline.eval.vllm_generate import sampling_params
+
+        items = [
+            {
+                "sample_id": "m-nothink",
+                "modality": "text",
+                "thinking": False,
+                "student_content": [{"type": "text", "text": "Answer concisely."}],
+                "teacher_content": [{"type": "text", "text": "Answer concisely."}],
+            },
+            {
+                "sample_id": "m-think",
+                "modality": "text",
+                "thinking": True,
+                "student_content": [{"type": "text", "text": "Reason step by step."}],
+                "teacher_content": [{"type": "text", "text": "Reason step by step."}],
+            },
+        ]
+        sm = RolloutStateMachine(
+            items = items,
+            base_prompt_ids = {"m-nothink": [10, 11], "m-think": [10, 12]},
+            max_tokens = 256,
+            max_resamples = 2,
+            rollback_tokens = 32,
+            seed_base = 1234,
+            seed_step = 100,
+            temperature = 1.0,
+            top_p = 0.95,
+            nothink_temperature = 0.7,
+            nothink_top_p = 0.8,
+        )
+        reqs_0 = {req["sample_id"]: req for req in sm.current_requests()}
+        self.assertEqual(reqs_0["m-nothink"]["temperature"], 0.7)
+        self.assertEqual(reqs_0["m-nothink"]["top_p"], 0.8)
+        self.assertEqual(reqs_0["m-think"]["temperature"], 1.0)
+        self.assertEqual(reqs_0["m-think"]["top_p"], 0.95)
+
+        class FakeSamplingParams:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+
+        job = {
+            "temperature": 1.0,
+            "top_p": 0.95,
+            "top_k": 20,
+            "min_p": 0.0,
+            "presence_penalty": 1.5,
+            "repetition_penalty": 1.0,
+            "max_tokens": 256,
+            "stop_token_ids": [248044, 248046],
+        }
+        sp_nothink = sampling_params(
+            SamplingParams = FakeSamplingParams,
+            final_only = "DELTA",
+            job = job,
+            seed = 1,
+            request = reqs_0["m-nothink"],
+        )
+        self.assertEqual(sp_nothink.kwargs["temperature"], 0.7)
+        self.assertEqual(sp_nothink.kwargs["top_p"], 0.8)
+        self.assertEqual(sp_nothink.kwargs["top_k"], 20)
+        sp_override = sampling_params(
+            SamplingParams = FakeSamplingParams,
+            final_only = "DELTA",
+            job = job,
+            seed = 2,
+            request = {
+                "top_k": 40,
+                "min_p": 0.05,
+                "presence_penalty": 2.0,
+                "repetition_penalty": 1.1,
+            },
+        )
+        self.assertEqual(sp_override.kwargs["temperature"], 1.0)
+        self.assertEqual(sp_override.kwargs["top_p"], 0.95)
+        self.assertEqual(sp_override.kwargs["top_k"], 40)
+        self.assertEqual(sp_override.kwargs["min_p"], 0.05)
+        self.assertEqual(sp_override.kwargs["presence_penalty"], 2.0)
+        self.assertEqual(sp_override.kwargs["repetition_penalty"], 1.1)
+
+        # 触发重采后仍保持各自模式下的采样参数
+        sm.step(results_by_sample_id = {
+            "m-nothink": {"token_ids": [1, 2, 3], "finish_reason": "loop", "loop_kind": "near", "loop_onset": 1},
+            "m-think": {"token_ids": [4, 5, 248046], "finish_reason": "stop"},
+        })
+        reqs_1 = {req["sample_id"]: req for req in sm.current_requests()}
+        self.assertEqual(reqs_1["m-nothink"]["temperature"], 0.7)
+        self.assertEqual(reqs_1["m-nothink"]["top_p"], 0.8)
+
 
 @unittest.skipUnless((MODEL_DIR / "config.json").exists(), "需要阶段 1 模型目录中的代码与配置")
 class CrossModalGraftAndScoreTest(unittest.TestCase):

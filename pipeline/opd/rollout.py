@@ -160,6 +160,10 @@ class RolloutStateMachine:
         rollback_tokens: int,
         seed_base: int,
         seed_step: int,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        nothink_temperature: float | None = None,
+        nothink_top_p: float | None = None,
     ):
         self.items = {item["sample_id"]: item for item in items}
         self.order = [item["sample_id"] for item in items]
@@ -169,6 +173,10 @@ class RolloutStateMachine:
         self.rollback_tokens = int(rollback_tokens)
         self.seed_base = int(seed_base)
         self.seed_step = int(seed_step)
+        self.temperature = temperature
+        self.top_p = top_p
+        self.nothink_temperature = nothink_temperature
+        self.nothink_top_p = nothink_top_p
 
         self.attempt = {sid: 0 for sid in self.order}
         self.pending = {
@@ -191,6 +199,17 @@ class RolloutStateMachine:
     def has_pending(self) -> bool:
         return bool(self.pending)
 
+    def _sampling_overrides(self, item: dict) -> dict:
+        thinking = bool(item.get("thinking", False))
+        overrides = {}
+        temp = self.temperature if thinking or self.nothink_temperature is None else self.nothink_temperature
+        top_p = self.top_p if thinking or self.nothink_top_p is None else self.nothink_top_p
+        if temp is not None:
+            overrides["temperature"] = float(temp)
+        if top_p is not None:
+            overrides["top_p"] = float(top_p)
+        return overrides
+
     def current_requests(self) -> list:
         requests = []
         for index, sample_id in enumerate(self.order):
@@ -205,6 +224,7 @@ class RolloutStateMachine:
                 "seed": state["seed"],
                 "prompt_token_ids": prompt_ids,
                 "max_tokens": state["max_tokens"],
+                **self._sampling_overrides(item = item),
                 **build_media_fields(content = item["student_content"]),
             })
         return requests
@@ -582,6 +602,18 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--temperature", required = True, type = float)
     parser.add_argument("--top-p", required = True, type = float)
+    parser.add_argument(
+        "--nothink-temperature",
+        type = float,
+        default = None,
+        help = "非思考样本（thinking == False）使用的采样温度，未给时沿用 --temperature",
+    )
+    parser.add_argument(
+        "--nothink-top-p",
+        type = float,
+        default = None,
+        help = "非思考样本（thinking == False）使用的 top_p，未给时沿用 --top-p",
+    )
     parser.add_argument("--top-k", required = True, type = int)
     parser.add_argument("--min-p", required = True, type = float)
     parser.add_argument("--presence-penalty", required = True, type = float)
@@ -655,6 +687,10 @@ def run_rollout(args: argparse.Namespace, log = print) -> dict:
         rollback_tokens = args.rollback_tokens,
         seed_base = args.seed_base,
         seed_step = args.seed_step,
+        temperature = args.temperature,
+        top_p = args.top_p,
+        nothink_temperature = args.nothink_temperature,
+        nothink_top_p = args.nothink_top_p,
     )
 
     if args.dry_run:

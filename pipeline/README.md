@@ -286,3 +286,28 @@ FILTER=noloop SYS_META=eval=20,train=703 SYS_THINK_META=eval=20,train=128 \
 | `shard-<编号>.lp.f32` | float32 | 实际生成的 token 的对数概率 |
 
 每个生成 token 占 200 字节。只有 `samples.jsonl` 中 `keep` 为真的样本做了计算（已完成的样本记在 `teacher/progress.jsonl`）；free_chat_think 中没有写出 `</think>` 的样本仍在 `raw/` 中，对应的行没有计算，读取时以 `keep` 为准。参考模型给前 32 个 token 的概率是 `p_i = exp(top_lp_i)`，前 32 个之外的尾部概率总量是 `1 - Σ p_i`；原始 logit 是 `top_lp_i + lse`，需要换温度时可以由它重新计算前 32 个的相对概率。对数概率用 float16 存放，概率最高的几个 token 对数概率接近 0，误差最小（绝对值小于 1 时误差不超过 0.0005）。用 top-32 近似 KL 时，常见的两种写法是只在前 32 个上把参考分布重新归一化，或者把尾部概率并成一个「其他」类别，两者都偏离完整的 KL，偏差大小取决于尾部概率，`report` 给出了它的分布。`lp.f32` 取负后的平均值就是参考模型在这些文本上的每 token 负对数似然，`report` 用它给出评测集的基线（`teacher_nll`）。两个目录各有自己的 `summary.md`：`replay-unfiltered/` 的汇总给出全部生成样本的长度、达到上限的数量、循环比例和语言分布；`replay-noloop/` 的汇总给出保留与丢弃的样本数和 token 数、保留样本的长度分布、语言分布和参考 NLL。
+
+## 10. 全模态在线蒸馏（OPD）与抗重复 DPO
+
+在线蒸馏（OPD）与三路抗重复 DPO 流水线位于 `pipeline/opd/`，按三个独立阶段串联运行。第一步由 `pipeline.opd.rollout` 读入同时包含学生提示（`student_content`，支持 `text`、`audio`、`image`、`video`、`av` 五种输入）与无音频特权教师提示（`teacher_content`，仅含 `text`、`image`、`video`）的清单，经 vLLM 树外模型（`pipeline/eval/mm_vllm.py`）采样学生轨迹，支持用 `--nothink-temperature` 与 `--nothink-top-p` 在同一次引擎启动中为非思考与思考样本分别指定采样参数。生成过程中按三路抗重复策略检测并重采：路径 A 对 16-gram 原样循环回退 32 个 token 拼接前缀分支重采（Fork-DPO），路径 B 对 32k 内的 4-gram 近似循环回到原始提示从头重采，路径 C 对更长序列中由外部重复判定接口（地址、密钥环境变量名与模型名均经命令行参数传入）截断的退化记录前序未循环检查点 `prev_clean_tokens` 并从头重采。落盘目录包含 `trajectories.jsonl` 与 `raw/shard-<编号>.ids.i32`（原始生成 token ID，不重分词），以及救活后配对的 `dpo_pairs.jsonl`、`dpo/shard-<编号>.ids.i32` 和学生起点参考对数概率 `dpo/shard-<编号>.lp.f32`。
+
+第二步由 `pipeline.opd.teacher_score` 加载无音频参考模型，把 `raw/` 中保存的学生生成 token ID 直接拼接在特权提示 `teacher_content` 之后单次前向，以 `bfloat16` 隐状态与 `float32` 词表投影分块算出每个生成位置的 Top-32 分布，在与 `pipeline/replay/teacher.py` 兼容的 `teacher/` 目录下写出 `shard-<编号>.top_ids.i32`、`shard-<编号>.top_lp.f16`、`shard-<编号>.lse.f32` 与 `shard-<编号>.lp.f32`。第三步由 `pipeline.opd.train` 从融合模型与指定检查点出发，冻结音频塔与视觉塔，同时训练 `audio_projector` 与语言模型，在单步内累计 OPD 逐位置 `rkl32`（`LinearReverseTopKL`，带尾部桶）微批损失与三路 DPO 双微批精确链式反传损失（兼容 `--gradient-checkpointing`、`--offload-optimizer`、`--lm-blocks-to-swap`、`HostAdamW` 梯度累加与 `--resume`）。
+
+```bash
+flock <工作目录>/gpu.lock python -m pipeline.opd.rollout \
+    --manifest <清单.jsonl> --model-dir <融合模型目录> \
+    --language-model <检查点>/language_model.safetensors --projector <检查点>/projector.safetensors \
+    --out-dir <OPD目录> --export-dir <临时导出目录> --job-dir <任务目录> --docker-home <容器HOME> \
+    --max-tokens 81920 --temperature 1.0 --top-p 0.95 --nothink-temperature 0.7 --nothink-top-p 0.8 \
+    --top-k 20 --min-p 0.0 --presence-penalty 1.5 --repetition-penalty 1.0
+
+flock <工作目录>/gpu.lock python -m pipeline.opd.teacher_score \
+    --teacher-model <参考模型目录> --opd-dir <OPD目录>
+
+flock <工作目录>/gpu.lock python -m pipeline.opd.train \
+    --model-dir <融合模型目录> --init-checkpoint <检查点目录> \
+    --opd-dir <OPD目录> --dpo-dir <OPD目录> --output-dir <训练输出目录> \
+    --opd-loss rkl32 --opd-kl-tail --opd-batch-size 2 --dpo-per-step 1 --dpo-beta 0.1 --dpo-weight 1.0 \
+    --max-steps <步数> --lr <projector学习率> --language-model-lr <语言模型学习率> \
+    --gradient-checkpointing --offload-optimizer
+```

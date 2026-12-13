@@ -70,19 +70,20 @@ def sampling_params(SamplingParams, final_only, job: dict, seed: int, request: d
     """一条请求的采样设置：温度 job["temperature"]；top_p、top_k、min_p、presence_penalty、repetition_penalty 取 job 中的值
     （没有时为 1、不限、0、0、1，即不设），带自己的种子，只在结束时返回结果。
 
-    request 中的 max_tokens、temperature 覆盖 job 的值；logprobs、logprob_token_ids、prompt_logprobs 有值时一并交给 vLLM。
+    request 中的 max_tokens、temperature、top_p、top_k、min_p、presence_penalty、repetition_penalty 可覆盖 job 的对应值；
+    logprobs、logprob_token_ids、prompt_logprobs 有值时一并交给 vLLM。
     """
     request = request or {}
     extra = {key: request[key] for key in ("logprobs", "logprob_token_ids", "prompt_logprobs") if request.get(key) is not None}
     return SamplingParams(
         n = 1,
         temperature = request.get("temperature", job["temperature"]),
-        top_p = job.get("top_p", 1.0),
-        top_k = job.get("top_k", 0),
-        min_p = job.get("min_p", 0.0),
-        presence_penalty = job.get("presence_penalty", 0.0),
+        top_p = request.get("top_p", job.get("top_p", 1.0)),
+        top_k = request.get("top_k", job.get("top_k", 0)),
+        min_p = request.get("min_p", job.get("min_p", 0.0)),
+        presence_penalty = request.get("presence_penalty", job.get("presence_penalty", 0.0)),
         frequency_penalty = 0.0,
-        repetition_penalty = job.get("repetition_penalty", 1.0),
+        repetition_penalty = request.get("repetition_penalty", job.get("repetition_penalty", 1.0)),
         seed = seed,
         max_tokens = request.get("max_tokens", job["max_tokens"]),
         stop_token_ids = list(job["stop_token_ids"]),
