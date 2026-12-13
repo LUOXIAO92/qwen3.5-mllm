@@ -1,0 +1,280 @@
+"""任务 #82 纯 CPU 单元测试：
+CUDA_VISIBLE_DEVICES="" python -m unittest pipeline.opd.tests.test_selfplay_qc
+"""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from PIL import Image
+
+from pipeline.opd import selfplay
+from pipeline.opd.selfplay import generate_questions, prepare_pools, qc_dashboard, sample_answers, stem_meta
+from pipeline.opd.store import write_jsonl
+
+
+class StemMetaTest(unittest.TestCase):
+    """验证五维正交 STEM 元指令空间与 CPU 过滤。"""
+
+    def test_orthogonal_dimensions_and_rendering(self):
+        topics = stem_meta.all_topics()
+        self.assertEqual(len(stem_meta.LANGS), 18)
+        self.assertEqual(len(stem_meta.SUBJECT_CATALOG), 12)
+        self.assertGreaterEqual(len(topics), 220)
+        self.assertLessEqual(len(topics), 240)
+        self.assertEqual(len(stem_meta.QUESTION_TYPES), 7)
+        self.assertEqual(len(stem_meta.DIFFICULTIES), 3)
+        self.assertGreaterEqual(stem_meta.total_combinations(), 85000)
+
+        for lang in stem_meta.LANGS:
+            text = stem_meta.render_stem_meta(
+                lang = lang,
+                subject = "mathematics",
+                topic_id = "math_euler_lagrange",
+                question_type = "oral_conceptual",
+                difficulty = "undergrad_core",
+            )
+            self.assertTrue(len(text) > 40)
+
+        specs = stem_meta.sample_stem_specs(count = 126, seed = 1234)
+        self.assertEqual(len(specs), 126)
+        self.assertEqual({s["lang"] for s in specs}, set(stem_meta.LANGS))
+        self.assertEqual({s["subject"] for s in specs}, set(stem_meta.SUBJECT_CATALOG.keys()))
+        self.assertEqual({s["question_type"] for s in specs}, set(stem_meta.QUESTION_TYPES))
+        self.assertEqual({s["difficulty"] for s in specs}, set(stem_meta.DIFFICULTIES))
+
+    def test_cpu_filters_and_jaccard_dedup(self):
+        self.assertEqual(stem_meta.question_problem(text = ""), "empty_question")
+        self.assertEqual(stem_meta.question_problem(text = "<think>abc</think> Solve x=1."), "think_tag")
+        self.assertEqual(stem_meta.question_problem(text = "```python\nprint(1)\n```"), "code_fence")
+        self.assertEqual(stem_meta.question_problem(text = "题目：请计算单摆的周期并说明误差。"), "meta_label")
+        self.assertEqual(
+            stem_meta.question_problem(text = "求电阻并联总阻值。\n答案：R1*R2/(R1+R2)。"),
+            "leaked_answer",
+        )
+        self.assertEqual(
+            stem_meta.question_problem(
+                text = "解释量子隧穿概率为何随势垒宽度呈指数衰减：$$T \\approx e^{-2\\kappa a}$$？",
+                question_type = "oral_conceptual",
+            ),
+            "oral_complex_formula",
+        )
+
+        rows = [
+            {
+                "sample_id": "a",
+                "topic_id": "t1",
+                "question_type": "quantitative",
+                "question": "Calculate the critical Euler buckling load of a pinned steel column of length 2.5 m.",
+            },
+            {
+                "sample_id": "b",
+                "topic_id": "t1",
+                "question_type": "quantitative",
+                "question": "Calculate the critical Euler buckling load of a pinned steel column of length 2.6 m.",
+            },
+            {
+                "sample_id": "c",
+                "topic_id": "t2",
+                "question_type": "quantitative",
+                "question": "Calculate the critical Euler buckling load of a pinned steel column of length 2.6 m.",
+            },
+        ]
+        res = stem_meta.filter_questions(rows = rows, jaccard_threshold = 0.7)
+        self.assertEqual([r["sample_id"] for r in res["kept"]], ["a", "c"])
+        self.assertEqual(res["rejected"][0]["reject_reason"], "near_duplicate_5gram")
+
+
+class PreparePoolsTest(unittest.TestCase):
+    """验证排除集合、分层抽样与 TTS 覆盖检查逻辑。"""
+
+    def test_exclusions_and_stratified_pick(self):
+        exclusions = {
+            "t72_uids": {"ZH_B00041_W0001"},
+            "v2b_ids": {"real-demo-en-001"},
+            "video_keys": {("src", "clip1")},
+        }
+        self.assertTrue(
+            prepare_pools.is_excluded_v2b(
+                row = {"sample_id": "real-makesense_emilia-zh-ZH_B00041_W0001"},
+                exclusions = exclusions,
+            )
+        )
+        self.assertTrue(
+            prepare_pools.is_excluded_v2b(
+                row = {"sample_id": "real-demo-en-001"},
+                exclusions = exclusions,
+            )
+        )
+        self.assertFalse(
+            prepare_pools.is_excluded_v2b(
+                row = {"sample_id": "real-demo-en-002"},
+                exclusions = exclusions,
+            )
+        )
+
+
+class GenerateAndSampleTest(unittest.TestCase):
+    """验证采样参数、防穿帮、无时间标签与 --dry-run 流程。"""
+
+    def test_sampling_constants_and_leak_filter(self):
+        self.assertEqual(selfplay.QUESTION_GEN_SAMPLING["text"]["temperature"], 1.0)
+        self.assertEqual(selfplay.QUESTION_GEN_SAMPLING["text"]["presence_penalty"], 2.0)
+        self.assertEqual(selfplay.QUESTION_GEN_SAMPLING["mm"]["temperature"], 0.7)
+        self.assertEqual(selfplay.QUESTION_GEN_SAMPLING["mm"]["presence_penalty"], 1.5)
+        self.assertEqual(selfplay.ANSWER_SAMPLING["text_think"]["max_tokens"], 81920)
+        self.assertEqual(selfplay.LOOP_CHECK_EVERY, 512)
+        self.assertEqual(selfplay.LOOP_NEAR_WAIT, 1024)
+        self.assertEqual(selfplay.LLM_REPEAT_START, 32768)
+        self.assertEqual(selfplay.LLM_REPEAT_EVERY, 16384)
+
+        self.assertTrue(generate_questions.has_transcript_leak(text = "根据转写文本，说话人提到了北京。"))
+        self.assertTrue(generate_questions.has_transcript_leak(text = "According to the JSON transcript, he agreed."))
+        self.assertFalse(generate_questions.has_transcript_leak(text = "视频中主讲人为什么在演示后换了另一把扳手？"))
+
+    def test_pool5_no_time_tag_and_dry_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pools_path = root / "pools_all.jsonl"
+            aligned_path = root / "aligned.jsonl"
+            pools_rows = [
+                {
+                    "sample_id": "p1-replay-00",
+                    "pool": 1,
+                    "source_kind": "replay",
+                    "lang": "zh",
+                    "system_text": "简短回答",
+                    "user_text": "解释伯努利方程。",
+                },
+                {
+                    "sample_id": "p1-stem-00",
+                    "pool": 1,
+                    "source_kind": "stem_meta",
+                    "lang": "en",
+                    "topic_id": "math_euler_lagrange",
+                    "question_type": "quantitative",
+                    "meta_prompt": "Subject: Mathematics\nWrite a problem.",
+                },
+                {
+                    "sample_id": "p5-aud-00",
+                    "pool": 5,
+                    "media_type": "audio",
+                    "lang": "en",
+                    "audio_path": str(root / "a.flac"),
+                    "duration_s": 10.0,
+                },
+            ]
+            aligned_rows = [
+                {
+                    "sample_id": "p5-aud-00",
+                    "tokens": [
+                        {"word": "hello", "start": 0.2, "end": 0.8},
+                        {"word": "world", "start": 1.0, "end": 2.5},
+                        {"word": "today", "start": 3.0, "end": 4.5},
+                        {"word": "is", "start": 5.0, "end": 6.0},
+                        {"word": "fine", "start": 6.5, "end": 8.5},
+                    ],
+                }
+            ]
+            write_jsonl(path = pools_path, rows = pools_rows)
+            write_jsonl(path = aligned_path, rows = aligned_rows)
+
+            direct, gen_jobs = generate_questions.build_generation_jobs(
+                pools_rows = pools_rows,
+                aligned_by_id = {r["sample_id"]: r for r in aligned_rows},
+            )
+            self.assertEqual(len(direct), 2)
+            self.assertEqual(len(gen_jobs), 1)
+            p5_item = [d for d in direct if d["sample_id"] == "p5-aud-00"][0]
+            student_text = p5_item["student_content"][-1]["text"]
+            teacher_text = p5_item["teacher_content"][-1]["text"]
+            self.assertNotIn("seconds>", student_text)
+            self.assertNotIn("seconds>", teacher_text)
+            self.assertIn('[{"word":', teacher_text)
+
+            q_out = root / "q_out"
+            q_summary = generate_questions.run_generate_questions(
+                args = generate_questions.parse_args(
+                    argv = ["--pools", str(pools_path), "--aligned-jsonl", str(aligned_path), "--out-dir", str(q_out), "--dry-run"]
+                )
+            )
+            self.assertTrue(q_summary["dry_run"])
+
+            questions_path = root / "questions.jsonl"
+            write_jsonl(path = questions_path, rows = direct)
+            a_summary = sample_answers.run_sample_answers(
+                args = sample_answers.parse_args(
+                    argv = ["--questions", str(questions_path), "--out-dir", str(root / "a_out"), "--dry-run"]
+                )
+            )
+            self.assertEqual(a_summary["requests_total"], 4)
+
+
+class QcDashboardTest(unittest.TestCase):
+    """验证质检指标统计与单文件离线 HTML 看板渲染。"""
+
+    def test_metrics_and_html_render(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            img_path = root / "img.png"
+            Image.new(mode = "RGB", size = (64, 64), color = (10, 120, 200)).save(fp = img_path)
+
+            pools = [
+                {"sample_id": "p3-img-00", "pool": 3, "media_type": "image", "lang": "zh", "image_path": str(img_path)},
+                {"sample_id": "p4-av-00", "pool": 4, "media_type": "av", "lang": "en"},
+                {"sample_id": "p5-aud-00", "pool": 5, "media_type": "audio", "lang": "en", "duration_s": 10.0},
+            ]
+            q_obj = {
+                "first": 1,
+                "last": 2,
+                "start": 2.0,
+                "end": 5.0,
+                "tokens": [
+                    {"word": "alpha", "start": 0.2, "end": 1.0},
+                    {"word": "bravo", "start": 2.2, "end": 3.4},
+                    {"word": "charlie", "start": 3.6, "end": 4.8},
+                    {"word": "delta", "start": 6.0, "end": 7.0},
+                    {"word": "echo", "start": 7.2, "end": 8.0},
+                    {"word": "foxtrot", "start": 8.2, "end": 9.0},
+                ],
+            }
+            questions = [
+                {"sample_id": "p3-img-00", "pool": 3, "media_type": "image", "lang": "zh", "image_path": str(img_path), "question": "图中主色是什么？"},
+                {"sample_id": "p4-av-00", "pool": 4, "media_type": "av", "lang": "en", "question": "What tool is used?"},
+                {"sample_id": "p5-aud-00", "pool": 5, "media_type": "audio", "lang": "en", "duration_s": 10.0, "q": q_obj, "question": "Quote 2.0s to 5.0s."},
+            ]
+            rejected = [{"sample_id": "p4-av-99", "pool": 4, "reason": "transcript_leak", "text": "According to the transcript..."}]
+            answers = [
+                {"sample_id": "p5-aud-00@nothink", "question_id": "p5-aud-00", "pool": 5, "lang": "en", "mode": "nothink", "answer_text": "bravo charlie", "q": q_obj, "loop_triggered": False, "gen_tokens": 3},
+                {"sample_id": "p5-aud-00@think", "question_id": "p5-aud-00", "pool": 5, "lang": "en", "mode": "think", "answer_text": "<think>checking</think>bravo charlie", "q": q_obj, "loop_triggered": True, "loop_path": "A", "gen_tokens": 10},
+            ]
+            metrics = qc_dashboard.compute_qc_metrics(
+                pools_rows = pools,
+                questions_rows = questions,
+                rejected_rows = rejected,
+                answers_rows = answers,
+            )
+            self.assertEqual(metrics["pool4_transcript_leak"]["question_hits"], 1)
+            self.assertEqual(metrics["pool5_makesense_ts"]["nothink"]["ok"], 1)
+            self.assertEqual(metrics["pool5_makesense_ts"]["think"]["ok"], 1)
+            self.assertEqual(metrics["loops"]["think"]["path_A_exact"], 1)
+
+            html_path = root / "dash.html"
+            qc_dashboard.render_html_dashboard(
+                metrics = metrics,
+                pools_rows = pools,
+                questions_rows = questions,
+                answers_rows = answers,
+                out_html = html_path,
+            )
+            content = html_path.read_text(encoding = "utf-8")
+            self.assertIn("data:image/jpeg;base64,", content)
+            self.assertIn("tl-win", content)
+            self.assertIn("<details class=\"ans\">", content)
+
+
+if __name__ == "__main__":
+    unittest.main()
