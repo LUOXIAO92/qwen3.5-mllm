@@ -149,13 +149,26 @@ def merge_utf8_ctc_tokens(raw_items: list[tuple[int, float, float]], tokenizer) 
     return tokens
 
 
+def _spm_piece(tokenizer, tok_id: int) -> str:
+    """读取 SentencePiece 原始词元（兼容带 sp 属性的真分词器与单测桩）。"""
+    if hasattr(tokenizer, "_build_sentence_piece_processor") and getattr(tokenizer, "sp", None) is None:
+        tokenizer._build_sentence_piece_processor()
+    sp = getattr(tokenizer, "sp", None)
+    if sp is not None:
+        return str(sp.id_to_piece(int(tok_id)))
+    res = tokenizer.ids2tokens([int(tok_id)])
+    if isinstance(res, list):
+        return str(res[0]) if res else ""
+    return str(res)
+
+
 def merge_spm_ctc_tokens(raw_items: list[tuple[int, float, float]], tokenizer) -> list[dict]:
     """合并 SenseVoiceSmall SentencePiece 子词（按 ▁ 分词，并合并连续英文 ASCII 字母子词）。"""
     tokens: list[dict] = []
     prev_ascii = False
     for tok_id, start_s, end_s in raw_items:
-        piece = tokenizer.ids2tokens([tok_id])[0]
-        if piece in ("<unk>", "<s>", "</s>", "▁"):
+        piece = _spm_piece(tokenizer = tokenizer, tok_id = tok_id)
+        if piece in ("<unk>", "<s>", "</s>", "▁", ""):
             prev_ascii = False
             continue
         has_prefix = piece.startswith("▁")
@@ -425,16 +438,20 @@ def _run_funasr_nano_ctc(
                 ctc_logits = asr.ctc.log_softmax(decoder_out)
 
                 for pos, idx in enumerate(chunk):
-                    valid_len = int(encoder_out_lens[pos].item())
-                    toks, err = align_ctc_logits(
-                        log_probs = ctc_logits[pos, :valid_len, :],
-                        text = texts[idx],
-                        tokenizer = asr.ctc_tokenizer,
-                        blank_id = asr.blank_id,
-                    )
-                    tokens_by_idx[idx] = toks
-                    if err is not None:
-                        errors[idx] = err
+                    try:
+                        valid_len = int(encoder_out_lens[pos].item())
+                        toks, err = align_ctc_logits(
+                            log_probs = ctc_logits[pos, :valid_len, :],
+                            text = texts[idx],
+                            tokenizer = asr.ctc_tokenizer,
+                            blank_id = asr.blank_id,
+                        )
+                        tokens_by_idx[idx] = toks
+                        if err is not None:
+                            errors[idx] = err
+                    except Exception as item_exc:
+                        tokens_by_idx[idx] = []
+                        errors[idx] = f"align_failed: {item_exc}"
                 audio_seconds += sum(durations[i] for i in chunk)
             except Exception as exc:
                 for idx in chunk:
@@ -514,17 +531,21 @@ def _run_sensevoice_ctc(
                 ctc_logits = model.ctc.log_softmax(encoder_out)
 
                 for pos, idx in enumerate(chunk):
-                    valid_len = int(encoder_out_lens[pos].item())
-                    toks, err = align_ctc_logits(
-                        log_probs = ctc_logits[pos, :valid_len, :],
-                        text = texts[idx],
-                        tokenizer = tokenizer,
-                        blank_id = model.blank_id,
-                        merge_fn = merge_spm_ctc_tokens,
-                    )
-                    tokens_by_idx[idx] = toks
-                    if err is not None:
-                        errors[idx] = err
+                    try:
+                        valid_len = int(encoder_out_lens[pos].item())
+                        toks, err = align_ctc_logits(
+                            log_probs = ctc_logits[pos, :valid_len, :],
+                            text = texts[idx],
+                            tokenizer = tokenizer,
+                            blank_id = model.blank_id,
+                            merge_fn = merge_spm_ctc_tokens,
+                        )
+                        tokens_by_idx[idx] = toks
+                        if err is not None:
+                            errors[idx] = err
+                    except Exception as item_exc:
+                        tokens_by_idx[idx] = []
+                        errors[idx] = f"align_failed: {item_exc}"
                 audio_seconds += sum(durations[i] for i in chunk)
             except Exception as exc:
                 for idx in chunk:

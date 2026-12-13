@@ -159,6 +159,7 @@ def compare_pair(
     }
 
     win_total = 0
+    win_skipped = 0
     win_exact = 0
     win_semiglobal = 0
     win_edit_sims: list[float] = []
@@ -203,12 +204,16 @@ def compare_pair(
                     drift[group]["tail_end"].append(de)
 
         if duration_s > 0.0:
-            win = build_window_sample(
-                tokens = toks_a,
-                duration_s = duration_s,
-                lang = lang,
-                key = f"{seed}-{sid}",
-            )
+            try:
+                win = build_window_sample(
+                    tokens = toks_a,
+                    duration_s = duration_s,
+                    lang = lang,
+                    key = f"{seed}-{sid}",
+                )
+            except ValueError:
+                win_skipped += 1
+                continue
             x_s = float(win["start_1dp"])
             y_s = float(win["end_1dp"])
             other_slice = slice_tokens_in_window(tokens = toks_b, start_s = x_s, end_s = y_s)
@@ -248,6 +253,7 @@ def compare_pair(
         },
         "window_agreement": {
             "n_windows": win_total,
+            "window_skipped": win_skipped,
             "exact_match_rate": round(number = win_exact / max(win_total, 1), ndigits = 4) if win_total else None,
             "semiglobal_match_rate": round(number = win_semiglobal / max(win_total, 1), ndigits = 4) if win_total else None,
             "mean_edit_similarity": round(number = float(np.mean(win_edit_sims)), ndigits = 4) if win_edit_sims else None,

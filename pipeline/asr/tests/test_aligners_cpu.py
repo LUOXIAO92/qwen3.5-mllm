@@ -249,6 +249,24 @@ class TestAlignersCPU(unittest.TestCase):
             ],
         )
 
+        # 若环境中装有 funasr 与本地 SenseVoiceSmall 分词器，用真分词器验证中英日韩混合词完整还原
+        sv_bpe = Path("/home/luoxiao/.cache/modelscope/hub/models/iic/SenseVoiceSmall/chn_jpn_yue_eng_ko_spectok.bpe.model")
+        if sv_bpe.exists():
+            try:
+                from funasr.tokenizer.sentencepiece_tokenizer import SentencepiecesTokenizer
+            except ImportError:
+                SentencepiecesTokenizer = None
+            if SentencepiecesTokenizer is not None:
+                real_tok = SentencepiecesTokenizer(bpemodel = str(sv_bpe))
+                mixed = "今天我们测试 SenseVoiceSmall alignment 今日は良い天気です 안녕하세요 반갑습니다"
+                sp_ids = real_tok.encode(mixed)
+                raw_items = [(tid, 0.06 * i, 0.06 * (i + 1)) for i, tid in enumerate(sp_ids)]
+                reconstructed = merge_spm_ctc_tokens(raw_items = raw_items, tokenizer = real_tok)
+                joined = "".join(item["word"] for item in reconstructed)
+                self.assertEqual(joined, mixed.replace(" ", ""))
+                self.assertTrue(any(item["word"] == "SenseVoiceSmall" for item in reconstructed))
+                self.assertTrue(any(item["word"] == "alignment" for item in reconstructed))
+
     def test_cross_tokenizer_compare_metrics(self) -> None:
         tokens_qwen = [
             {"word": "hello", "start": 0.0, "end": 0.5},
@@ -279,12 +297,32 @@ class TestAlignersCPU(unittest.TestCase):
         self.assertAlmostEqual(zstats["zero_rate"], 0.25, places = 4)
 
         pair_summary = compare_pair(
-            ref_rows = {"s1": {"sample_id": "s1", "lang": "en", "duration_s": 2.0, "tokens": tokens_qwen}},
-            other_rows = {"s1": {"sample_id": "s1", "lang": "en", "duration_s": 2.0, "tokens": tokens_ctc}},
-            meta_by_id = {"s1": {"sample_id": "s1", "split_group": "short_v2b", "duration_s": 2.0}},
+            ref_rows = {
+                "s1": {"sample_id": "s1", "lang": "en", "duration_s": 2.0, "tokens": tokens_qwen},
+                "s_zero": {
+                    "sample_id": "s_zero",
+                    "lang": "en",
+                    "duration_s": 2.0,
+                    "tokens": [{"word": "Oh", "start": 1.0, "end": 1.0}],
+                },
+            },
+            other_rows = {
+                "s1": {"sample_id": "s1", "lang": "en", "duration_s": 2.0, "tokens": tokens_ctc},
+                "s_zero": {
+                    "sample_id": "s_zero",
+                    "lang": "en",
+                    "duration_s": 2.0,
+                    "tokens": [{"word": "Oh", "start": 0.96, "end": 1.02}],
+                },
+            },
+            meta_by_id = {
+                "s1": {"sample_id": "s1", "split_group": "short_v2b", "duration_s": 2.0},
+                "s_zero": {"sample_id": "s_zero", "split_group": "long_video_75", "duration_s": 2.0},
+            },
         )
-        self.assertEqual(pair_summary["n_samples"], 1)
+        self.assertEqual(pair_summary["n_samples"], 2)
         self.assertEqual(pair_summary["window_agreement"]["n_windows"], 1)
+        self.assertEqual(pair_summary["window_agreement"]["window_skipped"], 1)
         self.assertGreaterEqual(pair_summary["window_agreement"]["mean_edit_similarity"], 0.5)
 
     def test_timestamp_window_select_and_judge_cli(self) -> None:
