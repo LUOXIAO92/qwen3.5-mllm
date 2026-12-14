@@ -2503,7 +2503,7 @@ def _build_t84_align_jobs(rows: list[dict], out_dir: Path) -> list[dict]:
                 })
         elif dur > 290.0:
             # 无 timecoded_segments 的 >290s 音频：在句末标点与静音处预拆 <=240s 子窗
-            wav = audio_io.load_audio(path = row["audio_path"])
+            wav = audio_io.load_audio(path = Path(row["audio_path"]))
             pending_segs = [(0, len(wav), 0.0, tx)]
             final_segs: list[tuple[float, float, str]] = []
             while pending_segs:
@@ -3256,7 +3256,17 @@ def _cmd_build_manifests(args: argparse.Namespace) -> dict:
                 ],
                 cwd = Path.cwd(),
             )
-            aligned_by_id = causal_qc.merge_aligned_by_parent(aligned_rows = read_jsonl(path = aligned_raw_path))
+            aligned_raw_rows = read_jsonl(path = aligned_raw_path)
+            failed_parents = {
+                str(r.get("parent_sample_id") or r["sample_id"].split("__sub")[0])
+                for r in aligned_raw_rows
+                if r.get("error") or not r.get("tokens")
+            }
+            valid_aligned_rows = [
+                r for r in aligned_raw_rows
+                if str(r.get("parent_sample_id") or r["sample_id"].split("__sub")[0]) not in failed_parents
+            ]
+            aligned_by_id = causal_qc.merge_aligned_by_parent(aligned_rows = valid_aligned_rows)
         else:
             aligned_by_id = {}
         mm_media.write_json(path = aligned_merged_path, data = aligned_by_id)
@@ -3268,6 +3278,7 @@ def _cmd_build_manifests(args: argparse.Namespace) -> dict:
     if args.overwrite or not qgen_done_path.exists():
         p14_all = [r for r in all_raw if int(r["pool"]) in (1, 2, 3, 4)]
         direct_items, gen_jobs = _build_t84_question_jobs(rows = p14_all, aligned_by_id = aligned_by_id)
+        Path(args.gpu_lock).parent.mkdir(parents = True, exist_ok = True)
         with open(file = args.gpu_lock, mode = "a") as lock_handle:
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
             try:
@@ -3349,6 +3360,7 @@ def _cmd_build_manifests(args: argparse.Namespace) -> dict:
     cascade_done_path = build_dir / "eval_cascade_refs.json"
     eval_p4 = [r for r in eval_final if int(r["pool"]) == 4]
     if args.overwrite or not cascade_done_path.exists():
+        Path(args.gpu_lock).parent.mkdir(parents = True, exist_ok = True)
         with open(file = args.gpu_lock, mode = "a") as lock_handle:
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
             try:

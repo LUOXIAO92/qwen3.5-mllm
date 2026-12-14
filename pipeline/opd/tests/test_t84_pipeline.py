@@ -1145,6 +1145,133 @@ class RunT84DriverAndEvalTest(unittest.TestCase):
         self.assertIn("域外英语", md)
         self.assertIn("域外其他语种", md)
 
+    def test_build_t84_align_jobs_str_audio_path_and_long_split(self):
+        from pipeline.asr import audio_io
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # audio_io.load_audio 应兼容传入 str 路径，不再触发 AttributeError: 'str' object has no attribute 'suffix'
+            with mock.patch.object(
+                audio_io,
+                "_load_with_torchcodec",
+                return_value = np.zeros(shape = (audio_io.SAMPLE_RATE,), dtype = np.float32),
+            ) as mocked_tc:
+                loaded = audio_io.load_audio(path = str(root / "tiny.mp4"))
+            self.assertEqual(loaded.shape[0], audio_io.SAMPLE_RATE)
+            self.assertIsInstance(mocked_tc.call_args.kwargs["path"], Path)
+
+            # 构造 >290s 无 timecoded_segments 样本且 audio_path 为 str，验证 _build_t84_align_jobs 切出 <=240s 子窗
+            long_wave = np.zeros(shape = (340 * audio_io.SAMPLE_RATE,), dtype = np.float32)
+            row_long = {
+                "sample_id": "t84-5b-long-str",
+                "pool": 5,
+                "task_group": "5B",
+                "lang": "en",
+                "duration_s": 340.0,
+                "audio_path": str(root / "long.flac"),
+                "source_transcript": "First sentence here. " * 20 + "Second sentence here. " * 20,
+                "timecoded_segments": None,
+            }
+            with mock.patch.object(audio_io, "load_audio", return_value = long_wave) as mocked_load:
+                jobs = prepare_t84._build_t84_align_jobs(rows = [row_long], out_dir = root / "build")
+            self.assertEqual(mocked_load.call_count, 1)
+            self.assertIsInstance(mocked_load.call_args.kwargs["path"], Path)
+            self.assertGreaterEqual(len(jobs), 2)
+            self.assertTrue(all(float(j["duration_s"]) <= 240.0 for j in jobs))
+            self.assertTrue(all(j.get("add_offset") is True for j in jobs))
+
+    def test_build_pool5_5b_ja_without_sentence_end_and_partial_align_drop(self):
+        # 模拟 Qwen3-ASR 输出无句末标点的日语 5B 长文本（如 eval-5b-ja-048），build_pool5_item 应正常建题
+        chars = list("青色のザリガニとサソリが対戦していてハサミがとても硬いので簡単には決着がつかない様子が長く続いています" * 2)
+        toks = [{"word": ch, "start": round(1.0 + i * 1.1, 3), "end": round(1.8 + i * 1.1, 3)} for i, ch in enumerate(chars)]
+        row_5b_ja = {
+            "sample_id": "eval-5b-ja-noend",
+            "pool": 5,
+            "task_group": "5B",
+            "media_type": "av",
+            "lang": "ja",
+            "duration_s": 120.0,
+            "num_samples": 120 * 16000,
+            "av_source_path": "/tmp/v.mp4",
+            "av_prep": {"frames": "/tmp/f.npy", "audio": "/tmp/a.npy", "meta": "/tmp/m.json"},
+            "av_tokens": 400,
+            "video_frames": "/tmp/f.npy",
+            "video_meta": {"total_num_frames": 240, "fps": 2.0, "duration": 120.0, "width": 320, "height": 240, "frames_indices": [0, 1]},
+            "source_transcript": "".join(chars),
+        }
+        built = prepare_t84.build_pool5_item(row = row_5b_ja, aligned = {"tokens": toks, "text": "".join(chars)}, seed = 1234)
+        self.assertEqual(built["granularity"], "A_clause")
+        self.assertGreater(built["t_b"], built["t_a"])
+        # 校验 run_t84.score_av180_predictions 在 think 与 nothink 下均可对产物正常打分
+        pred_t = [{"sample_id": built["sample_id"], "raw_text": f"<think>\n{built['causal_table_text']}\n</think>\n{built['envelope_text']}", "finish_reason": "stop", "new_tokens": 40}]
+        pred_n = [{"sample_id": built["sample_id"], "raw_text": built["envelope_text"], "finish_reason": "stop", "new_tokens": 20}]
+        res_t = run_t84.score_av180_predictions(items = [built], pred_rows = pred_t, mode = "think")
+        res_n = run_t84.score_av180_predictions(items = [built], pred_rows = pred_n, mode = "nothink")
+        self.assertEqual(res_t["in_domain_cjk"]["5B"]["n"], 1)
+        self.assertEqual(res_n["in_domain_cjk"]["5B"]["n"], 1)
+
+    def test_build_manifests_asr_cache_reuse_and_partial_align_filter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw_dir = root / "raw"
+            build_dir = root / "build"
+            raw_dir.mkdir(parents = True, exist_ok = True)
+            build_dir.mkdir(parents = True, exist_ok = True)
+
+            # 预置第 1 步已落盘的 asr_punct_done.jsonl，确认重跑时直接复用且不调用 qwen3_asr
+            write_jsonl(
+                path = build_dir / "asr_punct_done.jsonl",
+                rows = [{"sample_id": "s-ja", "hypothesis": "文一。文二。文三。文四。文五。文六。"}],
+            )
+            write_jsonl(
+                path = raw_dir / "eval_av_180_raw.jsonl",
+                rows = [{
+                    "sample_id": "s-ja",
+                    "pool": 5,
+                    "task_group": "5B",
+                    "media_type": "av",
+                    "eval_slice": "in_domain_cjk",
+                    "lang": "ja",
+                    "duration_s": 100.0,
+                    "num_samples": 1600000,
+                    "av_source_path": "/tmp/v.mp4",
+                    "av_prep": {"frames": "/tmp/f.npy", "audio": "/tmp/a.npy", "meta": "/tmp/m.json"},
+                    "audio_path": "/tmp/a.flac",
+                    "source_transcript": "未标点旧文本",
+                    "transcript": "未标点旧文本",
+                    "needs_asr_punct": True,
+                }],
+            )
+            write_jsonl(path = raw_dir / "pools_3200_raw.jsonl", rows = [])
+
+            called_cmds: list[list[str]] = []
+
+            def fake_gpu_lock(gpu_lock, cmd, cwd = None):
+                del gpu_lock, cwd
+                called_cmds.append(list(cmd))
+                if "pipeline.asr.qwen3_aligner" in cmd:
+                    out_p = Path(cmd[cmd.index("--output") + 1])
+                    # 模拟一半子块失败的父样本，应被整父过滤
+                    write_jsonl(
+                        path = out_p,
+                        rows = [
+                            {"sample_id": "s-ja__sub00", "parent_sample_id": "s-ja", "sub_index": 0, "lang": "ja", "text": "文一", "tokens": [{"word": "文", "start": 0.0, "end": 0.5}]},
+                            {"sample_id": "s-ja__sub01", "parent_sample_id": "s-ja", "sub_index": 1, "lang": "ja", "text": "文二", "tokens": [], "error": "empty_alignment"},
+                        ],
+                    )
+
+            args = prepare_t84.parse_args(argv = ["build-manifests", "--out-root", str(root)])
+            # 确认走到替补阶段并因合成小夹具故意抛出任务桶不足（说明 ASR 已跳过、半对齐样本已剔除）
+            with (
+                mock.patch.object(prepare_t84, "_run_with_gpu_lock", side_effect = fake_gpu_lock),
+                self.assertRaises(RuntimeError) as ctx,
+            ):
+                prepare_t84._cmd_build_manifests(args = args)
+            self.assertFalse(any("pipeline.asr.qwen3_asr" in c for c in called_cmds))
+            self.assertTrue(any("pipeline.asr.qwen3_aligner" in c for c in called_cmds))
+            self.assertEqual(json.loads(s = (build_dir / "aligned_merged.json").read_text(encoding = "utf-8")), {})
+            self.assertIn("任务桶", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
