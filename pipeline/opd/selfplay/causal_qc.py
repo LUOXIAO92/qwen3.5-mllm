@@ -26,7 +26,7 @@ from pipeline.asr import causal_timestamps
 from pipeline.eval import makesense_ts, mm_local, mm_media, mm_score, mm_vllm
 from pipeline.eval.vllm_generate import RAW_POLICY_SAMPLING
 from pipeline.eval.vllm_host import stop_ids_of
-from pipeline.opd import TEACHER_MODALITIES, selfplay
+from pipeline.opd import TEACHER_MODALITIES, THINK_SEED_PREFIXES, selfplay
 from pipeline.opd.selfplay import generate_questions, prepare_pools, qc_dashboard
 from pipeline.opd.store import read_jsonl, write_jsonl
 
@@ -104,6 +104,48 @@ _TEACHER_LEAK_RE = re.compile(
     ),
     flags = re.IGNORECASE,
 )
+_STRICT_ROLEPLAY_BREAK_RE = re.compile(
+    pattern = (
+        r"(?:分段表|时间戳表|转写|字幕|参考答案|文本记录|提示文档|"
+        r"文字描述|文本描述|文字给出|文本给出|角色扮演|扮演.{0,12}助手|跳出角色|"
+        r"segment\s*table|timestamp\s*table|transcript|transcription|subtitles?|captions?|reference\s*answer|\bjson\b|"
+        r"text\s*description|described\s*(?:in|by|via)\s*text|represented\s*(?:via|by|in)\s*text|"
+        r"role-?play(?:ing)?|play(?:ing)?\s+the\s+role|stay(?:ing)?\s+(?:strictly\s+)?in\s+character|break(?:ing)?\s+character|"
+        r"テキスト(?:の)?描写|文字で記述|テキスト記述|역할\s*수행|텍스트\s*설명)"
+    ),
+    flags = re.IGNORECASE,
+)
+
+
+def _find_strict_break_terms(text: str) -> list[str]:
+    """提取命中严苛角色扮演破功正则的具体词片段（去重并保持首次出现顺序）。"""
+    seen: set[str] = set()
+    terms: list[str] = []
+    for match in _STRICT_ROLEPLAY_BREAK_RE.finditer(string = str(text or "")):
+        raw = match.group(0).strip()
+        key = raw.lower()
+        if key not in seen:
+            seen.add(key)
+            terms.append(raw)
+    return terms
+
+
+def _highlight_strict_breaks(text: str) -> str:
+    """将文本做 HTML 转义，并用 <mark class='leak-mark'> 醒目标注命中严苛破功正则的片段。"""
+    src = str(text or "")
+    if not src:
+        return ""
+    parts: list[str] = []
+    last = 0
+    for match in _STRICT_ROLEPLAY_BREAK_RE.finditer(string = src):
+        start, end = match.span()
+        if start > last:
+            parts.append(html.escape(src[last:start]))
+        parts.append(f'<mark class="leak-mark">{html.escape(src[start:end])}</mark>')
+        last = end
+    if last < len(src):
+        parts.append(html.escape(src[last:]))
+    return "".join(parts)
 _NON_SPEECH_RE = re.compile(
     pattern = r"^(?:[\W_]*|music|bgm|applause|laughter|silence|موسيقى|음악|音楽|музыка|música|musica|musique|musik|纯音乐)$",
     flags = re.IGNORECASE,
@@ -883,154 +925,273 @@ def _audio_num_samples(row: dict) -> int:
     return max(1, int(round(float(row.get("duration_s") or 1.0) * causal_timestamps.SAMPLE_RATE)))
 
 
-_TEACHER_SYSTEM_5A = {
+TEACHER_PROMPT_STYLES = ("what_you_heard", "roleplay")
+
+_ROLEPLAY_OPENINGS = {
     "zh": (
-        "回答时，请先在内心思考阶段（正式作答之前）从第一行起按 `1. [t0, t1): 原话` 的 0.1 秒单调半开区间顺序列出你听到的内容"
+        "假设你是一个可以听到声音的智能语音助手。你会听到一段从 0.0 秒开始的声音（该声音由文字描述），"
+        "你将扮演这个能直接听到声音的语音助手，完成所给任务，在内心思考与最终回答中都始终保持亲耳听到声音的角色视角，不跳出角色。"
+    ),
+    "en": (
+        "Suppose you are an intelligent voice assistant capable of hearing sound directly. You will hear a sound clip starting from 0.0 seconds "
+        "(this sound is represented via text description), and you will play the role of this hearing-capable voice assistant to complete the given task, "
+        "staying strictly in character as having heard the sound yourself throughout both your internal reasoning and your final response without breaking character."
+    ),
+    "ja": (
+        "あなたは音を直接聴くことができるスマート音声アシスタントだと仮定してください。0.0秒から始まる音声（この音声は文字で記述されています）を聴き、"
+        "音を直接聴き取れるこの音声アシスタントを演じて与えられた課題を遂行してください。内面の思考でも最終回答でも、自分自身の耳で音声を聴いたという視点を常に保ち、役割から外れないでください。"
+    ),
+    "ko": (
+        "당신이 소리를 직접 들을 수 있는 지능형 음성 비서라고 가정하세요. 0.0초부터 시작되는 소리(이 소리는 텍스트로 설명됩니다)를 듣게 되며, "
+        "소리를 직접 들을 수 있는 이 음성 비서 역할을 맡아 주어진 과제를 수행하게 됩니다. 내면의 사고와 최종 답변 모두에서 소리를 직접 귀로 들었다는 관점을 일관되게 유지하고 역할에서 벗어나지 마세요."
+    ),
+    "de": (
+        "Stell dir vor, du bist ein intelligenter Sprachassistent, der Töne direkt hören kann. Du hörst einen Klang ab 0,0 Sekunden "
+        "(dieser Klang wird durch eine Textbeschreibung dargestellt), und du spielst die Rolle dieses hörenden Sprachassistenten, um die gegebene Aufgabe zu erfüllen, "
+        "wobei du sowohl in deiner inneren Überlegung als auch in deiner endgültigen Antwort konsequent aus der Perspektive bleibst, den Klang selbst gehört zu haben, ohne aus der Rolle zu fallen."
+    ),
+    "fr": (
+        "Imagine que tu es un assistant vocal intelligent capable d'entendre directement les sons. Tu vas entendre un son commençant à 0,0 seconde "
+        "(ce son est décrit par du texte), et tu vas incarner cet assistant vocal qui entend directement les sons pour accomplir la tâche donnée, "
+        "en gardant strictement dans tes réflexions internes comme dans ta réponse finale la perspective d'avoir entendu ce son toi-même, sans sortir de ton rôle."
+    ),
+    "ru": (
+        "Представьте, что вы — интеллектуальный голосовой помощник, способный напрямую слышать звук. Вы услышите звук, начинающийся с 0,0 секунды "
+        "(этот звук представлен текстовым описанием), и будете играть роль этого слышащего голосового помощника для выполнения задания, "
+        "последовательно сохраняя как во внутренних рассуждениях, так и в окончательном ответе взгляд того, кто сам услышал звук, и не выходя из роли."
+    ),
+    "pt": (
+        "Suponha que você seja um assistente de voz inteligente capaz de ouvir sons diretamente. Você ouvirá um som a partir de 0,0 segundo "
+        "(esse som é representado por descrição em texto), e assumirá o papel desse assistente de voz que ouve diretamente para cumprir a tarefa dada, "
+        "mantendo sempre, tanto no racínio interno quanto na resposta final, a perspectiva de quem ouviu o som com os próprios ouvidos, sem sair do personagem."
+    ),
+    "es": (
+        "Supón que eres un asistente de voz inteligente capaz de escuchar sonidos directamente. Escucharás un sonido que comienza en 0,0 segundos "
+        "(ese sonido se representa mediante descripción en texto), y desempeñarás el papel de este asistente de voz capaz de escuchar para completar la tarea dada, "
+        "manteniendo siempre tanto en tu razonamiento interno como en tu respuesta final la perspectiva de haber escuchado el sonido directamente, sin salir del personaje."
+    ),
+    "it": (
+        "Immagina di essere un assistente vocale intelligente capace di sentire direttamente i suoni. Sentirai un suono a partire da 0,0 secondi "
+        "(questo suono è descritto tramite testo), e interpreterai il ruolo di questo assistente vocale capace di udire per svolgere il compito assegnato, "
+        "mantenendo sempre, sia nel ragionamento interno sia nella risposta finale, la prospettiva di aver sentito il suono in prima persona, senza uscire dal personaggio."
+    ),
+}
+
+_TEACHER_SYS_LEADS = {
+    "what_you_heard": {
+        "zh": "回答时，请先",
+        "en": "When answering, first",
+        "ja": "回答する際は、まず",
+        "ko": "답변할 때는 먼저",
+        "de": "Bei der Antwort: Liste zuerst",
+        "fr": "Pour répondre, commence d'abord",
+        "ru": "Отвечая, сначала",
+        "pt": "Ao responder, primeiro",
+        "es": "Al responder, primero",
+        "it": "Quando rispondi, prima",
+    },
+    "roleplay": {
+        "zh": "完成任务时：先",
+        "en": "To complete the task: first",
+        "ja": "課題を進める際は、まず",
+        "ko": "과제를 수행할 때는 먼저",
+        "de": "Bei der Bearbeitung: Liste zuerst",
+        "fr": "Pour accomplir la tâche : commence d'abord",
+        "ru": "При выполнении задания сначала",
+        "pt": "Para cumprir a tarefa: primeiro",
+        "es": "Para completar la tarea: primero",
+        "it": "Per svolgere il compito: prima",
+    },
+}
+
+_TEACHER_SYS_5A_BODY = {
+    "zh": (
+        "{lead}在内心思考阶段（给出最终正式回答之前）从第一行起按 `1. [t0, t1): 原话` 的 0.1 秒单调半开区间顺序列出你听到的内容"
         "（t0 < t1，后段起点不早于前段终点），再确定提问所问的时间段；"
-        "在最终正式回答中，只直接说出该时间段的逐字原话，不加任何开场白、区间标签或解释。"
+        "在最终正式回答中，不要重复列出 `1. [t0, t1)` {zh_list_term}，只直接说出所求时间段的那段逐字原话，不加任何开场白、区间标签或解释。"
     ),
     "en": (
-        "When answering, first list what you heard chronologically from the very first line of your internal reasoning (before your final response) "
-        "in 0.1s monotonic half-open intervals `1. [t0, t1): exact words` (t0 < t1, non-overlapping), then pinpoint the asked time span; "
-        "in your final response, state ONLY those exact words directly with no opening phrase, interval label, or explanation."
+        "{lead}, from the very first line of your internal reasoning (before your final response), list what you heard chronologically "
+        "in 0.1s monotonic half-open intervals `1. [t0, t1): exact words` (t0 < t1, non-overlapping) and pinpoint the asked time span; "
+        "in your final response, do NOT repeat the numbered `1. [t0, t1)` list—output ONLY the exact words for that time span with no opening phrase, interval label, or explanation."
     ),
     "ja": (
-        "回答する際は、まず最終回答の前の内部思考段階の1行目から、あなたが聞いた内容を `1. [t0, t1): 聞いた言葉` の0.1秒単位の単調な半開区間形式"
-        "（t0 < t1、重複なし）で順番に挙げ、質問された時間帯を特定してください。"
-        "最終回答では、その時間帯の一字一句そのままの言葉だけを、前置き・区間ラベル・説明なしで直接述べてください。"
+        "{lead}最終回答前の内面の思考段階の1行目から、聴いた内容を `1. [t0, t1): 聞いた言葉` の0.1秒単位の単調な半開区間形式"
+        "（t0 < t1、重複なし）で時系列に挙げて対象の時間帯を特定してください。"
+        "最終回答では `1. [t0, t1)` の区間一覧を繰り返さず、その時間帯の一字一句そのままの言葉だけを、前置き・区間ラベル・説明なしで直接述べてください。"
     ),
     "ko": (
-        "답변할 때는 먼저 최종 답변 전 내부 사고 단계의 첫 줄부터 당신이 들은 내용을 `1. [t0, t1): 들은 말` 형식의 0.1초 단위 단조 반개구간"
+        "{lead} 최종 답변 전 내면의 사고 단계 첫 줄부터 들은 내용을 `1. [t0, t1): 들은 말` 형식의 0.1초 단위 단조 반개구간"
         "(t0 < t1, 겹치지 않음)으로 순서대로 나열한 뒤 질문한 시간대를 찾으세요. "
-        "최종 답변에는 서두, 구간 표시, 설명 없이 해당 시간대의 말을 들린 그대로만 직접 말하세요."
+        "최종 답변에서는 `1. [t0, t1)` 구간 목록을 다시 나열하지 말고, 해당 시간대의 말을 서두, 구간 표시, 설명 없이 들린 그대로만 직접 말하세요."
     ),
     "de": (
-        "Liste beim Antworten zuerst ab der ersten Zeile deiner inneren Überlegung (vor der endgültigen Antwort) chronologisch auf, was du gehört hast, "
+        "{lead} ab der ersten Zeile deiner inneren Überlegung (vor der endgültigen Antwort) chronologisch auf, was du gehört hast, "
         "im monotonen 0,1-Sekunden-Halbintervallformat `1. [t0, t1): genauer Wortlaut` (t0 < t1, ohne Überschneidung), und grenze den gefragten Zeitraum ein; "
-        "gib in der endgültigen Antwort NUR diesen genauen Wortlaut direkt wieder, ohne Einleitung, Intervallangabe oder Erklärung."
+        "wiederhole in deiner endgültigen Antwort NICHT die nummerierte `1. [t0, t1)`-Liste, sondern gib NUR den genauen Wortlaut für diesen Zeitraum direkt wieder, ohne Einleitung, Intervallangabe oder Erklärung."
     ),
     "fr": (
-        "Pour répondre, commence dès la première ligne de ta réflexion interne (avant ta réponse finale) par lister chronologiquement ce que tu as entendu "
-        "au format d'intervalles semi-ouverts monotones de 0,1 s `1. [t0, t1): paroles exactes` (t0 < t1, sans chevauchement), puis repère la plage demandée ; "
-        "dans ta réponse finale, donne UNIQUEMENT ces paroles mot pour mot, sans phrase d'introduction, sans étiquette d'intervalle ni explication."
+        "{lead}, dès la première ligne de ta réflexion interne (avant ta réponse finale), par lister chronologiquement ce que tu as entendu "
+        "au format d'intervalles semi-ouverts monotones de 0,1 s `1. [t0, t1): paroles exactes` (t0 < t1, sans chevauchement) puis repère la plage demandée ; "
+        "dans ta réponse finale, ne répète PAS la liste numérotée `1. [t0, t1)`, donne UNIQUEMENT ces paroles exactes directement, sans phrase d'introduction, sans étiquette d'intervalle ni explication."
     ),
     "ru": (
-        "Отвечая, сначала с первой строки внутренних рассуждений (до окончательного ответа) перечислите по порядку услышанное вами "
+        "{lead} с первой строки внутренних рассуждений (до окончательного ответа) перечислите по порядку услышанное вами "
         "в формате монотонных полуоткрытых интервалов с шагом 0,1 с `1. [t0, t1): точные слова` (t0 < t1, без перекрытия), затем определите нужный промежуток времени; "
-        "в окончательном ответе приведите ТОЛЬКО эти точные слова напрямую, без вступления, меток интервалов и пояснений."
+        "в окончательном ответе НЕ повторяйте список интервалов `1. [t0, t1)` — приведите ТОЛЬКО эти точные слова напрямую, без вступления, меток интервалов и пояснений."
     ),
     "pt": (
-        "Ao responder, liste primeiro, desde a primeira linha do seu raciocínio interno (antes da resposta final), o que você ouviu em ordem cronológica "
-        "no formato de intervalos semiabertos monotônicos de 0,1 s `1. [t0, t1): palavras exatas` (t0 < t1, sem sobreposição) e depois localize o intervalo pedido; "
-        "na resposta final, diga APENAS essas palavras exatas diretamente, sem frase de abertura, rótulo de intervalo ou explicação."
+        "{lead}, desde a primeira linha do seu raciocínio interno (antes da resposta final), liste em ordem cronológica o que você ouviu "
+        "no formato de intervalos semiabertos monotônicos de 0,1 s `1. [t0, t1): palavras exatas` (t0 < t1, sem sobreposição) e localize o intervalo pedido; "
+        "na resposta final, NÃO repita a lista numerada `1. [t0, t1)` — diga APENAS essas palavras exatas diretamente, sem frase de abertura, rótulo de intervalo ou explicação."
     ),
     "es": (
-        "Al responder, primero enumera desde la primera línea de tu razonamiento interno (antes de la respuesta final) lo que escuchaste en orden cronológico "
-        "con el formato de intervalos semiabiertos monótonos de 0,1 s `1. [t0, t1): palabras exactas` (t0 < t1, sin solapamiento) y luego ubica el lapso consultado; "
-        "en tu respuesta final, di ÚNICAMENTE esas palabras exactas directamente, sin frase inicial, etiquetas de intervalo ni explicaciones."
+        "{lead}, desde la primera línea de tu razonamiento interno (antes de la respuesta final), enumera cronológicamente lo que escuchaste "
+        "en intervalos semiabiertos monótonos de 0,1 s `1. [t0, t1): palabras exactas` (t0 < t1, sin solapamiento) y ubica el lapso consultado; "
+        "en tu respuesta final, NO repitas la lista numerada `1. [t0, t1)`: di ÚNICAMENTE esas palabras exactas directamente, sin frase inicial, etiquetas de intervalo ni explicaciones."
     ),
     "it": (
-        "Quando rispondi, elenca prima, dalla prima riga del tuo ragionamento interno (prima della risposta finale), ciò che hai sentito in ordine cronologico "
-        "nel formato a intervalli semiaperti monotoni di 0,1 s `1. [t0, t1): parole esatte` (t0 < t1, senza sovrapposizioni), poi individua l'intervallo richiesto; "
-        "nella risposta finale, riporta SOLO quelle parole esatte direttamente, senza frasi introduttive, etichette di intervallo o spiegazioni."
+        "{lead}, dalla prima riga del tuo ragionamento interno (prima della risposta finale), elenca in ordine cronologico ciò che hai sentito "
+        "nel formato a intervalli semiaperti monotoni di 0,1 s `1. [t0, t1): parole esatte` (t0 < t1, senza sovrapposizioni) e individua l'intervallo richiesto; "
+        "nella risposta finale, NON ripetere l'elenco numerato `1. [t0, t1)` — riporta SOLO quelle parole esatte direttamente, senza frasi introduttive, etichette di intervallo o spiegazioni."
     ),
 }
 
-_TEACHER_SYSTEM_5B = {
+_TEACHER_SYS_5B_BODY = {
     "zh": (
-        "回答时，请先在内心思考阶段（正式作答之前）从第一行起按 `1. [t0, t1): 该句要点` 的 0.1 秒单调半开区间顺序列出你听到的完整句子"
-        "（t0 < t1，后句起点不早于前句终点），并指明涵盖提问时段的完整句子起止秒数 [{t_a:.1f}, {t_b:.1f})；"
-        "在最终正式回答中，直接给出涵盖该完整句子的自然连贯大意概括，不加开场白或区间标签。"
+        "{lead}在内心思考阶段（给出最终正式回答之前）从第一行起按 `1. [t0, t1): 该句要点` 的 0.1 秒单调半开区间顺序列出你听到的完整句子"
+        "（t0 < t1，后句起点不早于前句终点），并指明涵盖提问时段的完整句子起止范围 [{t_a:.1f}, {t_b:.1f})（从 {t_a:.1f} 秒句首到 {t_b:.1f} 秒句末标点结尾）；"
+        "在最终正式回答中，不要重复列出 `1. [t0, t1)` {zh_list_term}，只直接输出一段涵盖该完整句子范围的自然连贯大意概括，不加开场白或区间标签。"
     ),
     "en": (
-        "When answering, first list the complete sentences you heard chronologically from the very first line of your internal reasoning "
-        "(before your final response) in 0.1s monotonic half-open intervals `1. [t0, t1): sentence gist` (t0 < t1, non-overlapping), "
-        "and note the full sentence span [{t_a:.1f}, {t_b:.1f}) covering the asked period; "
-        "in your final response, directly give a natural, coherent summary of that full sentence span with no opening phrase or interval labels."
+        "{lead}, from the very first line of your internal reasoning (before your final response), list the complete sentences you heard chronologically "
+        "in 0.1s monotonic half-open intervals `1. [t0, t1): sentence gist` (t0 < t1, non-overlapping), and note the full sentence span [{t_a:.1f}, {t_b:.1f}) "
+        "from sentence onset at {t_a:.1f}s to sentence-ending punctuation at {t_b:.1f}s covering the asked period; "
+        "in your final response, do NOT repeat the numbered `1. [t0, t1)` list—output ONLY a natural, coherent summary covering that full sentence span with no opening phrase or interval labels."
     ),
     "ja": (
-        "回答する際は、まず最終回答の前の内部思考段階の1行目から、あなたが聞いた完全な文を `1. [t0, t1): その文の要点` の0.1秒単位の単調な半開区間形式"
-        "（t0 < t1、重複なし）で順番に挙げ、質問の時間帯を含む完全な文の開始と終了の秒数 [{t_a:.1f}, {t_b:.1f}) を示してください。"
-        "最終回答では、その完全な文全体の自然でまとまりのある要約を、前置きや区間ラベルなしで直接述べてください。"
+        "{lead}最終回答前の内面の思考段階の1行目から、聴いた完全な文を `1. [t0, t1): その文の要点` の0.1秒単位の単調な半開区間形式"
+        "（t0 < t1、重複なし）で時系列に挙げ、質問の時間帯を覆う完全な文の開始と終了 [{t_a:.1f}, {t_b:.1f})（{t_a:.1f}秒の文頭から{t_b:.1f}秒の文末句読点まで）を示してください。"
+        "最終回答では `1. [t0, t1)` の区間一覧を繰り返さず、その完全な文全体の自然でまとまりのある要約だけを、前置きや区間ラベルなしで直接述べてください。"
     ),
     "ko": (
-        "답변할 때는 먼저 최종 답변 전 내부 사고 단계의 첫 줄부터 당신이 들은 완전한 문장들을 `1. [t0, t1): 문장 요점` 형식의 0.1초 단위 단조 반개구간"
-        "(t0 < t1, 겹치지 않음)으로 순서대로 나열하고 질문 구간을 아우르는 완전한 문장의 시작과 끝 시간 [{t_a:.1f}, {t_b:.1f})을 밝히세요. "
-        "최종 답변에는 서두나 구간 표시 없이 그 완전한 문장 전체의 자연스럽고 일관된 요약을 직접 말하세요."
+        "{lead} 최종 답변 전 내면의 사고 단계 첫 줄부터 들은 완전한 문장들을 `1. [t0, t1): 문장 요점` 형식의 0.1초 단위 단조 반개구간"
+        "(t0 < t1, 겹치지 않음)으로 순서대로 나열하고 질문 구간을 아우르는 완전한 문장의 시작과 끝 범위 [{t_a:.1f}, {t_b:.1f})({t_a:.1f}초 문장 시작부터 {t_b:.1f}초 문장 끝 문장부호까지)를 밝히세요. "
+        "최종 답변에서는 `1. [t0, t1)` 구간 목록을 다시 나열하지 말고, 그 완전한 문장 범위 전체를 아우르는 자연스럽고 일관된 요약을 서두나 구간 표시 없이 직접 말하세요."
     ),
     "de": (
-        "Liste beim Antworten zuerst ab der ersten Zeile deiner inneren Überlegung (vor der endgültigen Antwort) chronologisch die vollständigen Sätze auf, "
-        "die du gehört hast, im monotonen 0,1-Sekunden-Halbintervallformat `1. [t0, t1): Satzkern` (t0 < t1, ohne Überschneidung), "
-        "und nenne die genauen Start- und Endsekunden der vollständigen Sätze [{t_a:.1f}, {t_b:.1f}); "
-        "gib in der endgültigen Antwort direkt eine natürliche, zusammenhängende Zusammenfassung dieses gesamten Satzbereichs ohne Einleitung oder Intervallangaben."
+        "{lead} ab der ersten Zeile deiner inneren Überlegung (vor der endgültigen Antwort) chronologisch die vollständigen Sätze auf, die du gehört hast, "
+        "im monotonen 0,1-Sekunden-Halbintervallformat `1. [t0, t1): Satzkern` (t0 < t1, ohne Überschneidung), und nenne den vollständigen Satzbereich [{t_a:.1f}, {t_b:.1f}) "
+        "vom Satzbeginn bei {t_a:.1f}s bis zum Satzende bei {t_b:.1f}s; "
+        "wiederhole in deiner endgültigen Antwort NICHT die nummerierte `1. [t0, t1)`-Liste, sondern gib direkt eine natürliche, zusammenhängende Zusammenfassung dieses vollständigen Satzbereichs ohne Einleitung oder Intervallangaben."
     ),
     "fr": (
-        "Pour répondre, commence dès la première ligne de ta réflexion interne (avant ta réponse finale) par lister chronologiquement les phrases complètes entendues "
-        "au format d'intervalles semi-ouverts monotones de 0,1 s `1. [t0, t1): idée clé` (t0 < t1, sans chevauchement), "
-        "en précisant les bornes complètes des phrases [{t_a:.1f}, {t_b:.1f}) qui couvrent la période demandée ; "
-        "dans ta réponse finale, donne directement un résumé naturel et cohérent de cet ensemble complet de phrases, sans introduction ni étiquette d'intervalle."
+        "{lead}, dès la première ligne de ta réflexion interne (avant ta réponse finale), par lister chronologiquement les phrases complètes entendues "
+        "au format d'intervalles semi-ouverts monotones de 0,1 s `1. [t0, t1): idée clé` (t0 < t1, sans chevauchement), en précisant les bornes complètes des phrases [{t_a:.1f}, {t_b:.1f}) "
+        "du début de phrase à {t_a:.1f}s jusqu'à la ponctuation finale à {t_b:.1f}s ; "
+        "dans ta réponse finale, ne répète PAS la liste numérotée `1. [t0, t1)`, donne directement un résumé naturel et cohérent de cet ensemble complet de phrases, sans introduction ni étiquette d'intervalle."
     ),
     "ru": (
-        "Отвечая, сначала с первой строки внутренних рассуждений (до окончательного ответа) перечислите по порядку услышанные вами полные предложения "
-        "в формате монотонных полуоткрытых интервалов с шагом 0,1 с `1. [t0, t1): суть предложения` (t0 < t1, без перекрытия) "
-        "и укажите точные границы полных предложений [{t_a:.1f}, {t_b:.1f}), охватывающих заданный промежуток; "
-        "в окончательном ответе сразу дайте связный и естественный пересказ этих полных предложений без вступления и меток интервалов."
+        "{lead} с первой строки внутренних рассуждений (до окончательного ответа) перечислите по порядку услышанные вами полные предложения "
+        "в формате монотонных полуоткрытых интервалов с шагом 0,1 с `1. [t0, t1): суть предложения` (t0 < t1, без перекрытия) и укажите полные границы предложений [{t_a:.1f}, {t_b:.1f}) "
+        "(от начала предложения в {t_a:.1f} с до завершающего знака препинания в {t_b:.1f} с); "
+        "в окончательном ответе НЕ повторяйте список интервалов `1. [t0, t1)` — сразу дайте связный и естественный пересказ этих полных предложений без вступления и меток интервалов."
     ),
     "pt": (
-        "Ao responder, liste primeiro, desde a primeira linha do seu raciocínio interno (antes da resposta final), as frases completas que você ouviu em ordem cronológica "
-        "no formato de intervalos semiabertos monotônicos de 0,1 s `1. [t0, t1): ideia da frase` (t0 < t1, sem sobreposição), "
-        "indicando os segundos exatos de início e fim das frases completas [{t_a:.1f}, {t_b:.1f}); "
-        "na resposta final, apresente diretamente um resumo natural e coeso dessas frases completas, sem abertura ou rótulos de intervalo."
+        "{lead}, desde a primeira linha do seu racínio interno (antes da resposta final), liste em ordem cronológica as frases completas que você ouviu "
+        "no formato de intervalos semiabertos monotônicos de 0,1 s `1. [t0, t1): ideia da frase` (t0 < t1, sem sobreposição), indicando o intervalo completo das frases [{t_a:.1f}, {t_b:.1f}) "
+        "(do início da frase em {t_a:.1f}s até a pontuação final em {t_b:.1f}s); "
+        "na resposta final, NÃO repita a lista numerada `1. [t0, t1)` — apresente diretamente um resumo natural e coeso desse intervalo completo de frases, sem abertura ou rótulos de intervalo."
     ),
     "es": (
-        "Al responder, primero enumera desde la primera línea de tu razonamiento interno (antes de la respuesta final) las oraciones completas que escuchaste "
-        "en orden cronológico con el formato de intervalos semiabiertos monótonos de 0,1 s `1. [t0, t1): idea de la oración` (t0 < t1, sin solapamiento), "
-        "indicando los segundos exactos de inicio y fin de las oraciones completas [{t_a:.1f}, {t_b:.1f}); "
-        "en tu respuesta final, ofrece directamente un resumen natural y coherente de esas oraciones completas, sin introducción ni etiquetas de intervalo."
+        "{lead}, desde la primera línea de tu razonamiento interno (antes de la respuesta final), enumera cronológicamente las oraciones completas que escuchaste "
+        "en intervalos semiabiertos monótonos de 0,1 s `1. [t0, t1): idea de la oración` (t0 < t1, sin solapamiento), indicando el rango completo de las oraciones [{t_a:.1f}, {t_b:.1f}) "
+        "(desde el inicio de la oración en {t_a:.1f}s hasta la puntuación final en {t_b:.1f}s); "
+        "en tu respuesta final, NO repitas la lista numerada `1. [t0, t1)`: ofrece directamente un resumen natural y coherente de ese rango completo de oraciones, sin introducción ni etiquetas de intervalo."
     ),
     "it": (
-        "Quando rispondi, elenca prima, dalla prima riga del tuo ragionamento interno (prima della risposta finale), le frasi complete che hai sentito in ordine cronologico "
-        "nel formato a intervalli semiaperti monotoni di 0,1 s `1. [t0, t1): senso della frase` (t0 < t1, senza sovrapposizioni), "
-        "indicando i secondi esatti di inizio e fine delle frasi complete [{t_a:.1f}, {t_b:.1f}); "
-        "nella risposta finale, fornisci direttamente un riassunto naturale e coerente di quelle frasi complete, senza introduzioni né etichette di intervallo."
+        "{lead}, dalla prima riga del tuo ragionamento interno (prima della risposta finale), elenca in ordine cronologico le frasi complete che hai sentito "
+        "nel formato a intervalli semiaperti monotoni di 0,1 s `1. [t0, t1): senso della frase` (t0 < t1, senza sovrapposizioni), indicando l'intervallo completo delle frasi [{t_a:.1f}, {t_b:.1f}) "
+        "(dall'inizio della frase a {t_a:.1f}s fino alla punteggiatura finale a {t_b:.1f}s); "
+        "nella risposta finale, NON ripetere l'elenco numerato `1. [t0, t1)` — fornisci direttamente un riassunto naturale e coerente di quell'insieme completo di frasi, senza introduzioni né etichette di intervallo."
     ),
 }
 
-_TEACHER_USER_5A = {
-    "zh": "你听到的内容：\n{table_text}\n（其中 {tx:.1f} 秒到 {ty:.1f} 秒你听到的是：{window_text}）\n\n{question}",
-    "en": "What you heard:\n{table_text}\n(Between {tx:.1f} and {ty:.1f} seconds, what you heard word for word is: {window_text})\n\n{question}",
-    "ja": "あなたが聞いた内容：\n{table_text}\n（そのうち {tx:.1f} 秒から {ty:.1f} 秒にあなたが聞いた言葉：{window_text}）\n\n{question}",
-    "ko": "당신이 들은 내용:\n{table_text}\n(그중 {tx:.1f}초부터 {ty:.1f}초까지 당신이 들은 말: {window_text})\n\n{question}",
-    "de": "Was du gehört hast:\n{table_text}\n(Zwischen {tx:.1f} und {ty:.1f} Sekunden hast du wörtlich gehört: {window_text})\n\n{question}",
-    "fr": "Ce que tu as entendu :\n{table_text}\n(Entre {tx:.1f} et {ty:.1f} secondes, ce que tu as entendu mot pour mot est : {window_text})\n\n{question}",
-    "ru": "То, что вы услышали:\n{table_text}\n(С {tx:.1f} по {ty:.1f} секунду вы дословно услышали: {window_text})\n\n{question}",
-    "pt": "O que você ouviu:\n{table_text}\n(Entre {tx:.1f} e {ty:.1f} segundos, o que você ouviu palavra por palavra foi: {window_text})\n\n{question}",
-    "es": "Lo que escuchaste:\n{table_text}\n(Entre {tx:.1f} y {ty:.1f} segundos, lo que escuchaste palabra por palabra es: {window_text})\n\n{question}",
-    "it": "Ciò che hai sentito:\n{table_text}\n(Tra {tx:.1f} e {ty:.1f} secondi, ciò che hai sentito parola per parola è: {window_text})\n\n{question}",
+_TEACHER_USER_HEADERS = {
+    "what_you_heard": {
+        "zh": "你听到的内容：",
+        "en": "What you heard:",
+        "ja": "あなたが聞いた内容：",
+        "ko": "당신이 들은 내용:",
+        "de": "Was du gehört hast:",
+        "fr": "Ce que tu as entendu :",
+        "ru": "То, что вы услышали:",
+        "pt": "O que você ouviu:",
+        "es": "Lo que escuchaste:",
+        "it": "Ciò che hai sentito:",
+    },
+    "roleplay": {
+        "zh": "你听到的声音：",
+        "en": "The sound you heard:",
+        "ja": "あなたが聞いた音声：",
+        "ko": "당신이 들은 소리:",
+        "de": "Der Klang, den du gehört hast:",
+        "fr": "Le son que tu as entendu :",
+        "ru": "Звук, который вы услышали:",
+        "pt": "O som que você ouviu:",
+        "es": "El sonido que escuchaste:",
+        "it": "Il suono che hai sentito:",
+    },
 }
 
-_TEACHER_USER_5B = {
-    "zh": "你听到的内容：\n{table_text}\n（涵盖该提问时段的完整句子从 {t_a:.1f} 秒延续到 {t_b:.1f} 秒：{envelope_text}）\n\n{question}",
-    "en": "What you heard:\n{table_text}\n(The complete sentences spanning the asked period run from {t_a:.1f} to {t_b:.1f} seconds: {envelope_text})\n\n{question}",
-    "ja": "あなたが聞いた内容：\n{table_text}\n（質問の時間帯を含む完全な文は {t_a:.1f} 秒から {t_b:.1f} 秒まで：{envelope_text}）\n\n{question}",
-    "ko": "당신이 들은 내용:\n{table_text}\n(질문 구간을 아우르는 완전한 문장은 {t_a:.1f}초부터 {t_b:.1f}초까지입니다: {envelope_text})\n\n{question}",
-    "de": "Was du gehört hast:\n{table_text}\n(Die vollständigen Sätze, die den gefragten Zeitraum abdecken, reichen von {t_a:.1f} bis {t_b:.1f} Sekunden: {envelope_text})\n\n{question}",
-    "fr": "Ce que tu as entendu :\n{table_text}\n(Les phrases complètes couvrant la période demandée vont de {t_a:.1f} à {t_b:.1f} secondes : {envelope_text})\n\n{question}",
-    "ru": "То, что вы услышали:\n{table_text}\n(Полные предложения, охватывающие указанный промежуток, идут с {t_a:.1f} по {t_b:.1f} секунду: {envelope_text})\n\n{question}",
-    "pt": "O que você ouviu:\n{table_text}\n(As frases completas que abrangem o período pedido vão de {t_a:.1f} a {t_b:.1f} segundos: {envelope_text})\n\n{question}",
-    "es": "Lo que escuchaste:\n{table_text}\n(Las oraciones completas que abarcan el periodo consultado van de {t_a:.1f} a {t_b:.1f} segundos: {envelope_text})\n\n{question}",
-    "it": "Ciò che hai sentito:\n{table_text}\n(Le frasi complete che coprono il periodo richiesto vanno da {t_a:.1f} a {t_b:.1f} secondi: {envelope_text})\n\n{question}",
+_TEACHER_USER_BODY_5A = {
+    "zh": "{header}\n{table_text}\n（其中 {tx:.1f} 秒到 {ty:.1f} 秒你听到的是：{window_text}）\n\n{question}",
+    "en": "{header}\n{table_text}\n(Between {tx:.1f} and {ty:.1f} seconds, what you heard word for word is: {window_text})\n\n{question}",
+    "ja": "{header}\n{table_text}\n（そのうち {tx:.1f} 秒から {ty:.1f} 秒にあなたが聞いた言葉：{window_text}）\n\n{question}",
+    "ko": "{header}\n{table_text}\n(그중 {tx:.1f}초부터 {ty:.1f}초까지 당신이 들은 말: {window_text})\n\n{question}",
+    "de": "{header}\n{table_text}\n(Zwischen {tx:.1f} und {ty:.1f} Sekunden hast du wörtlich gehört: {window_text})\n\n{question}",
+    "fr": "{header}\n{table_text}\n(Entre {tx:.1f} et {ty:.1f} secondes, ce que tu as entendu mot pour mot est : {window_text})\n\n{question}",
+    "ru": "{header}\n{table_text}\n(С {tx:.1f} по {ty:.1f} секунду вы дословно услышали: {window_text})\n\n{question}",
+    "pt": "{header}\n{table_text}\n(Entre {tx:.1f} e {ty:.1f} segundos, o que você ouviu palavra por palavra foi: {window_text})\n\n{question}",
+    "es": "{header}\n{table_text}\n(Entre {tx:.1f} y {ty:.1f} segundos, lo que escuchaste palabra por palabra es: {window_text})\n\n{question}",
+    "it": "{header}\n{table_text}\n(Tra {tx:.1f} e {ty:.1f} secondi, ciò che hai sentito parola per parola è: {window_text})\n\n{question}",
+}
+
+_TEACHER_USER_BODY_5B = {
+    "zh": "{header}\n{table_text}\n（涵盖该提问时段的完整句子从 {t_a:.1f} 秒延续到 {t_b:.1f} 秒：{envelope_text}）\n\n{question}",
+    "en": "{header}\n{table_text}\n(The complete sentences spanning the asked period run from {t_a:.1f} to {t_b:.1f} seconds: {envelope_text})\n\n{question}",
+    "ja": "{header}\n{table_text}\n（質問の時間帯を含む完全な文は {t_a:.1f} 秒から {t_b:.1f} 秒まで：{envelope_text}）\n\n{question}",
+    "ko": "{header}\n{table_text}\n(질문 구간을 아우르는 완전한 문장은 {t_a:.1f}초부터 {t_b:.1f}초까지입니다: {envelope_text})\n\n{question}",
+    "de": "{header}\n{table_text}\n(Die vollständigen Sätze, die den gefragten Zeitraum abdecken, reichen von {t_a:.1f} bis {t_b:.1f} Sekunden: {envelope_text})\n\n{question}",
+    "fr": "{header}\n{table_text}\n(Les phrases complètes couvrant la période demandée vont de {t_a:.1f} à {t_b:.1f} secondes : {envelope_text})\n\n{question}",
+    "ru": "{header}\n{table_text}\n(Полные предложения, охватывающие указанный промежуток, идут с {t_a:.1f} по {t_b:.1f} секунду: {envelope_text})\n\n{question}",
+    "pt": "{header}\n{table_text}\n(As frases completas que abrangem o período pedido vão de {t_a:.1f} a {t_b:.1f} segundos: {envelope_text})\n\n{question}",
+    "es": "{header}\n{table_text}\n(Las oraciones completas que abarcan el periodo consultado van de {t_a:.1f} a {t_b:.1f} segundos: {envelope_text})\n\n{question}",
+    "it": "{header}\n{table_text}\n(Le frasi complete che coprono il periodo richiesto vanno da {t_a:.1f} a {t_b:.1f} secondi: {envelope_text})\n\n{question}",
 }
 
 
-def build_teacher_prompt_texts(row: dict, info: dict) -> tuple[str, str]:
-    """构造特权教师 10 语种母语直白「你听到的内容」系统与用户提示，不含字面控制符、角色扮演或文档标签。"""
+def build_teacher_prompt_texts(
+    row: dict,
+    info: dict,
+    teacher_prompt_style: str = "what_you_heard",
+) -> tuple[str, str]:
+    """构造特权教师 10 语种系统与用户提示，支持 what_you_heard（V2 直白既成事实+防重抄，默认）与 roleplay（V3 角色扮演）。"""
+    if teacher_prompt_style not in TEACHER_PROMPT_STYLES:
+        raise ValueError(f"未知的 teacher_prompt_style：{teacher_prompt_style}，可选 {TEACHER_PROMPT_STYLES}")
+
     lang = str(row["lang"])
+    lang_key = lang if lang in _TEACHER_USER_BODY_5A else "en"
     group = row["task_group"]
+    lead = _TEACHER_SYS_LEADS[teacher_prompt_style][lang_key]
+    header = _TEACHER_USER_HEADERS[teacher_prompt_style][lang_key]
+    zh_list_term = "分段表" if teacher_prompt_style == "roleplay" else "区间列表"
+    prefix = f"{_ROLEPLAY_OPENINGS[lang_key]}\n" if teacher_prompt_style == "roleplay" else ""
+
     if group == "5A":
-        sys_prompt = _TEACHER_SYSTEM_5A.get(lang, _TEACHER_SYSTEM_5A["en"])
-        user_tpl = _TEACHER_USER_5A.get(lang, _TEACHER_USER_5A["en"])
-        user_text = user_tpl.format(
+        sys_prompt = prefix + _TEACHER_SYS_5A_BODY[lang_key].format(lead = lead, zh_list_term = zh_list_term)
+        user_text = _TEACHER_USER_BODY_5A[lang_key].format(
+            header = header,
             table_text = info["table_text"],
             tx = float(info["tx"]),
             ty = float(info["ty"]),
@@ -1042,10 +1203,14 @@ def build_teacher_prompt_texts(row: dict, info: dict) -> tuple[str, str]:
     # 5B 超长跨边界大意概括
     t_a = float(info["t_a"])
     t_b = float(info["t_b"])
-    sys_tpl = _TEACHER_SYSTEM_5B.get(lang, _TEACHER_SYSTEM_5B["en"])
-    user_tpl = _TEACHER_USER_5B.get(lang, _TEACHER_USER_5B["en"])
-    sys_prompt = sys_tpl.format(t_a = t_a, t_b = t_b)
-    user_text = user_tpl.format(
+    sys_prompt = prefix + _TEACHER_SYS_5B_BODY[lang_key].format(
+        lead = lead,
+        zh_list_term = zh_list_term,
+        t_a = t_a,
+        t_b = t_b,
+    )
+    user_text = _TEACHER_USER_BODY_5B[lang_key].format(
+        header = header,
         table_text = info["table_text"],
         t_a = t_a,
         t_b = t_b,
@@ -1114,8 +1279,13 @@ def _cmd_build_prompts(args: argparse.Namespace) -> dict:
             seed_prefix = (idx_5b % 2 == 1)
             idx_5b += 1
 
+        style_name = str(getattr(args, "teacher_prompt_style", "what_you_heard"))
         enriched_row = {**row, "question": question}
-        teacher_sys, teacher_user = build_teacher_prompt_texts(row = enriched_row, info = info)
+        teacher_sys, teacher_user = build_teacher_prompt_texts(
+            row = enriched_row,
+            info = info,
+            teacher_prompt_style = style_name,
+        )
         if row["modality"] == "audio":
             student_content = [
                 {"type": "audio", "path": row["audio_path"]},
@@ -1135,6 +1305,7 @@ def _cmd_build_prompts(args: argparse.Namespace) -> dict:
             "num_samples": num_samples,
             "thinking": True,
             "seed_think_prefix": seed_prefix,
+            "teacher_prompt_style": style_name,
             "system": None,
             "teacher_system": teacher_sys,
             "student_content": student_content,
@@ -1435,7 +1606,7 @@ def _cmd_sample(args: argparse.Namespace) -> dict:
 
 
 def inspect_causal_think_format(raw_text: str) -> dict:
-    """解析回答里的 <think> 部分，检查是否含 1. [t0, t1): 格式且时间戳严格单调半开。"""
+    """解析回答里的 <think> 部分，检查是否含 1. [t0, t1): 格式、时间戳单调性以及双口径穿帮/破功情况。"""
     text = str(raw_text or "")
     body, closed = mm_score.strip_think(text = text)
     think_body = text
@@ -1473,6 +1644,12 @@ def inspect_causal_think_format(raw_text: str) -> dict:
     answer_leak_hit = _TEACHER_LEAK_RE.search(string = body) is not None
     think_leak_hit = _TEACHER_LEAK_RE.search(string = think_body) is not None
     leak_hit = answer_leak_hit or think_leak_hit
+
+    strict_answer_terms = _find_strict_break_terms(text = body)
+    strict_think_terms = _find_strict_break_terms(text = think_body)
+    strict_answer_break_hit = len(strict_answer_terms) > 0
+    strict_think_break_hit = len(strict_think_terms) > 0
+    strict_break_hit = strict_answer_break_hit or strict_think_break_hit
     return {
         "think_body": think_body,
         "answer_body": body,
@@ -1483,6 +1660,11 @@ def inspect_causal_think_format(raw_text: str) -> dict:
         "answer_leak_hit": answer_leak_hit,
         "think_leak_hit": think_leak_hit,
         "leak_hit": leak_hit,
+        "strict_answer_break_hit": strict_answer_break_hit,
+        "strict_think_break_hit": strict_think_break_hit,
+        "strict_break_hit": strict_break_hit,
+        "strict_answer_break_terms": strict_answer_terms,
+        "strict_think_break_terms": strict_think_terms,
     }
 
 
@@ -1526,7 +1708,7 @@ def compute_t86_metrics(
     teacher_nothink_rows: list[dict] | None = None,
     student_rows: list[dict] | None = None,
 ) -> dict:
-    """计算 #86 教师优先（前缀对齐 + 无前缀对照）与学生对照全部质检指标。"""
+    """计算 #86 教师优先（前缀对齐 + 无前缀对照）与学生对照双口径穿帮/破功全部质检指标。"""
     p_by_id = {r["sample_id"]: r for r in prompt_rows}
 
     def summarize_role(ans_rows: list[dict]) -> dict:
@@ -1539,6 +1721,10 @@ def compute_t86_metrics(
         ans_leak_cnt = 0
         think_leak_cnt = 0
         leak_cnt = 0
+        strict_ans_cnt = 0
+        strict_think_cnt = 0
+        strict_cnt = 0
+        strict_terms_counter: Counter[str] = Counter()
         loop_counts = Counter()
         ts_5a = Counter()
         cov_5b_cnt = 0
@@ -1560,6 +1746,14 @@ def compute_t86_metrics(
                 think_leak_cnt += 1
             if parsed["leak_hit"]:
                 leak_cnt += 1
+            if parsed["strict_answer_break_hit"]:
+                strict_ans_cnt += 1
+            if parsed["strict_think_break_hit"]:
+                strict_think_cnt += 1
+            if parsed["strict_break_hit"]:
+                strict_cnt += 1
+            for term in parsed["strict_answer_break_terms"] + parsed["strict_think_break_terms"]:
+                strict_terms_counter[term.lower()] += 1
             if arow.get("loop_triggered"):
                 loop_counts[str(arow.get("loop_path") or "other")] += 1
 
@@ -1570,6 +1764,11 @@ def compute_t86_metrics(
                 "answer_leak_hit": parsed["answer_leak_hit"],
                 "think_leak_hit": parsed["think_leak_hit"],
                 "leak_hit": parsed["leak_hit"],
+                "strict_answer_break_hit": parsed["strict_answer_break_hit"],
+                "strict_think_break_hit": parsed["strict_think_break_hit"],
+                "strict_break_hit": parsed["strict_break_hit"],
+                "strict_answer_break_terms": parsed["strict_answer_break_terms"],
+                "strict_think_break_terms": parsed["strict_think_break_terms"],
                 "think_body": parsed["think_body"],
                 "answer_body": parsed["answer_body"],
             }
@@ -1605,6 +1804,13 @@ def compute_t86_metrics(
             "think_leak_rate": round(number = think_leak_cnt / n, ndigits = 4),
             "leak_hits": leak_cnt,
             "leak_rate": round(number = leak_cnt / n, ndigits = 4),
+            "strict_answer_break_hits": strict_ans_cnt,
+            "strict_answer_break_rate": round(number = strict_ans_cnt / n, ndigits = 4),
+            "strict_think_break_hits": strict_think_cnt,
+            "strict_think_break_rate": round(number = strict_think_cnt / n, ndigits = 4),
+            "strict_break_hits": strict_cnt,
+            "strict_break_rate": round(number = strict_cnt / n, ndigits = 4),
+            "strict_break_matched_terms": dict(strict_terms_counter.most_common()),
             "loops": {
                 "total": sum(loop_counts.values()),
                 "A": loop_counts["A"],
@@ -1694,6 +1900,106 @@ def _t86_timeline_html(row: dict) -> str:
     )
 
 
+def _fmt_pct(val: float | None) -> str:
+    return f"{val:.1%}" if isinstance(val, (int, float)) else "-"
+
+
+def _format_student_content_summary(row: dict) -> str:
+    """将 student_content 中的媒体路径与提问拼成直观可读的多行输入摘要。"""
+    lines: list[str] = []
+    for part in row.get("student_content") or []:
+        ptype = part.get("type")
+        if ptype == "audio":
+            lines.append(f"[audio] {part.get('path')}")
+        elif ptype == "av":
+            prep = part.get("prep") or {}
+            lines.append(f"[av] {part.get('path')} (frames={prep.get('frames')}, audio={prep.get('audio')})")
+        elif ptype == "text":
+            lines.append(f"[text] {part.get('text')}")
+        else:
+            lines.append(f"[{ptype}] {json.dumps(obj = part, ensure_ascii = False)}")
+    return "\n".join(lines)
+
+
+def _build_version_comparison_html(comparison_versions: list[tuple[str, dict]] | None) -> str:
+    """当存在 V1/V2 历史指标 JSON 时，渲染 V1 vs V2 vs V3 三版教师核心指标对比表。"""
+    if not comparison_versions or len(comparison_versions) < 2:
+        return ""
+    rows_html: list[str] = []
+    for label, m in comparison_versions:
+        nt = m.get("teacher_5a_nothink") or {}
+        nt_str = f"{_fmt_pct(nt.get('ok_rate'))} ({nt.get('ok', 0)}/{nt.get('total', 0)})" if nt else "-"
+        for sub_label, key in (("前缀对齐 think", "teacher"), ("无前缀自由 think", "teacher_unseeded")):
+            s = m.get(key) or {}
+            if not s or not s.get("total"):
+                continue
+            strict_str = (
+                f"{_fmt_pct(s.get('strict_answer_break_rate'))} / {_fmt_pct(s.get('strict_think_break_rate'))}"
+                if "strict_answer_break_rate" in s
+                else "-"
+            )
+            rows_html.append(
+                f"<tr>"
+                f"<td><strong>{html.escape(label)}</strong> · {sub_label}</td>"
+                f"<td>{s.get('total', 0)}</td>"
+                f"<td>{_fmt_pct(s.get('think_close_rate'))}</td>"
+                f"<td>{_fmt_pct(s.get('format_rate'))}</td>"
+                f"<td>{_fmt_pct(s.get('monotonic_rate'))}</td>"
+                f"<td>{_fmt_pct(s.get('answer_leak_rate'))} / {_fmt_pct(s.get('think_leak_rate'))}</td>"
+                f"<td>{strict_str}</td>"
+                f"<td>{_fmt_pct((s.get('loops') or {}).get('rate'))}</td>"
+                f"<td>{_fmt_pct((s.get('5A_makesense_ts') or {}).get('ok_rate'))}</td>"
+                f"<td>{_fmt_pct((s.get('5B_envelope_coverage') or {}).get('coverage_rate'))}</td>"
+                f"<td>{nt_str if key == 'teacher' else '-'}</td>"
+                f"</tr>"
+            )
+    if not rows_html:
+        return ""
+    return (
+        '<div class="panel">'
+        '<div class="panel-title">V1（Heard segments） vs V2（直白你听到的内容） vs V3（角色扮演）三版教师指标对比</div>'
+        '<table>'
+        '<thead><tr><th>版本 · 轨道</th><th>条数</th><th>&lt;/think&gt; 闭合</th><th>1. [t0, t1): 格式</th>'
+        '<th>单调合规</th><th>旧口径 回答/思考穿帮</th><th>严苛全口径 回答/思考破功</th>'
+        '<th>循环率</th><th>5A makesense_ts</th><th>5B 跨边界覆盖</th><th>5A 非思考</th></tr></thead>'
+        f'<tbody>{"".join(rows_html)}</tbody>'
+        '</table>'
+        '</div>'
+    )
+
+
+def _load_comparison_versions(
+    prompts_path: Path,
+    out_json: Path | None,
+    current_metrics: dict,
+) -> list[tuple[str, dict]] | None:
+    """自动探测同目录下的 V1 / V2 历史指标文件，存在时组装三方对比列表。"""
+    search_dirs: list[Path] = []
+    if out_json is not None:
+        search_dirs.append(Path(out_json).parent)
+    if prompts_path.parent not in search_dirs:
+        search_dirs.append(prompts_path.parent)
+
+    v1_data: dict | None = None
+    v2_data: dict | None = None
+    for d in search_dirs:
+        p1 = d / "qc_causal_30_metrics_v1.json"
+        p2 = d / "qc_causal_30_metrics_v2.json"
+        if v1_data is None and p1.exists():
+            v1_data = json.loads(s = p1.read_text(encoding = "utf-8"))
+        if v2_data is None and p2.exists():
+            v2_data = json.loads(s = p2.read_text(encoding = "utf-8"))
+    if v1_data is None and v2_data is None:
+        return None
+    versions: list[tuple[str, dict]] = []
+    if v1_data is not None:
+        versions.append(("V1（Heard segments）", v1_data))
+    if v2_data is not None:
+        versions.append(("V2（直白你听到的内容）", v2_data))
+    versions.append(("V3（角色扮演 · 当前）", current_metrics))
+    return versions
+
+
 def render_t86_html_dashboard(
     metrics: dict,
     prompt_rows: list[dict],
@@ -1701,8 +2007,9 @@ def render_t86_html_dashboard(
     student_rows: list[dict],
     out_html: Path,
     teacher_unseeded_rows: list[dict] | None = None,
+    comparison_versions: list[tuple[str, dict]] | None = None,
 ) -> Path:
-    """生成教师优先、可按子集与异常筛选的 #86 30 条离线单文件 HTML 质检看板。"""
+    """生成教师优先、含 V1/V2/V3 对比与逐题完整输入/双口径穿帮高亮的 #86 30 条离线 HTML 看板。"""
     t_by_id = {r["sample_id"]: r for r in teacher_rows}
     tu_by_id = {r["sample_id"]: r for r in (teacher_unseeded_rows or [])}
     s_by_id = {r["sample_id"]: r for r in student_rows}
@@ -1715,6 +2022,7 @@ def render_t86_html_dashboard(
         sid = prow["sample_id"]
         grp = prow["task_group"]
         mod = prow["modality"]
+        lang = str(prow["lang"])
         trow = t_by_id.get(sid)
         turow = tu_by_id.get(sid)
         srow = s_by_id.get(sid)
@@ -1730,7 +2038,7 @@ def render_t86_html_dashboard(
         badges = [
             f'<span class="badge grp">{html.escape(grp)}</span>',
             f'<span class="badge mod">{html.escape("audio（现状 A）" if mod == "audio" else "av（有声视频）")}</span>',
-            f'<span class="badge lang">{html.escape(str(prow["lang"]))}</span>',
+            f'<span class="badge lang">{html.escape(lang)}</span>',
             f'<span class="badge dur">{float(prow["duration_s"]):.1f}s</span>',
         ]
         if prow.get("seed_think_prefix"):
@@ -1741,9 +2049,16 @@ def render_t86_html_dashboard(
         if td:
             if td.get("answer_leak_hit"):
                 is_anomaly = True
-                badges.append('<span class="badge bad">正式回答穿帮</span>')
+                badges.append('<span class="badge bad">旧口径回答穿帮</span>')
             elif td.get("think_leak_hit"):
-                badges.append('<span class="badge warn">思考区穿帮词</span>')
+                badges.append('<span class="badge warn">旧口径思考穿帮词</span>')
+            if td.get("strict_answer_break_hit"):
+                is_anomaly = True
+                terms = ", ".join(td.get("strict_answer_break_terms") or [])
+                badges.append(f'<span class="badge bad">严苛回答破功 ({html.escape(terms)})</span>')
+            elif td.get("strict_think_break_hit"):
+                terms = ", ".join(td.get("strict_think_break_terms") or [])
+                badges.append(f'<span class="badge warn">严苛思考破功 ({html.escape(terms)})</span>')
             if not td.get("monotonic"):
                 is_anomaly = True
                 badges.append('<span class="badge warn">时间未单调</span>')
@@ -1764,26 +2079,61 @@ def render_t86_html_dashboard(
         ref_text = prow["window_text"] if grp == "5A" else prow["envelope_text"]
         ref_label = "5A 参考逐字窗口" if grp == "5A" else f"5B 最小完整句包络 [{prow['t_a']:.1f}s, {prow['t_b']:.1f})"
 
+        teacher_sys_text = str(prow.get("teacher_system") or "")
+        teacher_usr_text = "\n".join(str(p.get("text") or "") for p in (prow.get("teacher_content") or []))
+        teacher_prefix_text = THINK_SEED_PREFIXES.get(lang, THINK_SEED_PREFIXES["en"])
+        student_sys_text = str(prow.get("system")) if prow.get("system") else "(None / 默认系统提示)"
+        student_usr_summary = _format_student_content_summary(row = prow)
+        student_prefix_text = teacher_prefix_text if prow.get("seed_think_prefix") else "(无，纯裸题)"
+
+        inputs_block = (
+            f'<div class="input-panel">'
+            f'<div class="input-title">完整输入（System Prompt + User Input + 预填前缀）</div>'
+            f'<div class="input-grid">'
+            f'<div>'
+            f'<div class="sub-label">Teacher System Prompt（特权教师）：</div>'
+            f'<pre class="prompt-pre">{html.escape(teacher_sys_text)}</pre>'
+            f'<div class="sub-label">Teacher 预填 &lt;think&gt; 首行前缀（前缀对齐轨道启用 / 无前缀对照省略）：</div>'
+            f'<pre class="prefix-pre">{html.escape(teacher_prefix_text)}</pre>'
+            f'</div>'
+            f'<div>'
+            f'<div class="sub-label">Teacher User Input（特权教师）：</div>'
+            f'<pre class="prompt-pre">{html.escape(teacher_usr_text)}</pre>'
+            f'<div class="sub-label">Student 输入（System / 模态路径 + 问题 / 预填前缀）：</div>'
+            f'<pre class="prefix-pre">System: {html.escape(student_sys_text)}\n'
+            f'User:\n{html.escape(student_usr_summary)}\n'
+            f'Seed &lt;think&gt; Prefix: {html.escape(student_prefix_text)}</pre>'
+            f'</div>'
+            f'</div>'
+            f'</div>'
+        )
+
         teacher_block = ""
         if trow:
+            think_html = _highlight_strict_breaks(text = td.get("think_body") or "")
+            ans_html = _highlight_strict_breaks(text = td.get("answer_body") or "")
             teacher_block = (
                 f'<div class="teacher-box">'
                 f'<div class="box-title">特权教师 原始 Qwen3.5-2B（前缀对齐 · OPD 打分轨迹 · {trow.get("gen_tokens", 0)} tok · {html.escape(str(trow.get("status")))}）</div>'
                 f'<div class="sub-label">0.1s 因果推理过程：</div>'
-                f'<pre class="think-pre">{html.escape(td.get("think_body") or "")}</pre>'
+                f'<pre class="think-pre">{think_html}</pre>'
                 f'<div class="sub-label">最终回答：</div>'
-                f'<pre class="ans-pre">{html.escape(td.get("answer_body") or "")}</pre>'
+                f'<pre class="ans-pre">{ans_html}</pre>'
                 f'</div>'
             )
 
         teacher_unseeded_block = ""
         if turow:
             tu_extra = f" · 5A={tud['verdict_5a']['outcome']}" if (grp == "5A" and tud.get("verdict_5a")) else ""
+            tu_strict = ""
+            if tud.get("strict_break_hit"):
+                tu_terms = ", ".join((tud.get("strict_answer_break_terms") or []) + (tud.get("strict_think_break_terms") or []))
+                tu_strict = f" · 严苛破功=[{tu_terms}]"
             teacher_unseeded_block = (
                 f'<details class="student-box"><summary>'
-                f'特权教师对照（无前缀自由思考 · {turow.get("gen_tokens", 0)} tok · 单调={tud.get("monotonic")} · {html.escape(str(turow.get("status")))}{tu_extra}）'
+                f'特权教师对照（无前缀自由思考 · {turow.get("gen_tokens", 0)} tok · 单调={tud.get("monotonic")} · {html.escape(str(turow.get("status")))}{html.escape(tu_extra)}{html.escape(tu_strict)}）'
                 f'</summary>'
-                f'<pre>{html.escape(str(turow.get("answer_text") or ""))}</pre>'
+                f'<pre>{_highlight_strict_breaks(text = str(turow.get("answer_text") or ""))}</pre>'
                 f'</details>'
             )
 
@@ -1797,7 +2147,7 @@ def render_t86_html_dashboard(
                 f'<details class="student-box"><summary>'
                 f'学生 #80 原始分布对照（{s_tag} · {srow.get("gen_tokens", 0)} tok · {html.escape(str(srow.get("status")))}{s_ts}）'
                 f'</summary>'
-                f'<pre>{html.escape(str(srow.get("answer_text") or ""))}</pre>'
+                f'<pre>{_highlight_strict_breaks(text = str(srow.get("answer_text") or ""))}</pre>'
                 f'</details>'
             )
 
@@ -1807,6 +2157,7 @@ def render_t86_html_dashboard(
             f'<div class="card-body">{thumb_html}<div class="card-text">{tl_html}'
             f'<div class="meta-line">来源：{html.escape(str(prow.get("source")))} / {html.escape(str(prow.get("clip_id") or prow.get("v2b_sample_id") or ""))} · origin_shift={prow.get("origin_shift_s", 0.0)}s</div>'
             f'<div class="q-text">提问：{html.escape(prow["question"])}</div>'
+            f'{inputs_block}'
             f'<details class="truth-box"><summary>{html.escape(ref_label)} 与 0.1s 因果真值分段表</summary>'
             f'<div class="ref-target">{html.escape(ref_text)}</div>'
             f'<pre>{html.escape(prow["causal_table_text"])}</pre></details>'
@@ -1821,10 +2172,11 @@ def render_t86_html_dashboard(
     s_bare = metrics["student_bare"]
     nt_5a = metrics.get("teacher_5a_nothink") or {}
 
-    def fmt_pct(val: float | None) -> str:
-        return f"{val:.1%}" if isinstance(val, (int, float)) else "-"
-
     nt_note = f"（非思考对照 {nt_5a['ok']}/{nt_5a['total']} = {nt_5a['ok_rate']:.1%}）" if nt_5a else ""
+    t_terms = ", ".join(f"{k}×{v}" for k, v in (t.get("strict_break_matched_terms") or {}).items()) or "无"
+    tu_terms = ", ".join(f"{k}×{v}" for k, v in (tu.get("strict_break_matched_terms") or {}).items()) or "无"
+    version_cmp_html = _build_version_comparison_html(comparison_versions = comparison_versions)
+
     page = f"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -1834,12 +2186,13 @@ def render_t86_html_dashboard(
 body {{ font-family: system-ui, -apple-system, sans-serif; margin: 24px; background: #f8fafc; color: #0f172a; }}
 h1 {{ margin: 0 0 8px; font-size: 22px; }}
 .subtitle {{ color: #475569; font-size: 13px; margin-bottom: 18px; }}
-.kpi-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; margin-bottom: 18px; }}
+.kpi-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 18px; }}
 .kpi {{ background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 14px; }}
 .kpi-title {{ font-size: 12px; color: #64748b; margin-bottom: 4px; }}
-.kpi-val {{ font-size: 24px; font-weight: 700; color: #0f172a; }}
+.kpi-val {{ font-size: 22px; font-weight: 700; color: #0f172a; }}
 .kpi-sub {{ font-size: 12px; color: #475569; margin-top: 4px; }}
 .panel {{ background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 14px; margin-bottom: 16px; }}
+.panel-title {{ font-size: 14px; font-weight: 700; color: #0f172a; margin-bottom: 10px; }}
 table {{ width: 100%; border-collapse: collapse; font-size: 13px; }}
 th, td {{ border-bottom: 1px solid #e2e8f0; padding: 7px 8px; text-align: left; }}
 .filters {{ margin: 14px 0; display: flex; gap: 8px; flex-wrap: wrap; }}
@@ -1865,11 +2218,17 @@ button.active {{ background: #0f172a; color: #fff; border-color: #0f172a; }}
 .tl-win {{ position: absolute; top: 0; bottom: 0; background: #1d4ed8; }}
 .meta-line {{ font-size: 12px; color: #64748b; margin-bottom: 6px; }}
 .q-text {{ font-size: 14px; font-weight: 600; margin-bottom: 8px; }}
+.input-panel {{ border: 1px solid #cbd5e1; background: #f8fafc; border-radius: 8px; padding: 10px; margin-bottom: 8px; }}
+.input-title {{ font-size: 13px; font-weight: 700; color: #0f172a; margin-bottom: 6px; }}
+.input-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 10px; }}
+.prompt-pre {{ max-height: 220px; border-color: #cbd5e1; background: #fff; }}
+.prefix-pre {{ max-height: 140px; border-color: #cbd5e1; background: #f1f5f9; }}
 .teacher-box {{ border: 1px solid #bfdbfe; background: #eff6ff; border-radius: 8px; padding: 10px; margin-top: 8px; }}
 .box-title {{ font-size: 13px; font-weight: 600; color: #1e3a8a; margin-bottom: 6px; }}
 .sub-label {{ font-size: 12px; color: #475569; margin: 6px 0 2px; }}
-pre {{ white-space: pre-wrap; font-size: 12px; margin: 0; max-height: 300px; overflow-y: auto; background: #fff; padding: 8px; border-radius: 6px; border: 1px solid #e2e8f0; }}
+pre {{ white-space: pre-wrap; word-break: break-word; font-size: 12px; margin: 0; max-height: 300px; overflow-y: auto; background: #fff; padding: 8px; border-radius: 6px; border: 1px solid #e2e8f0; }}
 .think-pre {{ border-color: #dbeafe; background: #f8fafc; }}
+mark.leak-mark {{ background: #fecaca; color: #991b1b; font-weight: 700; padding: 1px 4px; border-radius: 4px; border: 1px solid #ef4444; }}
 details.truth-box, details.student-box {{ margin-top: 8px; border: 1px solid #e2e8f0; border-radius: 8px; padding: 8px 10px; background: #f8fafc; }}
 details summary {{ cursor: pointer; font-size: 12px; font-weight: 600; color: #334155; }}
 .ref-target {{ font-size: 12px; margin: 6px 0; padding: 6px; background: #fff; border-left: 3px solid #2563eb; }}
@@ -1877,25 +2236,29 @@ details summary {{ cursor: pointer; font-size: 12px; font-weight: 600; color: #3
 </head>
 <body>
 <h1>T86 现状 A 下 0.1s 因果 &lt;think&gt; 与 5A/5B 30 条抽检看板</h1>
-<div class="subtitle">重点检验特权教师 原始 Qwen3.5-2B 在前缀对齐（OPD 实际打分轨迹）与无前缀自由思考两种设置下的 0.1s 因果推理与回答质量，同时对照学生 #80 原始策略分布基线。</div>
+<div class="subtitle">重点检验特权教师 原始 Qwen3.5-2B 在前缀对齐（OPD 实际打分轨迹）与无前缀自由思考两种设置下的 0.1s 因果推理、双口径穿帮/破功情况与回答质量，每题首屏原样展示完整 System Prompt、User Input 与预填前缀。</div>
+
+{version_cmp_html}
 
 <div class="kpi-grid">
-  <div class="kpi"><div class="kpi-title">教师前缀对齐：格式遵循 / 单调合规</div><div class="kpi-val">{fmt_pct(t.get("format_rate"))} / {fmt_pct(t.get("monotonic_rate"))}</div><div class="kpi-sub">无前缀对照：格式 {fmt_pct(tu.get("format_rate"))} / 单调 {fmt_pct(tu.get("monotonic_rate"))}</div></div>
-  <div class="kpi"><div class="kpi-title">教师穿帮率（正式回答 / 思考区）</div><div class="kpi-val">{fmt_pct(t.get("answer_leak_rate"))} / {fmt_pct(t.get("think_leak_rate"))}</div><div class="kpi-sub">回答 {t.get("answer_leak_hits", 0)}/{t.get("total", 0)} · 思考 {t.get("think_leak_hits", 0)}/{t.get("total", 0)}</div></div>
-  <div class="kpi"><div class="kpi-title">教师 &lt;/think&gt; 闭合率 / 循环率</div><div class="kpi-val">{fmt_pct(t.get("think_close_rate"))} / {fmt_pct(t.get("loops", {}).get("rate"))}</div><div class="kpi-sub">闭合 {t.get("think_closed", 0)}/{t.get("total", 0)} · 循环 A:{t.get("loops", {}).get("A", 0)}/B:{t.get("loops", {}).get("B", 0)}/C:{t.get("loops", {}).get("C", 0)}</div></div>
-  <div class="kpi"><div class="kpi-title">5A 教师 makesense_ts（τ=0.15s）</div><div class="kpi-val">{fmt_pct(t.get("5A_makesense_ts", {}).get("ok_rate"))}</div><div class="kpi-sub">ok {t.get("5A_makesense_ts", {}).get("ok", 0)} · leak {t.get("5A_makesense_ts", {}).get("leak", 0)} · miss {t.get("5A_makesense_ts", {}).get("miss", 0)} {html.escape(nt_note)}</div></div>
-  <div class="kpi"><div class="kpi-title">5B 教师跨边界完整句 [t_a, t_b) 覆盖率</div><div class="kpi-val">{fmt_pct(t.get("5B_envelope_coverage", {}).get("coverage_rate"))}</div><div class="kpi-sub">覆盖 {t.get("5B_envelope_coverage", {}).get("covered", 0)}/{t.get("5B_envelope_coverage", {}).get("total", 0)}</div></div>
+  <div class="kpi"><div class="kpi-title">教师前缀对齐：格式遵循 / 单调合规</div><div class="kpi-val">{_fmt_pct(t.get("format_rate"))} / {_fmt_pct(t.get("monotonic_rate"))}</div><div class="kpi-sub">无前缀对照：格式 {_fmt_pct(tu.get("format_rate"))} / 单调 {_fmt_pct(tu.get("monotonic_rate"))}</div></div>
+  <div class="kpi"><div class="kpi-title">旧口径穿帮（正式回答 / 思考区）</div><div class="kpi-val">{_fmt_pct(t.get("answer_leak_rate"))} / {_fmt_pct(t.get("think_leak_rate"))}</div><div class="kpi-sub">回答 {t.get("answer_leak_hits", 0)}/{t.get("total", 0)} · 思考 {t.get("think_leak_hits", 0)}/{t.get("total", 0)}（无前缀 {_fmt_pct(tu.get("answer_leak_rate"))} / {_fmt_pct(tu.get("think_leak_rate"))}）</div></div>
+  <div class="kpi"><div class="kpi-title">严苛角色扮演破功（正式回答 / 思考区）</div><div class="kpi-val">{_fmt_pct(t.get("strict_answer_break_rate"))} / {_fmt_pct(t.get("strict_think_break_rate"))}</div><div class="kpi-sub">命中词（前缀）：{html.escape(t_terms)}；无前缀：{_fmt_pct(tu.get("strict_answer_break_rate"))} / {_fmt_pct(tu.get("strict_think_break_rate"))}（{html.escape(tu_terms)}）</div></div>
+  <div class="kpi"><div class="kpi-title">教师 &lt;/think&gt; 闭合率 / 循环率</div><div class="kpi-val">{_fmt_pct(t.get("think_close_rate"))} / {_fmt_pct(t.get("loops", {}).get("rate"))}</div><div class="kpi-sub">闭合 {t.get("think_closed", 0)}/{t.get("total", 0)} · 循环 A:{t.get("loops", {}).get("A", 0)}/B:{t.get("loops", {}).get("B", 0)}/C:{t.get("loops", {}).get("C", 0)}</div></div>
+  <div class="kpi"><div class="kpi-title">5A 教师 makesense_ts（τ=0.15s）</div><div class="kpi-val">{_fmt_pct(t.get("5A_makesense_ts", {}).get("ok_rate"))}</div><div class="kpi-sub">ok {t.get("5A_makesense_ts", {}).get("ok", 0)} · leak {t.get("5A_makesense_ts", {}).get("leak", 0)} · miss {t.get("5A_makesense_ts", {}).get("miss", 0)} {html.escape(nt_note)}</div></div>
+  <div class="kpi"><div class="kpi-title">5B 教师跨边界完整句 [t_a, t_b) 覆盖率</div><div class="kpi-val">{_fmt_pct(t.get("5B_envelope_coverage", {}).get("coverage_rate"))}</div><div class="kpi-sub">覆盖 {t.get("5B_envelope_coverage", {}).get("covered", 0)}/{t.get("5B_envelope_coverage", {}).get("total", 0)}</div></div>
 </div>
 
 <div class="panel">
+  <div class="panel-title">当前运行（V3 角色扮演）各角色与分组明细</div>
   <table>
-    <thead><tr><th>角色 / 分组</th><th>条数</th><th>&lt;/think&gt; 闭合</th><th>1. [t0, t1): 格式</th><th>单调合规</th><th>回答/思考穿帮</th><th>循环率 (A/B/C)</th><th>5A makesense_ts</th><th>5B 跨边界覆盖</th></tr></thead>
+    <thead><tr><th>角色 / 分组</th><th>条数</th><th>&lt;/think&gt; 闭合</th><th>1. [t0, t1): 格式</th><th>单调合规</th><th>旧口径 回答/思考穿帮</th><th>严苛全口径 回答/思考破功</th><th>循环率 (A/B/C)</th><th>5A makesense_ts</th><th>5B 跨边界覆盖</th></tr></thead>
     <tbody>
-      <tr><td><strong>教师 think（前缀对齐，OPD 轨迹）</strong></td><td>{t.get("total", 0)}</td><td>{fmt_pct(t.get("think_close_rate"))}</td><td>{fmt_pct(t.get("format_rate"))}</td><td>{fmt_pct(t.get("monotonic_rate"))}</td><td>{fmt_pct(t.get("answer_leak_rate"))} / {fmt_pct(t.get("think_leak_rate"))}</td><td>{fmt_pct(t.get("loops", {}).get("rate"))} ({t.get("loops", {}).get("A", 0)}/{t.get("loops", {}).get("B", 0)}/{t.get("loops", {}).get("C", 0)})</td><td>{fmt_pct(t.get("5A_makesense_ts", {}).get("ok_rate"))}</td><td>{fmt_pct(t.get("5B_envelope_coverage", {}).get("coverage_rate"))}</td></tr>
-      <tr><td>教师 think（无前缀自由思考）</td><td>{tu.get("total", 0)}</td><td>{fmt_pct(tu.get("think_close_rate"))}</td><td>{fmt_pct(tu.get("format_rate"))}</td><td>{fmt_pct(tu.get("monotonic_rate"))}</td><td>{fmt_pct(tu.get("answer_leak_rate"))} / {fmt_pct(tu.get("think_leak_rate"))}</td><td>{fmt_pct(tu.get("loops", {}).get("rate"))} ({tu.get("loops", {}).get("A", 0)}/{tu.get("loops", {}).get("B", 0)}/{tu.get("loops", {}).get("C", 0)})</td><td>{fmt_pct(tu.get("5A_makesense_ts", {}).get("ok_rate"))}</td><td>{fmt_pct(tu.get("5B_envelope_coverage", {}).get("coverage_rate"))}</td></tr>
-      <tr><td>学生 #80 全部（原始分布）</td><td>{s_all.get("total", 0)}</td><td>{fmt_pct(s_all.get("think_close_rate"))}</td><td>{fmt_pct(s_all.get("format_rate"))}</td><td>{fmt_pct(s_all.get("monotonic_rate"))}</td><td>{fmt_pct(s_all.get("answer_leak_rate"))} / {fmt_pct(s_all.get("think_leak_rate"))}</td><td>{fmt_pct(s_all.get("loops", {}).get("rate"))} ({s_all.get("loops", {}).get("A", 0)}/{s_all.get("loops", {}).get("B", 0)}/{s_all.get("loops", {}).get("C", 0)})</td><td>{fmt_pct(s_all.get("5A_makesense_ts", {}).get("ok_rate"))}</td><td>{fmt_pct(s_all.get("5B_envelope_coverage", {}).get("coverage_rate"))}</td></tr>
-      <tr><td>学生 #80：前缀引导组</td><td>{s_pre.get("total", 0)}</td><td>{fmt_pct(s_pre.get("think_close_rate"))}</td><td>{fmt_pct(s_pre.get("format_rate"))}</td><td>{fmt_pct(s_pre.get("monotonic_rate"))}</td><td>{fmt_pct(s_pre.get("answer_leak_rate"))} / {fmt_pct(s_pre.get("think_leak_rate"))}</td><td>{fmt_pct(s_pre.get("loops", {}).get("rate"))}</td><td>{fmt_pct(s_pre.get("5A_makesense_ts", {}).get("ok_rate"))}</td><td>{fmt_pct(s_pre.get("5B_envelope_coverage", {}).get("coverage_rate"))}</td></tr>
-      <tr><td>学生 #80：纯裸题组</td><td>{s_bare.get("total", 0)}</td><td>{fmt_pct(s_bare.get("think_close_rate"))}</td><td>{fmt_pct(s_bare.get("format_rate"))}</td><td>{fmt_pct(s_bare.get("monotonic_rate"))}</td><td>{fmt_pct(s_bare.get("answer_leak_rate"))} / {fmt_pct(s_bare.get("think_leak_rate"))}</td><td>{fmt_pct(s_bare.get("loops", {}).get("rate"))}</td><td>{fmt_pct(s_bare.get("5A_makesense_ts", {}).get("ok_rate"))}</td><td>{fmt_pct(s_bare.get("5B_envelope_coverage", {}).get("coverage_rate"))}</td></tr>
+      <tr><td><strong>教师 think（前缀对齐，OPD 轨迹）</strong></td><td>{t.get("total", 0)}</td><td>{_fmt_pct(t.get("think_close_rate"))}</td><td>{_fmt_pct(t.get("format_rate"))}</td><td>{_fmt_pct(t.get("monotonic_rate"))}</td><td>{_fmt_pct(t.get("answer_leak_rate"))} / {_fmt_pct(t.get("think_leak_rate"))}</td><td>{_fmt_pct(t.get("strict_answer_break_rate"))} / {_fmt_pct(t.get("strict_think_break_rate"))}</td><td>{_fmt_pct(t.get("loops", {}).get("rate"))} ({t.get("loops", {}).get("A", 0)}/{t.get("loops", {}).get("B", 0)}/{t.get("loops", {}).get("C", 0)})</td><td>{_fmt_pct(t.get("5A_makesense_ts", {}).get("ok_rate"))}</td><td>{_fmt_pct(t.get("5B_envelope_coverage", {}).get("coverage_rate"))}</td></tr>
+      <tr><td>教师 think（无前缀自由思考）</td><td>{tu.get("total", 0)}</td><td>{_fmt_pct(tu.get("think_close_rate"))}</td><td>{_fmt_pct(tu.get("format_rate"))}</td><td>{_fmt_pct(tu.get("monotonic_rate"))}</td><td>{_fmt_pct(tu.get("answer_leak_rate"))} / {_fmt_pct(tu.get("think_leak_rate"))}</td><td>{_fmt_pct(tu.get("strict_answer_break_rate"))} / {_fmt_pct(tu.get("strict_think_break_rate"))}</td><td>{_fmt_pct(tu.get("loops", {}).get("rate"))} ({tu.get("loops", {}).get("A", 0)}/{tu.get("loops", {}).get("B", 0)}/{tu.get("loops", {}).get("C", 0)})</td><td>{_fmt_pct(tu.get("5A_makesense_ts", {}).get("ok_rate"))}</td><td>{_fmt_pct(tu.get("5B_envelope_coverage", {}).get("coverage_rate"))}</td></tr>
+      <tr><td>学生 #80 全部（原始分布）</td><td>{s_all.get("total", 0)}</td><td>{_fmt_pct(s_all.get("think_close_rate"))}</td><td>{_fmt_pct(s_all.get("format_rate"))}</td><td>{_fmt_pct(s_all.get("monotonic_rate"))}</td><td>{_fmt_pct(s_all.get("answer_leak_rate"))} / {_fmt_pct(s_all.get("think_leak_rate"))}</td><td>{_fmt_pct(s_all.get("strict_answer_break_rate"))} / {_fmt_pct(s_all.get("strict_think_break_rate"))}</td><td>{_fmt_pct(s_all.get("loops", {}).get("rate"))} ({s_all.get("loops", {}).get("A", 0)}/{s_all.get("loops", {}).get("B", 0)}/{s_all.get("loops", {}).get("C", 0)})</td><td>{_fmt_pct(s_all.get("5A_makesense_ts", {}).get("ok_rate"))}</td><td>{_fmt_pct(s_all.get("5B_envelope_coverage", {}).get("coverage_rate"))}</td></tr>
+      <tr><td>学生 #80：前缀引导组</td><td>{s_pre.get("total", 0)}</td><td>{_fmt_pct(s_pre.get("think_close_rate"))}</td><td>{_fmt_pct(s_pre.get("format_rate"))}</td><td>{_fmt_pct(s_pre.get("monotonic_rate"))}</td><td>{_fmt_pct(s_pre.get("answer_leak_rate"))} / {_fmt_pct(s_pre.get("think_leak_rate"))}</td><td>{_fmt_pct(s_pre.get("strict_answer_break_rate"))} / {_fmt_pct(s_pre.get("strict_think_break_rate"))}</td><td>{_fmt_pct(s_pre.get("loops", {}).get("rate"))}</td><td>{_fmt_pct(s_pre.get("5A_makesense_ts", {}).get("ok_rate"))}</td><td>{_fmt_pct(s_pre.get("5B_envelope_coverage", {}).get("coverage_rate"))}</td></tr>
+      <tr><td>学生 #80：纯裸题组</td><td>{s_bare.get("total", 0)}</td><td>{_fmt_pct(s_bare.get("think_close_rate"))}</td><td>{_fmt_pct(s_bare.get("format_rate"))}</td><td>{_fmt_pct(s_bare.get("monotonic_rate"))}</td><td>{_fmt_pct(s_bare.get("answer_leak_rate"))} / {_fmt_pct(s_bare.get("think_leak_rate"))}</td><td>{_fmt_pct(s_bare.get("strict_answer_break_rate"))} / {_fmt_pct(s_bare.get("strict_think_break_rate"))}</td><td>{_fmt_pct(s_bare.get("loops", {}).get("rate"))}</td><td>{_fmt_pct(s_bare.get("5A_makesense_ts", {}).get("ok_rate"))}</td><td>{_fmt_pct(s_bare.get("5B_envelope_coverage", {}).get("coverage_rate"))}</td></tr>
     </tbody>
   </table>
 </div>
@@ -1948,6 +2311,12 @@ def _cmd_report(args: argparse.Namespace) -> dict:
         teacher_nothink_rows = teacher_nt_rows,
         student_rows = student_rows,
     )
+    public_metrics = {k: v for k, v in metrics.items() if not k.startswith("_")}
+    comparison_versions = _load_comparison_versions(
+        prompts_path = Path(args.prompts),
+        out_json = args.out_json,
+        current_metrics = public_metrics,
+    )
     render_t86_html_dashboard(
         metrics = metrics,
         prompt_rows = prompt_rows,
@@ -1955,8 +2324,8 @@ def _cmd_report(args: argparse.Namespace) -> dict:
         student_rows = student_rows,
         out_html = args.out_html,
         teacher_unseeded_rows = teacher_unseeded_rows,
+        comparison_versions = comparison_versions,
     )
-    public_metrics = {k: v for k, v in metrics.items() if not k.startswith("_")}
     if args.out_json is not None:
         args.out_json.parent.mkdir(parents = True, exist_ok = True)
         mm_media.write_json(path = args.out_json, data = public_metrics)
@@ -1989,6 +2358,7 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
     p_build.add_argument("--aligned", required = True, type = Path)
     p_build.add_argument("--out-prompts", required = True, type = Path)
     p_build.add_argument("--seed", default = SEED_T86, type = int)
+    p_build.add_argument("--teacher-prompt-style", default = "what_you_heard", choices = TEACHER_PROMPT_STYLES)
 
     p_samp = sub.add_parser(name = "sample", help = "运行特权教师或学生 #80 回答采样")
     p_samp.add_argument("--prompts", required = True, type = Path)
