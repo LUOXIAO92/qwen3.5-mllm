@@ -16,6 +16,7 @@
 """
 
 import gzip
+import re
 
 import numpy as np
 
@@ -25,6 +26,30 @@ SHORT_PERIOD = 32
 WINDOW = 256
 NEAR_LOOP_THRESHOLD = 0.75
 _BASE = np.uint64(1099511628211)
+TIMESTAMP_LINE_RE = re.compile(
+    pattern = r"^\s*(\d+)\.\s*\[\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*\)[^\n]*",
+    flags = re.MULTILINE,
+)
+
+
+def is_monotonic_timestamp_schedule(text: str, min_lines: int = 4, max_tail_chars: int = 160) -> bool:
+    """判定末尾解码文本是否正在单调推进 0.1s 时间轴行：>= min_lines 行且行号 k、起点 t0 严格递增，末行距末尾 <= max_tail_chars。"""
+    src = str(text or "")
+    matches = list(TIMESTAMP_LINE_RE.finditer(string = src))
+    if len(matches) < int(min_lines):
+        return False
+    if len(src) - matches[-1].end() > int(max_tail_chars):
+        return False
+    prev_idx = -1
+    prev_t0 = -1.0
+    for match in matches:
+        idx = int(match.group(1))
+        t0 = float(match.group(2))
+        if idx <= prev_idx or t0 <= prev_t0:
+            return False
+        prev_idx = idx
+        prev_t0 = t0
+    return True
 
 
 def ngram_hashes(ids, n = NGRAM):

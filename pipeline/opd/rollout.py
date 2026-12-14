@@ -234,6 +234,7 @@ class RolloutStateMachine:
         self.clean = {}
         self.dpo_pairs = {}
         self.dropped = {}
+        self.near_loop_exemptions = {sid: 0 for sid in self.order}
 
     def _seed_for(self, sample_id: str, attempt: int) -> int:
         base = mm_local.request_seed(rid = sample_id) + (self.seed_base - mm_local.SEED)
@@ -282,6 +283,7 @@ class RolloutStateMachine:
             cont_ids = [int(token) for token in (row.get("token_ids") or [])]
             full_ids = prefix_ids + cont_ids
             reason = row.get("finish_reason")
+            self.near_loop_exemptions[sample_id] = self.near_loop_exemptions.get(sample_id, 0) + int(row.get("near_loop_exemptions") or 0)
 
             if reason == "stop":
                 self.clean[sample_id] = {
@@ -290,6 +292,7 @@ class RolloutStateMachine:
                     "seed_prefix_len": seed_len,
                     "attempts": self.attempt[sample_id] + 1,
                     "rescued_from_loop": sample_id in self.active_neg,
+                    "near_loop_exemptions": self.near_loop_exemptions[sample_id],
                 }
                 if sample_id in self.active_neg:
                     neg = self.active_neg[sample_id]
@@ -340,6 +343,7 @@ class RolloutStateMachine:
                     "t_fork": classified["t_fork"],
                     "prev_clean_tokens": classified["prev_clean_tokens"],
                     "neg_ids": full_ids,
+                    "near_loop_exemptions": self.near_loop_exemptions[sample_id],
                 }
                 if self.attempt[sample_id] >= self.max_resamples:
                     self.dropped[sample_id] = f"max_resamples:{loop_kind}"

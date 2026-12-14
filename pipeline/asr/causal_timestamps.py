@@ -297,6 +297,65 @@ def segment_text_from_tokens(
     return sep.join(str(tok.get("text_piece") or tok["word"]) for tok in sub).strip()
 
 
+def build_minimal_causal_units(
+    mapped_tokens: list[dict],
+    total_dur: float,
+    raw_text: str = "",
+    lang: str = "en",
+) -> list[dict]:
+    """构造最小 0.1s 因果字/词单元时间轴：仅当相邻两词 0.1s 桶碰撞重叠（hat_s_next < grp_end）时合并，保留停顿时间跳变。"""
+    del total_dur
+    if not mapped_tokens:
+        return []
+
+    spans: list[tuple[int, int, float, float]] = []
+    grp_first = 0
+    grp_last = 0
+    grp_start = float(mapped_tokens[0]["causal_start"])
+    grp_end = float(mapped_tokens[0]["causal_end"])
+
+    for idx in range(1, len(mapped_tokens)):
+        s_next = float(mapped_tokens[idx]["causal_start"])
+        e_next = float(mapped_tokens[idx]["causal_end"])
+        if s_next < grp_end - 1e-9:
+            grp_last = idx
+            grp_start = min(grp_start, s_next)
+            grp_end = max(grp_end, e_next)
+        else:
+            spans.append((grp_first, grp_last, grp_start, grp_end))
+            grp_first = idx
+            grp_last = idx
+            grp_start = s_next
+            grp_end = e_next
+    spans.append((grp_first, grp_last, grp_start, grp_end))
+
+    units: list[dict] = []
+    for i, (first, last, c_start, c_end) in enumerate(spans):
+        gap_after = 0.0
+        if last + 1 < len(mapped_tokens):
+            gap_after = max(0.0, float(mapped_tokens[last + 1]["start"]) - float(mapped_tokens[last]["end"]))
+        units.append({
+            "idx": i + 1,
+            "t0": round(number = c_start, ndigits = 1),
+            "t1": round(number = c_end, ndigits = 1),
+            "first": first,
+            "last": last,
+            "text": segment_text_from_tokens(
+                tokens = mapped_tokens,
+                first = first,
+                last = last,
+                raw_text = raw_text,
+                lang = lang,
+            ),
+            "speech_start": float(mapped_tokens[first]["start"]),
+            "speech_end": float(mapped_tokens[last]["end"]),
+            "causal_start": round(number = c_start, ndigits = 1),
+            "causal_end": round(number = c_end, ndigits = 1),
+            "gap_after_s": round(number = gap_after, ndigits = 3),
+        })
+    return units
+
+
 def build_causal_partition(
     mapped_tokens: list[dict],
     spans: list[tuple[int, int]],
@@ -419,6 +478,128 @@ def _segment_unit_density_ok(
     return (words / dur_s) >= 1.1 and words >= 4
 
 
+def _select_5a_arbitrary_word_window(
+    mapped: list[dict],
+    minimal_units: list[dict],
+    clause_segments: list[dict],
+    dur_eff: float,
+    total_dur: float,
+    raw_text: str,
+    lang: str,
+    key: str,
+) -> dict | None:
+    """在最小 0.1s 因果单元内部边界中选取 2.5–18.0s 的任意切点窗口，优先至少一端不落子句边界且在 gap < 0.15s 连续语流中切分。"""
+    n_u = len(minimal_units)
+    if n_u < 2:
+        return None
+    clause_starts = {seg["first"] for seg in clause_segments}
+    clause_ends = {seg["last"] for seg in clause_segments}
+    eff = max(float(total_dur), minimal_units[-1]["t1"], dur_eff)
+
+    raw_cands: list[dict] = []
+    for ua in range(n_u):
+        tx = minimal_units[ua]["t0"]
+        first = minimal_units[ua]["first"]
+        for ub in range(ua + 1, n_u + 1):
+            if ua == 0 and ub == n_u:
+                continue
+            ty = minimal_units[ub - 1]["t1"]
+            win_len = round(number = ty - tx, ndigits = 2)
+            if win_len < 2.5:
+                continue
+            if win_len > 18.0:
+                break
+            last = minimal_units[ub - 1]["last"]
+            if not _segment_unit_density_ok(
+                mapped = mapped,
+                first = first,
+                last = last,
+                dur_s = win_len,
+                lang = lang,
+            ):
+                continue
+
+            left_off = first not in clause_starts
+            right_off = last not in clause_ends
+            if not (left_off or right_off):
+                continue
+            left_gap = float(mapped[first]["start"]) - float(mapped[first - 1]["end"]) if first > 0 else 9.9
+            right_gap = float(mapped[last + 1]["start"]) - float(mapped[last]["end"]) if last + 1 < len(mapped) else 9.9
+            left_cont = left_off and (left_gap < 0.15)
+            right_cont = right_off and (right_gap < 0.15)
+            cov = win_len / max(eff, 1e-6)
+            in_cov = (0.15 <= cov <= 0.55) if eff > 36.0 else (0.25 <= cov <= 0.55)
+
+            if left_off and right_off and left_cont and right_cont and in_cov:
+                pre_tier = 0
+            elif left_off and right_off and (left_cont or right_cont):
+                pre_tier = 1
+            elif left_cont or right_cont:
+                pre_tier = 2
+            else:
+                pre_tier = 3
+
+            score_dist = abs(win_len - 8.5) / 10.0 + abs(cov - 0.35)
+            raw_cands.append({
+                "a": ua,
+                "b": ub,
+                "tx": tx,
+                "ty": ty,
+                "win_len": win_len,
+                "cov": round(number = cov, ndigits = 4),
+                "first": first,
+                "last": last,
+                "pre_tier": pre_tier,
+                "score_dist": score_dist,
+                "left_off_clause": left_off,
+                "right_off_clause": right_off,
+            })
+
+    if not raw_cands:
+        return None
+    raw_cands.sort(key = lambda c: (c["pre_tier"], round(c["score_dist"], 3), c["a"], c["b"]))
+
+    ok_cands: list[dict] = []
+    best_tier: int | None = None
+    for cand in raw_cands[:250]:
+        if best_tier is not None and cand["pre_tier"] > best_tier and len(ok_cands) >= 6:
+            break
+        cand_q = {
+            "first": cand["first"],
+            "last": cand["last"],
+            "start": cand["tx"],
+            "end": cand["ty"],
+            "tokens": mapped,
+        }
+        seg_text = segment_text_from_tokens(
+            tokens = mapped,
+            first = cand["first"],
+            last = cand["last"],
+            raw_text = raw_text,
+            lang = lang,
+        )
+        verdict = makesense_ts.judge(
+            q = cand_q,
+            lang = lang,
+            hypothesis = seg_text,
+            tau = makesense_ts.BOUNDARY_TOLERANCE,
+        )
+        if verdict["outcome"] != "ok":
+            continue
+        sw = makesense_ts.select_words(q = cand_q, tau = makesense_ts.BOUNDARY_TOLERANCE)
+        if not all(cand["first"] <= idx <= cand["last"] for idx in sw["required"]):
+            continue
+        best_tier = cand["pre_tier"] if best_tier is None else min(best_tier, cand["pre_tier"])
+        ok_cands.append({**cand, "cand_q": cand_q, "window_text": seg_text, "verdict": verdict})
+
+    if not ok_cands:
+        return None
+    min_t = min(c["pre_tier"] for c in ok_cands)
+    pool = [c for c in ok_cands if c["pre_tier"] == min_t]
+    top_k = pool[: min(3, len(pool))]
+    return top_k[random.Random(x = key).randrange(len(top_k))]
+
+
 def build_5a_clauses_and_window(
     tokens: list[dict],
     total_dur: float,
@@ -427,8 +608,11 @@ def build_5a_clauses_and_window(
     origin_shift_s: float = 0.0,
     raw_text: str = "",
     key: str = "5a",
+    split_mode: str = "pause_clause",
 ) -> dict:
-    """5A：构造 0.1s 因果分句表，优先从内部停顿子区间选出 2.5–18.0s 兼容 makesense_ts 的 [tx, ty] 窗口。"""
+    """5A：构造 0.1s 因果分句表与最小因果单元表，按 split_mode（pause_clause / arbitrary_word）选出 [tx, ty] 窗口。"""
+    if split_mode not in ("pause_clause", "arbitrary_word"):
+        raise ValueError(f"未知的 5A split_mode：{split_mode}")
     if not tokens:
         raise ValueError(f"{key}：词级时间戳为空")
     samples = int(num_samples) if num_samples is not None else max(1, int(round(float(total_dur) * SAMPLE_RATE)))
@@ -446,119 +630,149 @@ def build_5a_clauses_and_window(
         raw_text = raw_text,
         lang = lang,
     )
+    minimal_units = build_minimal_causal_units(
+        mapped_tokens = mapped,
+        total_dur = total_dur,
+        raw_text = raw_text,
+        lang = lang,
+    )
     n_seg = len(segments)
     dur_eff = max(float(total_dur), segments[-1]["t1"])
 
-    all_ok: list[dict] = []
-    for a in range(n_seg):
-        for b in range(a + 1, n_seg + 1):
-            is_proper = a > 0 or b < n_seg
-            if n_seg > 1 and not is_proper:
-                continue
-            tx = segments[a]["t0"]
-            ty = segments[b - 1]["t1"]
-            win_len = round(number = ty - tx, ndigits = 2)
-            cov = win_len / max(dur_eff, 1e-6)
-            first = segments[a]["first"]
-            last = segments[b - 1]["last"]
-            cand_q = {
-                "first": first,
-                "last": last,
-                "start": tx,
-                "end": ty,
-                "tokens": mapped,
-            }
-            seg_text = segment_text_from_tokens(
-                tokens = mapped,
-                first = first,
-                last = last,
-                raw_text = raw_text,
-                lang = lang,
-            )
-            verdict = makesense_ts.judge(
-                q = cand_q,
-                lang = lang,
-                hypothesis = seg_text,
-                tau = makesense_ts.BOUNDARY_TOLERANCE,
-            )
-            if verdict["outcome"] != "ok":
-                continue
+    picked = None
+    split_mode_used = "pause_clause"
+    if split_mode == "arbitrary_word":
+        picked = _select_5a_arbitrary_word_window(
+            mapped = mapped,
+            minimal_units = minimal_units,
+            clause_segments = segments,
+            dur_eff = dur_eff,
+            total_dur = total_dur,
+            raw_text = raw_text,
+            lang = lang,
+            key = key,
+        )
+        if picked is not None:
+            split_mode_used = "arbitrary_word"
+        else:
+            split_mode_used = "pause_clause_fallback"
 
-            sw = makesense_ts.select_words(q = cand_q, tau = makesense_ts.BOUNDARY_TOLERANCE)
-            no_inside_miss = all(first <= idx <= last for idx in sw["required"])
-            left_clean = a == 0 or (float(mapped[first]["start"]) >= tx + 0.05)
-            right_clean = b == n_seg or (float(mapped[last]["end"]) <= ty - 0.05)
-            clean_bounds = bool(no_inside_miss and left_clean and right_clean)
-            dense_ok = _segment_unit_density_ok(
-                mapped = mapped,
-                first = first,
-                last = last,
-                dur_s = win_len,
-                lang = lang,
-            )
-            in_dur = 2.5 <= win_len <= 18.0
-            in_cov = (0.15 <= cov <= 0.55) if dur_eff > 36.0 else (0.25 <= cov <= 0.55)
-            strict_internal = n_seg >= 3 and a >= 1 and b < n_seg
-            internal_start = n_seg >= 2 and a >= 1
+    if picked is None:
+        all_ok: list[dict] = []
+        for a in range(n_seg):
+            for b in range(a + 1, n_seg + 1):
+                is_proper = a > 0 or b < n_seg
+                if n_seg > 1 and not is_proper:
+                    continue
+                tx = segments[a]["t0"]
+                ty = segments[b - 1]["t1"]
+                win_len = round(number = ty - tx, ndigits = 2)
+                cov = win_len / max(dur_eff, 1e-6)
+                first = segments[a]["first"]
+                last = segments[b - 1]["last"]
+                cand_q = {
+                    "first": first,
+                    "last": last,
+                    "start": tx,
+                    "end": ty,
+                    "tokens": mapped,
+                }
+                seg_text = segment_text_from_tokens(
+                    tokens = mapped,
+                    first = first,
+                    last = last,
+                    raw_text = raw_text,
+                    lang = lang,
+                )
+                verdict = makesense_ts.judge(
+                    q = cand_q,
+                    lang = lang,
+                    hypothesis = seg_text,
+                    tau = makesense_ts.BOUNDARY_TOLERANCE,
+                )
+                if verdict["outcome"] != "ok":
+                    continue
 
-            # 优先级分级：真内部（a>=1 且 b<n_seg） > 内部起点（a>=1） > 其余（a==0 等），均要求 2.5–18.0s 与语速正常
-            if strict_internal and in_dur and clean_bounds and dense_ok and in_cov:
-                tier = 0
-            elif strict_internal and in_dur and clean_bounds and dense_ok:
-                tier = 1
-            elif internal_start and in_dur and clean_bounds and dense_ok:
-                tier = 2
-            elif internal_start and in_dur and dense_ok:
-                tier = 3
-            elif in_dur and clean_bounds and dense_ok:
-                tier = 4
-            else:
-                tier = 5
+                sw = makesense_ts.select_words(q = cand_q, tau = makesense_ts.BOUNDARY_TOLERANCE)
+                no_inside_miss = all(first <= idx <= last for idx in sw["required"])
+                left_clean = a == 0 or (float(mapped[first]["start"]) >= tx + 0.05)
+                right_clean = b == n_seg or (float(mapped[last]["end"]) <= ty - 0.05)
+                clean_bounds = bool(no_inside_miss and left_clean and right_clean)
+                dense_ok = _segment_unit_density_ok(
+                    mapped = mapped,
+                    first = first,
+                    last = last,
+                    dur_s = win_len,
+                    lang = lang,
+                )
+                in_dur = 2.5 <= win_len <= 18.0
+                in_cov = (0.15 <= cov <= 0.55) if dur_eff > 36.0 else (0.25 <= cov <= 0.55)
+                strict_internal = n_seg >= 3 and a >= 1 and b < n_seg
+                internal_start = n_seg >= 2 and a >= 1
 
-            score_dist = abs(win_len - 8.5) / 10.0 + abs(cov - 0.35)
-            all_ok.append({
+                # 优先级分级：真内部（a>=1 且 b<n_seg） > 内部起点（a>=1） > 其余（a==0 等），均要求 2.5–18.0s 与语速正常
+                if strict_internal and in_dur and clean_bounds and dense_ok and in_cov:
+                    tier = 0
+                elif strict_internal and in_dur and clean_bounds and dense_ok:
+                    tier = 1
+                elif internal_start and in_dur and clean_bounds and dense_ok:
+                    tier = 2
+                elif internal_start and in_dur and dense_ok:
+                    tier = 3
+                elif in_dur and clean_bounds and dense_ok:
+                    tier = 4
+                else:
+                    tier = 5
+
+                score_dist = abs(win_len - 8.5) / 10.0 + abs(cov - 0.35)
+                all_ok.append({
+                    "a": a,
+                    "b": b,
+                    "tx": tx,
+                    "ty": ty,
+                    "win_len": win_len,
+                    "cov": round(number = cov, ndigits = 4),
+                    "first": first,
+                    "last": last,
+                    "cand_q": cand_q,
+                    "window_text": seg_text,
+                    "verdict": verdict,
+                    "tier": tier,
+                    "score_dist": score_dist,
+                })
+
+        if not all_ok:
+            a, b = (0, 1)
+            tx = segments[0]["t0"]
+            ty = segments[0]["t1"]
+            first = segments[0]["first"]
+            last = segments[0]["last"]
+            cand_q = {"first": first, "last": last, "start": tx, "end": ty, "tokens": mapped}
+            win_text = segments[0]["text"]
+            picked = {
                 "a": a,
                 "b": b,
                 "tx": tx,
                 "ty": ty,
-                "win_len": win_len,
-                "cov": round(number = cov, ndigits = 4),
+                "win_len": round(number = ty - tx, ndigits = 2),
+                "cov": round(number = (ty - tx) / max(dur_eff, 1e-6), ndigits = 4),
                 "first": first,
                 "last": last,
                 "cand_q": cand_q,
-                "window_text": seg_text,
-                "verdict": verdict,
-                "tier": tier,
-                "score_dist": score_dist,
-            })
-
-    if not all_ok:
-        a, b = (0, 1)
-        tx = segments[0]["t0"]
-        ty = segments[0]["t1"]
-        first = segments[0]["first"]
-        last = segments[0]["last"]
-        cand_q = {"first": first, "last": last, "start": tx, "end": ty, "tokens": mapped}
-        win_text = segments[0]["text"]
-        picked = {
-            "a": a,
-            "b": b,
-            "tx": tx,
-            "ty": ty,
-            "win_len": round(number = ty - tx, ndigits = 2),
-            "cov": round(number = (ty - tx) / max(dur_eff, 1e-6), ndigits = 4),
-            "first": first,
-            "last": last,
-            "cand_q": cand_q,
-            "window_text": win_text,
-            "verdict": makesense_ts.judge(q = cand_q, lang = lang, hypothesis = win_text, tau = 0.15),
-        }
-    else:
-        best_tier = min(c["tier"] for c in all_ok)
-        pool = [c for c in all_ok if c["tier"] == best_tier]
-        pool.sort(key = lambda c: (round(c["score_dist"], 3), c["a"], c["b"]))
-        top_k = pool[: min(3, len(pool))]
-        picked = top_k[random.Random(x = key).randrange(len(top_k))]
+                "window_text": win_text,
+                "verdict": makesense_ts.judge(
+                    q = cand_q,
+                    lang = lang,
+                    hypothesis = win_text,
+                    tau = 0.15,
+                ),
+            }
+        else:
+            best_tier = min(c["tier"] for c in all_ok)
+            pool = [c for c in all_ok if c["tier"] == best_tier]
+            pool.sort(key = lambda c: (round(c["score_dist"], 3), c["a"], c["b"]))
+            top_k = pool[: min(3, len(pool))]
+            picked = top_k[random.Random(x = key).randrange(len(top_k))]
 
     raw_win_text = makesense_ts.join_words(
         words = [str(mapped[idx]["word"]) for idx in range(picked["first"], picked["last"] + 1)],
@@ -567,6 +781,8 @@ def build_5a_clauses_and_window(
     return {
         "segments": segments,
         "table_text": format_causal_segments(segments = segments),
+        "minimal_units": minimal_units,
+        "minimal_table_text": format_causal_segments(segments = minimal_units),
         "tokens": mapped,
         "tx": picked["tx"],
         "ty": picked["ty"],
@@ -578,6 +794,7 @@ def build_5a_clauses_and_window(
         "raw_window_text": raw_win_text,
         "q": picked["cand_q"],
         "verdict_selfcheck": picked["verdict"],
+        "split_mode_used": split_mode_used,
     }
 
 
@@ -809,9 +1026,17 @@ def build_5b_sentences_and_query(
         raw_text = raw_text,
         lang = lang,
     )
+    minimal_units = build_minimal_causal_units(
+        mapped_tokens = mapped,
+        total_dur = total_dur,
+        raw_text = raw_text,
+        lang = lang,
+    )
     return {
         "sentences": sentences,
         "table_text": format_causal_segments(segments = sentences),
+        "minimal_units": minimal_units,
+        "minimal_table_text": format_causal_segments(segments = minimal_units),
         "tokens": mapped,
         "query_start": picked["query_start"],
         "query_end": picked["query_end"],

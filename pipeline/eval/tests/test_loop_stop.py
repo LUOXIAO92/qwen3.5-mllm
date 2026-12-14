@@ -22,7 +22,7 @@ from types import SimpleNamespace
 from pipeline.eval import mm_local, mm_smoke, vllm_generate
 from pipeline.eval.loop_sim import simulate
 from pipeline.eval.loop_stop import LoopStopEngine
-from pipeline.replay.degeneration import degeneration_onset, loop_onset, near_loop_onset
+from pipeline.replay.degeneration import degeneration_onset, is_monotonic_timestamp_schedule, loop_onset, near_loop_onset
 
 DELTA = "DELTA"
 
@@ -375,3 +375,68 @@ class PromptVersionTest(unittest.TestCase):
         self.assertEqual(Checker(base_url = "http://x/v1", model = "m", prompt_version = 1).messages(text = "t")[0]["content"], SYSTEM_PROMPTS[1])
         with self.assertRaises(ValueError):
             Checker(base_url = "http://x/v1", model = "m", prompt_version = 9)
+
+
+class MonotonicScheduleExemptionTest(unittest.TestCase):
+    def test_is_monotonic_timestamp_schedule(self):
+        good = (
+            "10. [4.2, 4.5): alpha\n"
+            "11. [4.5, 4.8): bravo\n"
+            "12. [4.8, 5.1): charlie\n"
+            "13. [5.1, 5.5): delta\n"
+            "14. [5.5, "
+        )
+        self.assertTrue(is_monotonic_timestamp_schedule(text = good))
+        self.assertFalse(is_monotonic_timestamp_schedule(text = "1. [0.0, 0.2): a\n2. [0.2, 0.4): b\n3. [0.4, 0.6): c\n"))
+        self.assertFalse(is_monotonic_timestamp_schedule(text = good + ("x" * 200)))
+        looped_back = (
+            "10. [4.2, 4.5): alpha\n"
+            "11. [4.5, 4.8): bravo\n"
+            "1. [0.0, 0.2): reset\n"
+            "2. [0.2, 0.4): again\n"
+        )
+        self.assertFalse(is_monotonic_timestamp_schedule(text = looped_back))
+
+    def test_loop_stop_exempts_near_loop_on_monotonic_schedule_but_keeps_exact_loop(self):
+        rng = random.Random(99)
+        near_ids = random_ids(rng = rng, count = 200) + near_segment(rng = rng, count = 2000)
+        ex_ids = exact_loop(
+            rng = rng,
+            head = 150,
+            period = 25,
+            total = 1500,
+        )
+
+        fake = FakeStreamingEngine(plans = {
+            "r0": (near_ids + [248046], "stop"),
+            "r1": (ex_ids, "length"),
+        })
+        mono_text = "1. [0.0, 0.2): a\n2. [0.2, 0.4): b\n3. [0.4, 0.6): c\n4. [0.6, 0.8): d\n5. [0.8, "
+        wrapped = LoopStopEngine(
+            engine = fake,
+            every = 512,
+            near_wait = 512,
+            delta = DELTA,
+            decode = lambda _ids: mono_text,
+        )
+        outputs = {}
+        results = vllm_generate.generate_all(
+            engine = wrapped,
+            requests = [
+                {"index": 0, "seed": 1, "prompt_token_ids": [1, 2]},
+                {"index": 1, "seed": 2, "prompt_token_ids": [1, 2]},
+            ],
+            make_params = lambda request: SimpleNamespace(output_kind = DELTA, logprobs = None),
+            max_inflight = 2,
+            log = lambda _m: None,
+            collect = lambda index, output: outputs.__setitem__(index, output),
+        )
+        # r0 触发近似循环但因单调时间表被豁免并正常写到 stop；r1 为 16-gram 原样循环绝不豁免
+        self.assertEqual(results[0][1], "stop")
+        self.assertGreaterEqual(outputs[0].near_loop_exemptions, 1)
+        self.assertEqual(results[1][1], "loop")
+        self.assertEqual(outputs[1].loop_kind, "exact")
+        stats = wrapped.stats()
+        self.assertEqual(stats["loops_near"], 0)
+        self.assertEqual(stats["loops_exact"], 1)
+        self.assertGreaterEqual(stats["near_loop_exemptions"], 1)
