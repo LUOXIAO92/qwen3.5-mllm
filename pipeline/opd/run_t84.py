@@ -417,7 +417,6 @@ def _external_consistency_judge(
     url = base_url.rstrip("/") + "/chat/completions"
     payload = {
         "model": model,
-        "temperature": 0.0,
         "max_tokens": 16,
         "messages": [
             {
