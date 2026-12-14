@@ -299,6 +299,57 @@ class RawPolicyAndPrefixTest(unittest.TestCase):
             self.assertIn("特权教师对照（无前缀自由思考", rendered)
             self.assertNotIn("不是", rendered)
 
+    def test_build_teacher_prompt_texts_ten_languages_what_you_heard(self):
+        expected_prefixes = {
+            "zh": "你听到的内容：",
+            "en": "What you heard:",
+            "ja": "あなたが聞いた内容：",
+            "ko": "당신이 들은 내용:",
+            "de": "Was du gehört hast:",
+            "fr": "Ce que tu as entendu :",
+            "ru": "То, что вы услышали:",
+            "pt": "O que você ouviu:",
+            "es": "Lo que escuchaste:",
+            "it": "Ciò che hai sentito:",
+        }
+        forbidden_phrases = (
+            "<think>",
+            "</think>",
+            "Heard segments",
+            "Target anchor",
+            "as a listener",
+            "as if",
+            "像亲耳收听一样",
+            "audio",
+            "recording",
+            "segment",
+            "text",
+            "【核对锚点】",
+        )
+        for lang, prefix in expected_prefixes.items():
+            for group in ("5A", "5B"):
+                row = {"lang": lang, "task_group": group, "question": "Test question?"}
+                info = {
+                    "table_text": "1. [0.0, 2.5): hello\n2. [2.5, 5.0): world",
+                    "tx": 1.0,
+                    "ty": 4.0,
+                    "window_text": "hello world",
+                    "t_a": 0.0,
+                    "t_b": 5.0,
+                    "envelope_text": "hello world",
+                }
+                sys_txt, usr_txt = causal_qc.build_teacher_prompt_texts(row = row, info = info)
+                self.assertTrue(
+                    expr = usr_txt.startswith(prefix),
+                    msg = f"{lang}/{group} user prompt did not start with {prefix!r}: {usr_txt!r}",
+                )
+                self.assertTrue(usr_txt.endswith("\n\nTest question?"))
+                for txt in (sys_txt, usr_txt):
+                    self.assertIsNone(causal_qc._TEACHER_LEAK_RE.search(string = txt))
+                    low = txt.lower()
+                    for phrase in forbidden_phrases:
+                        self.assertNotIn(phrase.lower(), low, msg = f"Found forbidden {phrase!r} in {lang}/{group}")
+
     def test_transcript_quality_gate_filters_noise_and_mislabeled_langs(self):
         # 丹麦语歌词误标 es
         da_tx = "Hvad er det, du gør, når du ikke kan få øje på noget, men vi skal også videre til byen sammen nu. " * 4
