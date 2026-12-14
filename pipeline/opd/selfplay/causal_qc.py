@@ -884,41 +884,37 @@ def _audio_num_samples(row: dict) -> int:
 
 
 def build_teacher_prompt_texts(row: dict, info: dict) -> tuple[str, str]:
-    """构造特权教师纯文本系统提示与用户提示，要求输出 0.1s 单调 <think> 且零穿帮词。"""
+    """构造特权教师纯文本系统提示与用户提示：严禁出现字面 think 控制符与负向禁词列表，全部采用正向听众设定。"""
     lang = str(row["lang"])
     lang_name = LANG_DISPLAY_NAMES.get(lang, lang)
     group = row["task_group"]
     if group == "5A":
         if lang == "zh":
             sys_prompt = (
-                "请直接基于你从 0.0 秒起亲耳听到的内容进行思考和回答。\n"
-                "严格遵守以下规则：\n"
-                "1. 在 <think>...</think> 内必须按时间顺序列出各段听到的原话，"
-                "严格采用 `1. [t0, t1): 原话` 的 0.1 秒级半开区间单调格式（t0 < t1，后段起点不早于前段终点）；\n"
-                "2. 对照提问给出的起止秒数，核对落在区间内的逐字原话并避开区间外相邻词；\n"
-                "3. 绝对不要在思考或回答中提及“分段表”“时间戳表”“转写”“字幕”“JSON”“参考答案”或“提示文档”等字样；\n"
-                "4. 在 </think> 之后只输出最终要求的逐字原话，不要附加解释。"
+                "请像自己从 0.0 秒起亲耳收听这段语音一样思考与作答。\n"
+                "在内心思考推理阶段（给出最终正式回答之前），直接从第一行起按 `1. [t0, t1): 原话` 的 "
+                "0.1 秒级单调半开区间格式顺序列出各段听到的内容（t0 < t1，后段起点不早于前段终点），"
+                "再对照提问起止秒数定位所需范围；\n"
+                "在最终正式回答中，只直接输出所求的逐字原话，像听完录音直接复述一样自然表达，不要附加解释或开场白。"
             )
             user_text = (
-                f"时间轴听觉记录：\n{info['table_text']}\n\n"
-                f"提问：{row['question']}\n\n"
-                f"核心区间原话供核实：{info['window_text']}"
+                f"【从 0.0 秒起听到的各段内容】\n{info['table_text']}\n\n"
+                f"【问题】\n{row['question']}\n\n"
+                f"【核对锚点】\n{info['window_text']}"
             )
         else:
             sys_prompt = (
-                f"Think and answer directly as if you heard the audio starting from 0.0 seconds (target language: {lang_name}).\n"
-                "Follow these rules strictly:\n"
-                "1. Inside <think>...</think>, list every segment chronologically in 0.1s monotonic half-open intervals "
-                "using the exact format `1. [t0, t1): exact words` (t0 < t1, strictly non-overlapping);\n"
-                "2. Check the exact words falling inside the asked time interval and exclude adjacent words outside the boundaries;\n"
-                "3. Never mention words like \"segment table\", \"transcript\", \"subtitle\", \"caption\", \"JSON\", or \"reference answer\" "
-                "inside either <think> or your final answer;\n"
-                f"4. After </think>, output ONLY the verbatim words in {lang_name} with no extra commentary."
+                f"Think and answer as a listener hearing this audio directly from 0.0 seconds (target language: {lang_name}).\n"
+                "During your internal reasoning stage (before your final response), start from the very first line using the "
+                "monotonic 0.1s half-open format `1. [t0, t1): exact words` (t0 < t1, non-overlapping) to list what you hear chronologically, "
+                "then locate the asked time range;\n"
+                f"In your final response, output ONLY the exact verbatim words in {lang_name} naturally as if recalling what you just heard, "
+                "with no extra commentary."
             )
             user_text = (
-                f"Chronological audio perception:\n{info['table_text']}\n\n"
-                f"Question: {row['question']}\n\n"
-                f"Exact target wording inside the interval: {info['window_text']}"
+                f"Heard segments from 0.0s:\n{info['table_text']}\n\n"
+                f"Question:\n{row['question']}\n\n"
+                f"Target anchor:\n{info['window_text']}"
             )
         return sys_prompt, user_text
 
@@ -926,37 +922,31 @@ def build_teacher_prompt_texts(row: dict, info: dict) -> tuple[str, str]:
     t_a, t_b = info["t_a"], info["t_b"]
     if lang == "zh":
         sys_prompt = (
-            "请直接基于你从 0.0 秒起亲耳听到的内容进行思考和回答。\n"
-            "严格遵守以下规则：\n"
-            "1. 在 <think>...</think> 内按完整句子顺序列出 0.1 秒级单调时间分段，"
-            "严格采用 `1. [t0, t1): 该句核心内容/原句` 的格式（t0 < t1）；\n"
-            "2. 若提问区间跨在某句中间，在思考中明确指出涵盖该提问区间的最小完整句段包络 "
-            f"[{t_a:.1f}, {t_b:.1f})（从 {t_a:.1f} 秒句首到 {t_b:.1f} 秒句末标点结尾），不要生硬腰斩句子；\n"
-            "3. 绝对不要在思考或回答中提及“分段表”“时间戳表”“转写”“字幕”“JSON”“参考答案”或“提示文档”等字样；\n"
-            "4. 在 </think> 之后输出一段自然连贯的中文大意概括，完整涵盖上述整句包络内容。"
+            "请像自己从 0.0 秒起亲耳收听这段语音一样思考与作答。\n"
+            "在内心思考推理阶段（给出最终正式回答之前），直接从第一行起按 `1. [t0, t1): 该句核心内容` 的 "
+            "0.1 秒级单调半开区间格式顺序列出听到的完整句子（t0 < t1）；"
+            f"若提问区间跨过某句中间，请指出涵盖该时段的完整起止句范围 [{t_a:.1f}, {t_b:.1f})（从 {t_a:.1f} 秒句首到 {t_b:.1f} 秒句末标点结尾），"
+            "再汇总核心要点；\n"
+            "在最终正式回答中，只直接输出一段自然连贯的中文大意概括，完整涵盖上述起止句范围。"
         )
         user_text = (
-            f"时间轴听觉记录：\n{info['table_text']}\n\n"
-            f"提问：{row['question']}\n\n"
-            f"覆盖提问的最小完整句段范围：[{t_a:.1f}, {t_b:.1f})（涵盖内容：{info['envelope_text']}）"
+            f"【从 0.0 秒起听到的各段内容】\n{info['table_text']}\n\n"
+            f"【问题】\n{row['question']}\n\n"
+            f"【核对锚点】\n[{t_a:.1f}, {t_b:.1f}): {info['envelope_text']}"
         )
     else:
         sys_prompt = (
-            f"Think and answer directly as if you heard the content starting from 0.0 seconds (target language: {lang_name}).\n"
-            "Follow these rules strictly:\n"
-            "1. Inside <think>...</think>, list full sentences chronologically in 0.1s monotonic half-open intervals "
-            "using the exact format `1. [t0, t1): key sentence content` (t0 < t1);\n"
-            "2. If the asked interval cuts across the middle of a sentence, state clearly in <think> that the minimal complete sentence envelope "
-            f"covering the interval runs from sentence onset {t_a:.1f}s to sentence-ending punctuation at {t_b:.1f}s ([{t_a:.1f}, {t_b:.1f})), "
-            "so no sentence is truncated mid-thought;\n"
-            "3. Never mention words like \"segment table\", \"transcript\", \"subtitle\", \"caption\", \"JSON\", or \"reference answer\" "
-            "inside either <think> or your final answer;\n"
-            f"4. After </think>, output ONLY a natural, coherent summary in {lang_name} covering that full sentence envelope."
+            f"Think and answer as a listener hearing this audio directly from 0.0 seconds (target language: {lang_name}).\n"
+            "During your internal reasoning stage (before your final response), start from the very first line using the "
+            "monotonic 0.1s half-open format `1. [t0, t1): key sentence content` (t0 < t1, non-overlapping) to list complete sentences chronologically; "
+            f"if the asked interval cuts across a sentence boundary, note the full sentence envelope [{t_a:.1f}, {t_b:.1f}) "
+            f"from sentence onset {t_a:.1f}s to sentence-ending punctuation at {t_b:.1f}s and synthesize the main points;\n"
+            f"In your final response, output ONLY a natural, coherent summary in {lang_name} covering that full sentence envelope."
         )
         user_text = (
-            f"Chronological audio perception:\n{info['table_text']}\n\n"
-            f"Question: {row['question']}\n\n"
-            f"Minimal full-sentence envelope covering the interval: [{t_a:.1f}, {t_b:.1f}) (full sentences: {info['envelope_text']})"
+            f"Heard segments from 0.0s:\n{info['table_text']}\n\n"
+            f"Question:\n{row['question']}\n\n"
+            f"Target anchor:\n[{t_a:.1f}, {t_b:.1f}): {info['envelope_text']}"
         )
     return sys_prompt, user_text
 
@@ -1132,13 +1122,14 @@ def _cmd_sample(args: argparse.Namespace) -> dict:
         work_items = []
         for item in items:
             _check_teacher_content_no_audio(content = item["teacher_content"])
-            work_items.append({
+            base_teacher = {
                 **item,
                 "thinking": True,
-                "seed_think_prefix": False,
                 "system": item.get("teacher_system"),
                 "student_content": item["teacher_content"],
-            })
+            }
+            work_items.append({**base_teacher, "sample_id": f"{item['sample_id']}__seeded", "_orig_id": item["sample_id"], "_variant": "seeded", "seed_think_prefix": True})
+            work_items.append({**base_teacher, "sample_id": f"{item['sample_id']}__unseeded", "_orig_id": item["sample_id"], "_variant": "unseeded", "seed_think_prefix": False})
         sampling = dict(selfplay.ANSWER_SAMPLING["text_think"])
     else:
         work_items = [{**item, "thinking": True} for item in items]
@@ -1277,14 +1268,52 @@ def _cmd_sample(args: argparse.Namespace) -> dict:
         return rows, sm
 
     try:
-        out_rows, sm = run_pass(
-            pass_items = work_items,
-            pass_sampling = sampling,
-            pass_name = f"t86-{args.role}",
-            use_prefixes = args.role == "student",
-        )
-        write_jsonl(path = args.out_jsonl, rows = out_rows)
-        if args.role == "student":
+        if args.role == "teacher":
+            # 同一批在单次 vLLM 引擎中并跑前缀对齐（OPD 实际打分轨迹）与无前缀自由思考对照
+            both_rows, _ = run_pass(
+                pass_items = work_items,
+                pass_sampling = sampling,
+                pass_name = "t86-teacher-think",
+                use_prefixes = True,
+            )
+            by_work = {r["sample_id"]: r for r in both_rows}
+            out_rows = [
+                {**by_work[f"{it['sample_id']}__seeded"], "sample_id": it["sample_id"], "teacher_variant": "seeded"}
+                for it in items
+            ]
+            unseeded_rows = [
+                {**by_work[f"{it['sample_id']}__unseeded"], "sample_id": it["sample_id"], "teacher_variant": "unseeded"}
+                for it in items
+            ]
+            write_jsonl(path = args.out_jsonl, rows = out_rows)
+            write_jsonl(path = args.out_jsonl.parent / "answers_teacher_unseeded.jsonl", rows = unseeded_rows)
+            if args.also_nothink_5a:
+                nt_items = [
+                    {
+                        **r,
+                        "thinking": False,
+                        "seed_think_prefix": False,
+                        "system": r.get("teacher_system"),
+                        "student_content": r["teacher_content"],
+                    }
+                    for r in items
+                    if r["task_group"] == "5A"
+                ]
+                nt_rows, _ = run_pass(
+                    pass_items = nt_items,
+                    pass_sampling = selfplay.ANSWER_SAMPLING["text_nothink"],
+                    pass_name = "t86-teacher-5a-nothink",
+                    use_prefixes = False,
+                )
+                write_jsonl(path = args.out_jsonl.parent / "answers_teacher_5a_nothink.jsonl", rows = nt_rows)
+        else:
+            out_rows, sm = run_pass(
+                pass_items = work_items,
+                pass_sampling = sampling,
+                pass_name = f"t86-{args.role}",
+                use_prefixes = True,
+            )
+            write_jsonl(path = args.out_jsonl, rows = out_rows)
             raw_out = args.out_jsonl.parent / "student_rollout"
             raw_out.mkdir(parents = True, exist_ok = True)
             save_rollout_outputs(
@@ -1292,15 +1321,6 @@ def _cmd_sample(args: argparse.Namespace) -> dict:
                 items_by_id = {r["sample_id"]: r for r in work_items},
                 state_machine = sm,
             )
-        if args.role == "teacher" and args.also_nothink_5a:
-            nt_items = [{**r, "thinking": False} for r in work_items if r["task_group"] == "5A"]
-            nt_rows, _ = run_pass(
-                pass_items = nt_items,
-                pass_sampling = selfplay.ANSWER_SAMPLING["text_nothink"],
-                pass_name = "t86-teacher-5a-nothink",
-                use_prefixes = False,
-            )
-            write_jsonl(path = args.out_jsonl.parent / "answers_teacher_5a_nothink.jsonl", rows = nt_rows)
     finally:
         if Path(export_dir).exists():
             mm_vllm.remove_export(export_dir = export_dir, log = print)
@@ -1346,7 +1366,9 @@ def inspect_causal_think_format(raw_text: str) -> dict:
             prev_t0 = seg["t0"]
             prev_t1 = seg["t1"]
 
-    leak_hit = _TEACHER_LEAK_RE.search(string = text) is not None
+    answer_leak_hit = _TEACHER_LEAK_RE.search(string = body) is not None
+    think_leak_hit = _TEACHER_LEAK_RE.search(string = think_body) is not None
+    leak_hit = answer_leak_hit or think_leak_hit
     return {
         "think_body": think_body,
         "answer_body": body,
@@ -1354,6 +1376,8 @@ def inspect_causal_think_format(raw_text: str) -> dict:
         "parsed_segments": parsed,
         "has_format": has_format,
         "monotonic": monotonic,
+        "answer_leak_hit": answer_leak_hit,
+        "think_leak_hit": think_leak_hit,
         "leak_hit": leak_hit,
     }
 
@@ -1394,10 +1418,11 @@ def evaluate_5b_coverage(prompt_row: dict, parsed: dict) -> dict:
 def compute_t86_metrics(
     prompt_rows: list[dict],
     teacher_rows: list[dict],
+    teacher_unseeded_rows: list[dict] | None = None,
     teacher_nothink_rows: list[dict] | None = None,
     student_rows: list[dict] | None = None,
 ) -> dict:
-    """计算 #86 教师优先与学生对照全部质检指标。"""
+    """计算 #86 教师优先（前缀对齐 + 无前缀对照）与学生对照全部质检指标。"""
     p_by_id = {r["sample_id"]: r for r in prompt_rows}
 
     def summarize_role(ans_rows: list[dict]) -> dict:
@@ -1407,6 +1432,8 @@ def compute_t86_metrics(
         closed_cnt = 0
         fmt_cnt = 0
         mono_cnt = 0
+        ans_leak_cnt = 0
+        think_leak_cnt = 0
         leak_cnt = 0
         loop_counts = Counter()
         ts_5a = Counter()
@@ -1423,6 +1450,10 @@ def compute_t86_metrics(
                 fmt_cnt += 1
             if parsed["monotonic"]:
                 mono_cnt += 1
+            if parsed["answer_leak_hit"]:
+                ans_leak_cnt += 1
+            if parsed["think_leak_hit"]:
+                think_leak_cnt += 1
             if parsed["leak_hit"]:
                 leak_cnt += 1
             if arow.get("loop_triggered"):
@@ -1432,6 +1463,8 @@ def compute_t86_metrics(
                 "think_closed": parsed["think_closed"],
                 "has_format": parsed["has_format"],
                 "monotonic": parsed["monotonic"],
+                "answer_leak_hit": parsed["answer_leak_hit"],
+                "think_leak_hit": parsed["think_leak_hit"],
                 "leak_hit": parsed["leak_hit"],
                 "think_body": parsed["think_body"],
                 "answer_body": parsed["answer_body"],
@@ -1462,6 +1495,10 @@ def compute_t86_metrics(
             "format_rate": round(number = fmt_cnt / n, ndigits = 4),
             "monotonic_ok": mono_cnt,
             "monotonic_rate": round(number = mono_cnt / n, ndigits = 4),
+            "answer_leak_hits": ans_leak_cnt,
+            "answer_leak_rate": round(number = ans_leak_cnt / n, ndigits = 4),
+            "think_leak_hits": think_leak_cnt,
+            "think_leak_rate": round(number = think_leak_cnt / n, ndigits = 4),
             "leak_hits": leak_cnt,
             "leak_rate": round(number = leak_cnt / n, ndigits = 4),
             "loops": {
@@ -1487,6 +1524,7 @@ def compute_t86_metrics(
         }
 
     teacher_stats = summarize_role(ans_rows = teacher_rows)
+    teacher_unseeded_stats = summarize_role(ans_rows = teacher_unseeded_rows or [])
     student_all = summarize_role(ans_rows = student_rows or [])
     student_prefixed = summarize_role(ans_rows = [r for r in (student_rows or []) if r.get("seed_think_prefix")])
     student_bare = summarize_role(ans_rows = [r for r in (student_rows or []) if not r.get("seed_think_prefix")])
@@ -1515,11 +1553,13 @@ def compute_t86_metrics(
     return {
         "total_prompts": len(prompt_rows),
         "teacher": {k: v for k, v in teacher_stats.items() if k != "_details"},
+        "teacher_unseeded": {k: v for k, v in teacher_unseeded_stats.items() if k != "_details"},
         "teacher_5a_nothink": nothink_5a,
         "student": {k: v for k, v in student_all.items() if k != "_details"},
         "student_prefixed": {k: v for k, v in student_prefixed.items() if k != "_details"},
         "student_bare": {k: v for k, v in student_bare.items() if k != "_details"},
         "_teacher_details": teacher_stats.get("_details", {}),
+        "_teacher_unseeded_details": teacher_unseeded_stats.get("_details", {}),
         "_student_details": student_all.get("_details", {}),
     }
 
@@ -1556,11 +1596,14 @@ def render_t86_html_dashboard(
     teacher_rows: list[dict],
     student_rows: list[dict],
     out_html: Path,
+    teacher_unseeded_rows: list[dict] | None = None,
 ) -> Path:
     """生成教师优先、可按子集与异常筛选的 #86 30 条离线单文件 HTML 质检看板。"""
     t_by_id = {r["sample_id"]: r for r in teacher_rows}
+    tu_by_id = {r["sample_id"]: r for r in (teacher_unseeded_rows or [])}
     s_by_id = {r["sample_id"]: r for r in student_rows}
     t_det = metrics.get("_teacher_details", {})
+    tu_det = metrics.get("_teacher_unseeded_details", {})
     s_det = metrics.get("_student_details", {})
 
     cards = []
@@ -1569,8 +1612,10 @@ def render_t86_html_dashboard(
         grp = prow["task_group"]
         mod = prow["modality"]
         trow = t_by_id.get(sid)
+        turow = tu_by_id.get(sid)
         srow = s_by_id.get(sid)
         td = t_det.get(sid, {})
+        tud = tu_det.get(sid, {})
         sd = s_det.get(sid, {})
 
         thumb = qc_dashboard._thumbnail_data_uri(row = prow)
@@ -1590,9 +1635,11 @@ def render_t86_html_dashboard(
             badges.append('<span class="badge bare">学生: 纯裸题</span>')
 
         if td:
-            if td.get("leak_hit"):
+            if td.get("answer_leak_hit"):
                 is_anomaly = True
-                badges.append('<span class="badge bad">教师穿帮</span>')
+                badges.append('<span class="badge bad">正式回答穿帮</span>')
+            elif td.get("think_leak_hit"):
+                badges.append('<span class="badge warn">思考区穿帮词</span>')
             if not td.get("monotonic"):
                 is_anomaly = True
                 badges.append('<span class="badge warn">时间未单调</span>')
@@ -1617,12 +1664,23 @@ def render_t86_html_dashboard(
         if trow:
             teacher_block = (
                 f'<div class="teacher-box">'
-                f'<div class="box-title">特权教师 原始 Qwen3.5-2B（{trow.get("gen_tokens", 0)} tok，状态: {html.escape(str(trow.get("status")))}）</div>'
-                f'<div class="sub-label">&lt;think&gt; 0.1s 因果推理：</div>'
+                f'<div class="box-title">特权教师 原始 Qwen3.5-2B（前缀对齐 · OPD 打分轨迹 · {trow.get("gen_tokens", 0)} tok · {html.escape(str(trow.get("status")))}）</div>'
+                f'<div class="sub-label">0.1s 因果推理过程：</div>'
                 f'<pre class="think-pre">{html.escape(td.get("think_body") or "")}</pre>'
                 f'<div class="sub-label">最终回答：</div>'
                 f'<pre class="ans-pre">{html.escape(td.get("answer_body") or "")}</pre>'
                 f'</div>'
+            )
+
+        teacher_unseeded_block = ""
+        if turow:
+            tu_extra = f" · 5A={tud['verdict_5a']['outcome']}" if (grp == "5A" and tud.get("verdict_5a")) else ""
+            teacher_unseeded_block = (
+                f'<details class="student-box"><summary>'
+                f'特权教师对照（无前缀自由思考 · {turow.get("gen_tokens", 0)} tok · 单调={tud.get("monotonic")} · {html.escape(str(turow.get("status")))}{tu_extra}）'
+                f'</summary>'
+                f'<pre>{html.escape(str(turow.get("answer_text") or ""))}</pre>'
+                f'</details>'
             )
 
         student_block = ""
@@ -1648,11 +1706,12 @@ def render_t86_html_dashboard(
             f'<details class="truth-box"><summary>{html.escape(ref_label)} 与 0.1s 因果真值分段表</summary>'
             f'<div class="ref-target">{html.escape(ref_text)}</div>'
             f'<pre>{html.escape(prow["causal_table_text"])}</pre></details>'
-            f'{teacher_block}{student_block}'
+            f'{teacher_block}{teacher_unseeded_block}{student_block}'
             f'</div></div></div>'
         )
 
     t = metrics["teacher"]
+    tu = metrics.get("teacher_unseeded") or {}
     s_all = metrics["student"]
     s_pre = metrics["student_prefixed"]
     s_bare = metrics["student_bare"]
@@ -1714,11 +1773,11 @@ details summary {{ cursor: pointer; font-size: 12px; font-weight: 600; color: #3
 </head>
 <body>
 <h1>T86 现状 A 下 0.1s 因果 &lt;think&gt; 与 5A/5B 30 条抽检看板</h1>
-<div class="subtitle">重点检验特权教师 原始 Qwen3.5-2B 的 0.1s 因果分段推理与回答质量，同时对照学生 #80 在原始策略分布（T=1.0, top_p=1.0, top_k=-1, presence_penalty=0.0）下的表现。</div>
+<div class="subtitle">重点检验特权教师 原始 Qwen3.5-2B 在前缀对齐（OPD 实际打分轨迹）与无前缀自由思考两种设置下的 0.1s 因果推理与回答质量，同时对照学生 #80 原始策略分布基线。</div>
 
 <div class="kpi-grid">
-  <div class="kpi"><div class="kpi-title">教师 1. [t0, t1): 格式遵循 / 单调合规</div><div class="kpi-val">{fmt_pct(t.get("format_rate"))} / {fmt_pct(t.get("monotonic_rate"))}</div><div class="kpi-sub">格式 {t.get("format_ok", 0)}/{t.get("total", 0)} · 单调 {t.get("monotonic_ok", 0)}/{t.get("total", 0)}</div></div>
-  <div class="kpi"><div class="kpi-title">教师穿帮词出现率（目标 0%）</div><div class="kpi-val">{fmt_pct(t.get("leak_rate"))}</div><div class="kpi-sub">命中 {t.get("leak_hits", 0)}/{t.get("total", 0)}</div></div>
+  <div class="kpi"><div class="kpi-title">教师前缀对齐：格式遵循 / 单调合规</div><div class="kpi-val">{fmt_pct(t.get("format_rate"))} / {fmt_pct(t.get("monotonic_rate"))}</div><div class="kpi-sub">无前缀对照：格式 {fmt_pct(tu.get("format_rate"))} / 单调 {fmt_pct(tu.get("monotonic_rate"))}</div></div>
+  <div class="kpi"><div class="kpi-title">教师穿帮率（正式回答 / 思考区）</div><div class="kpi-val">{fmt_pct(t.get("answer_leak_rate"))} / {fmt_pct(t.get("think_leak_rate"))}</div><div class="kpi-sub">回答 {t.get("answer_leak_hits", 0)}/{t.get("total", 0)} · 思考 {t.get("think_leak_hits", 0)}/{t.get("total", 0)}</div></div>
   <div class="kpi"><div class="kpi-title">教师 &lt;/think&gt; 闭合率 / 循环率</div><div class="kpi-val">{fmt_pct(t.get("think_close_rate"))} / {fmt_pct(t.get("loops", {}).get("rate"))}</div><div class="kpi-sub">闭合 {t.get("think_closed", 0)}/{t.get("total", 0)} · 循环 A:{t.get("loops", {}).get("A", 0)}/B:{t.get("loops", {}).get("B", 0)}/C:{t.get("loops", {}).get("C", 0)}</div></div>
   <div class="kpi"><div class="kpi-title">5A 教师 makesense_ts（τ=0.15s）</div><div class="kpi-val">{fmt_pct(t.get("5A_makesense_ts", {}).get("ok_rate"))}</div><div class="kpi-sub">ok {t.get("5A_makesense_ts", {}).get("ok", 0)} · leak {t.get("5A_makesense_ts", {}).get("leak", 0)} · miss {t.get("5A_makesense_ts", {}).get("miss", 0)} {html.escape(nt_note)}</div></div>
   <div class="kpi"><div class="kpi-title">5B 教师跨边界完整句 [t_a, t_b) 覆盖率</div><div class="kpi-val">{fmt_pct(t.get("5B_envelope_coverage", {}).get("coverage_rate"))}</div><div class="kpi-sub">覆盖 {t.get("5B_envelope_coverage", {}).get("covered", 0)}/{t.get("5B_envelope_coverage", {}).get("total", 0)}</div></div>
@@ -1726,12 +1785,13 @@ details summary {{ cursor: pointer; font-size: 12px; font-weight: 600; color: #3
 
 <div class="panel">
   <table>
-    <thead><tr><th>角色 / 分组</th><th>条数</th><th>&lt;/think&gt; 闭合率</th><th>1. [t0, t1): 格式率</th><th>时间戳单调率</th><th>循环率 (A/B/C)</th><th>5A makesense_ts</th><th>5B 跨边界覆盖</th></tr></thead>
+    <thead><tr><th>角色 / 分组</th><th>条数</th><th>&lt;/think&gt; 闭合</th><th>1. [t0, t1): 格式</th><th>单调合规</th><th>回答/思考穿帮</th><th>循环率 (A/B/C)</th><th>5A makesense_ts</th><th>5B 跨边界覆盖</th></tr></thead>
     <tbody>
-      <tr><td><strong>特权教师 原始 Qwen3.5-2B</strong></td><td>{t.get("total", 0)}</td><td>{fmt_pct(t.get("think_close_rate"))}</td><td>{fmt_pct(t.get("format_rate"))}</td><td>{fmt_pct(t.get("monotonic_rate"))}</td><td>{fmt_pct(t.get("loops", {}).get("rate"))} ({t.get("loops", {}).get("A", 0)}/{t.get("loops", {}).get("B", 0)}/{t.get("loops", {}).get("C", 0)})</td><td>{fmt_pct(t.get("5A_makesense_ts", {}).get("ok_rate"))}</td><td>{fmt_pct(t.get("5B_envelope_coverage", {}).get("coverage_rate"))}</td></tr>
-      <tr><td>学生 #80 全部（原始分布）</td><td>{s_all.get("total", 0)}</td><td>{fmt_pct(s_all.get("think_close_rate"))}</td><td>{fmt_pct(s_all.get("format_rate"))}</td><td>{fmt_pct(s_all.get("monotonic_rate"))}</td><td>{fmt_pct(s_all.get("loops", {}).get("rate"))} ({s_all.get("loops", {}).get("A", 0)}/{s_all.get("loops", {}).get("B", 0)}/{s_all.get("loops", {}).get("C", 0)})</td><td>{fmt_pct(s_all.get("5A_makesense_ts", {}).get("ok_rate"))}</td><td>{fmt_pct(s_all.get("5B_envelope_coverage", {}).get("coverage_rate"))}</td></tr>
-      <tr><td>学生 #80：前缀引导组</td><td>{s_pre.get("total", 0)}</td><td>{fmt_pct(s_pre.get("think_close_rate"))}</td><td>{fmt_pct(s_pre.get("format_rate"))}</td><td>{fmt_pct(s_pre.get("monotonic_rate"))}</td><td>{fmt_pct(s_pre.get("loops", {}).get("rate"))}</td><td>{fmt_pct(s_pre.get("5A_makesense_ts", {}).get("ok_rate"))}</td><td>{fmt_pct(s_pre.get("5B_envelope_coverage", {}).get("coverage_rate"))}</td></tr>
-      <tr><td>学生 #80：纯裸题组</td><td>{s_bare.get("total", 0)}</td><td>{fmt_pct(s_bare.get("think_close_rate"))}</td><td>{fmt_pct(s_bare.get("format_rate"))}</td><td>{fmt_pct(s_bare.get("monotonic_rate"))}</td><td>{fmt_pct(s_bare.get("loops", {}).get("rate"))}</td><td>{fmt_pct(s_bare.get("5A_makesense_ts", {}).get("ok_rate"))}</td><td>{fmt_pct(s_bare.get("5B_envelope_coverage", {}).get("coverage_rate"))}</td></tr>
+      <tr><td><strong>教师 think（前缀对齐，OPD 轨迹）</strong></td><td>{t.get("total", 0)}</td><td>{fmt_pct(t.get("think_close_rate"))}</td><td>{fmt_pct(t.get("format_rate"))}</td><td>{fmt_pct(t.get("monotonic_rate"))}</td><td>{fmt_pct(t.get("answer_leak_rate"))} / {fmt_pct(t.get("think_leak_rate"))}</td><td>{fmt_pct(t.get("loops", {}).get("rate"))} ({t.get("loops", {}).get("A", 0)}/{t.get("loops", {}).get("B", 0)}/{t.get("loops", {}).get("C", 0)})</td><td>{fmt_pct(t.get("5A_makesense_ts", {}).get("ok_rate"))}</td><td>{fmt_pct(t.get("5B_envelope_coverage", {}).get("coverage_rate"))}</td></tr>
+      <tr><td>教师 think（无前缀自由思考）</td><td>{tu.get("total", 0)}</td><td>{fmt_pct(tu.get("think_close_rate"))}</td><td>{fmt_pct(tu.get("format_rate"))}</td><td>{fmt_pct(tu.get("monotonic_rate"))}</td><td>{fmt_pct(tu.get("answer_leak_rate"))} / {fmt_pct(tu.get("think_leak_rate"))}</td><td>{fmt_pct(tu.get("loops", {}).get("rate"))} ({tu.get("loops", {}).get("A", 0)}/{tu.get("loops", {}).get("B", 0)}/{tu.get("loops", {}).get("C", 0)})</td><td>{fmt_pct(tu.get("5A_makesense_ts", {}).get("ok_rate"))}</td><td>{fmt_pct(tu.get("5B_envelope_coverage", {}).get("coverage_rate"))}</td></tr>
+      <tr><td>学生 #80 全部（原始分布）</td><td>{s_all.get("total", 0)}</td><td>{fmt_pct(s_all.get("think_close_rate"))}</td><td>{fmt_pct(s_all.get("format_rate"))}</td><td>{fmt_pct(s_all.get("monotonic_rate"))}</td><td>{fmt_pct(s_all.get("answer_leak_rate"))} / {fmt_pct(s_all.get("think_leak_rate"))}</td><td>{fmt_pct(s_all.get("loops", {}).get("rate"))} ({s_all.get("loops", {}).get("A", 0)}/{s_all.get("loops", {}).get("B", 0)}/{s_all.get("loops", {}).get("C", 0)})</td><td>{fmt_pct(s_all.get("5A_makesense_ts", {}).get("ok_rate"))}</td><td>{fmt_pct(s_all.get("5B_envelope_coverage", {}).get("coverage_rate"))}</td></tr>
+      <tr><td>学生 #80：前缀引导组</td><td>{s_pre.get("total", 0)}</td><td>{fmt_pct(s_pre.get("think_close_rate"))}</td><td>{fmt_pct(s_pre.get("format_rate"))}</td><td>{fmt_pct(s_pre.get("monotonic_rate"))}</td><td>{fmt_pct(s_pre.get("answer_leak_rate"))} / {fmt_pct(s_pre.get("think_leak_rate"))}</td><td>{fmt_pct(s_pre.get("loops", {}).get("rate"))}</td><td>{fmt_pct(s_pre.get("5A_makesense_ts", {}).get("ok_rate"))}</td><td>{fmt_pct(s_pre.get("5B_envelope_coverage", {}).get("coverage_rate"))}</td></tr>
+      <tr><td>学生 #80：纯裸题组</td><td>{s_bare.get("total", 0)}</td><td>{fmt_pct(s_bare.get("think_close_rate"))}</td><td>{fmt_pct(s_bare.get("format_rate"))}</td><td>{fmt_pct(s_bare.get("monotonic_rate"))}</td><td>{fmt_pct(s_bare.get("answer_leak_rate"))} / {fmt_pct(s_bare.get("think_leak_rate"))}</td><td>{fmt_pct(s_bare.get("loops", {}).get("rate"))}</td><td>{fmt_pct(s_bare.get("5A_makesense_ts", {}).get("ok_rate"))}</td><td>{fmt_pct(s_bare.get("5B_envelope_coverage", {}).get("coverage_rate"))}</td></tr>
     </tbody>
   </table>
 </div>
@@ -1773,12 +1833,14 @@ function applyFilter(kind, btn) {{
 def _cmd_report(args: argparse.Namespace) -> dict:
     prompt_rows = read_jsonl(path = args.prompts)
     teacher_rows = read_jsonl(path = args.teacher_answers) if args.teacher_answers and args.teacher_answers.exists() else []
+    teacher_unseeded_rows = read_jsonl(path = args.teacher_unseeded) if args.teacher_unseeded and args.teacher_unseeded.exists() else []
     teacher_nt_rows = read_jsonl(path = args.teacher_nothink) if args.teacher_nothink and args.teacher_nothink.exists() else []
     student_rows = read_jsonl(path = args.student_answers) if args.student_answers and args.student_answers.exists() else []
 
     metrics = compute_t86_metrics(
         prompt_rows = prompt_rows,
         teacher_rows = teacher_rows,
+        teacher_unseeded_rows = teacher_unseeded_rows,
         teacher_nothink_rows = teacher_nt_rows,
         student_rows = student_rows,
     )
@@ -1788,6 +1850,7 @@ def _cmd_report(args: argparse.Namespace) -> dict:
         teacher_rows = teacher_rows,
         student_rows = student_rows,
         out_html = args.out_html,
+        teacher_unseeded_rows = teacher_unseeded_rows,
     )
     public_metrics = {k: v for k, v in metrics.items() if not k.startswith("_")}
     if args.out_json is not None:
@@ -1850,6 +1913,7 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
     p_rep = sub.add_parser(name = "report", help = "生成 #86 质检指标与单文件 HTML 看板")
     p_rep.add_argument("--prompts", required = True, type = Path)
     p_rep.add_argument("--teacher-answers", default = None, type = Path)
+    p_rep.add_argument("--teacher-unseeded", default = None, type = Path)
     p_rep.add_argument("--teacher-nothink", default = None, type = Path)
     p_rep.add_argument("--student-answers", default = None, type = Path)
     p_rep.add_argument("--out-html", required = True, type = Path)

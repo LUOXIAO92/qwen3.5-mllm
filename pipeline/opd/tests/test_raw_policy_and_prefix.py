@@ -212,9 +212,15 @@ class RawPolicyAndPrefixTest(unittest.TestCase):
             ))
             self.assertEqual(summary["total"], 2)
             prompts = [json.loads(s = line) for line in prompts_path.read_text(encoding = "utf-8").splitlines() if line.strip()]
-            # 教师输入绝不含 audio 或 av
+            # 教师输入绝不含 audio 或 av，且绝不含字面 <think>/<\/think> 控制符或负向禁词（防止粉红大象效应）
             for prow in prompts:
                 self.assertEqual([part["type"] for part in prow["teacher_content"]], ["text"])
+                sys_txt = prow["teacher_system"]
+                usr_txt = prow["teacher_content"][0]["text"]
+                for txt in (sys_txt, usr_txt):
+                    self.assertNotIn("<think>", txt)
+                    self.assertNotIn("</think>", txt)
+                    self.assertIsNone(causal_qc._TEACHER_LEAK_RE.search(string = txt))
 
             p5a, p5b = prompts
             teacher_answers = [
@@ -240,16 +246,44 @@ class RawPolicyAndPrefixTest(unittest.TestCase):
                     "loop_triggered": False,
                 },
             ]
+            teacher_unseeded_answers = [
+                {
+                    "sample_id": "t86-5a-00",
+                    "task_group": "5A",
+                    "answer_text": f"<think>\n1. [0.0, 3.8): 转写里的 First check the dial.\n2. [3.8, 12.0): Then open the main valve.\n</think>\n\n{p5a['window_text']}",
+                    "gen_tokens": 32,
+                    "status": "clean",
+                    "loop_triggered": False,
+                },
+                {
+                    "sample_id": "t86-5b-00",
+                    "task_group": "5B",
+                    "answer_text": (
+                        f"<think>\n1. [0.0, 48.0): 介绍海岸风力发电机选址。\n"
+                        f"2. [48.0, 102.0): 跨边界说明海上桩基防腐工艺，涵盖 [{p5b['t_a']:.1f}, {p5b['t_b']:.1f})。\n"
+                        f"</think>\n\n"
+                        f"该段落主要说明了海岸风力发电机的选址原则与海上桩基防腐工艺。"
+                    ),
+                    "gen_tokens": 44,
+                    "status": "clean",
+                    "loop_triggered": False,
+                },
+            ]
             metrics = causal_qc.compute_t86_metrics(
                 prompt_rows = prompts,
                 teacher_rows = teacher_answers,
+                teacher_unseeded_rows = teacher_unseeded_answers,
                 student_rows = [],
             )
             self.assertEqual(metrics["teacher"]["format_rate"], 1.0)
             self.assertEqual(metrics["teacher"]["monotonic_rate"], 1.0)
+            self.assertEqual(metrics["teacher"]["answer_leak_hits"], 0)
+            self.assertEqual(metrics["teacher"]["think_leak_hits"], 0)
             self.assertEqual(metrics["teacher"]["leak_hits"], 0)
             self.assertEqual(metrics["teacher"]["5A_makesense_ts"]["ok"], 1)
             self.assertEqual(metrics["teacher"]["5B_envelope_coverage"]["covered"], 1)
+            self.assertEqual(metrics["teacher_unseeded"]["answer_leak_hits"], 0)
+            self.assertEqual(metrics["teacher_unseeded"]["think_leak_hits"], 1)
 
             html_path = root / "qc.html"
             causal_qc.render_t86_html_dashboard(
@@ -258,9 +292,11 @@ class RawPolicyAndPrefixTest(unittest.TestCase):
                 teacher_rows = teacher_answers,
                 student_rows = [],
                 out_html = html_path,
+                teacher_unseeded_rows = teacher_unseeded_answers,
             )
             rendered = html_path.read_text(encoding = "utf-8")
             self.assertIn("T86 现状 A 下 0.1s 因果", rendered)
+            self.assertIn("特权教师对照（无前缀自由思考", rendered)
             self.assertNotIn("不是", rendered)
 
     def test_transcript_quality_gate_filters_noise_and_mislabeled_langs(self):
