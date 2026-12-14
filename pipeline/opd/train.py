@@ -82,11 +82,47 @@ RESUME_KEYS = (
     "dpo_weight",
     "opd_batch_size",
     "dpo_per_step",
+    "lr",
+    "language_model_lr",
+    "min_lr_ratio",
+    "warmup_steps",
+    "max_steps",
+    "weight_decay",
+    "max_grad_norm",
     "seed",
     *precision.KEYS,
     *muon.KEYS,
 )
-RUN_ONLY_KEYS = ("resume", "stop_after_minutes", "stop_at_step")
+NEW_ROUND_SKIP_RESUME_KEYS = frozenset({"opd_dir", "dpo_dir", "dpo_per_step"})
+RUN_ONLY_KEYS = ("resume", "new_round", "stop_after_minutes", "stop_at_step", "device")
+
+
+def validate_resume_config(saved_cfg: dict, config: dict, new_round: bool = False) -> list:
+    """核对续训配置；开启 --new-round 时跳过 opd_dir、dpo_dir、dpo_per_step 三项。"""
+    skip = NEW_ROUND_SKIP_RESUME_KEYS if new_round else frozenset()
+    return [key for key in RESUME_KEYS if key not in skip and saved_cfg.get(key) != config.get(key)]
+
+
+def build_round_samplers(
+    opd_size: int,
+    dpo_size: int,
+    seed: int,
+    step: int,
+    new_round: bool,
+    trainer_state: dict | None,
+) -> tuple:
+    """构造 OPD 与 DPO 抽样游标；--new-round 续训时用 831 + step / 832 + step 从 cursor = 0 打乱采样。"""
+    if trainer_state is not None and new_round:
+        return (
+            CursorSampler(size = opd_size, seed = seed, stream_id = 831 + int(step)),
+            CursorSampler(size = dpo_size, seed = seed, stream_id = 832 + int(step)),
+        )
+    opd_sampler = CursorSampler(size = opd_size, seed = seed, stream_id = 831)
+    dpo_sampler = CursorSampler(size = dpo_size, seed = seed, stream_id = 832)
+    if trainer_state is not None:
+        opd_sampler.load_state_dict(state = trainer_state["opd_sampler"])
+        dpo_sampler.load_state_dict(state = trainer_state["dpo_sampler"])
+    return opd_sampler, dpo_sampler
 
 
 class CursorSampler:
@@ -361,8 +397,14 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
     parser.add_argument("--keep-trainer-states", type = int, default = 1)
     parser.add_argument("--keep-language-model-every", type = int, default = 0)
     parser.add_argument("--resume", action = "store_true")
+    parser.add_argument(
+        "--new-round",
+        action = "store_true",
+        help = "跨小轮换新采样目录续训：跳过 opd_dir/dpo_dir/dpo_per_step 核对，从 cursor = 0 按 831+step/832+step 重排",
+    )
     parser.add_argument("--stop-after-minutes", type = float, default = None)
     parser.add_argument("--stop-at-step", type = int, default = None)
+    parser.add_argument("--device", default = "cuda", choices = ("cuda", "cpu"))
     parser.add_argument("--no-frozen-check", action = "store_true")
     parser.add_argument("--deterministic", action = "store_true")
     parser.add_argument(
@@ -416,7 +458,7 @@ def main(argv: list | None = None) -> int:
         os.environ.setdefault(key = "CUBLAS_WORKSPACE_CONFIG", value = ":4096:8")
         torch.use_deterministic_algorithms(mode = True)
 
-    device = "cuda"
+    device = args.device
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents = True, exist_ok = True)
     config = _config_dict(args = args)
@@ -435,10 +477,14 @@ def main(argv: list | None = None) -> int:
         trainer_state = torch.load(
             f = resume_dir / STATE_FILE,
             weights_only = False,
-            map_location = "cpu" if host_offloaded else None,
+            map_location = "cpu" if (host_offloaded or device == "cpu") else None,
         )
         saved_cfg = trainer_state["config"]
-        mismatches = [key for key in RESUME_KEYS if saved_cfg.get(key) != config.get(key)]
+        mismatches = validate_resume_config(
+            saved_cfg = saved_cfg,
+            config = config,
+            new_round = bool(args.new_round),
+        )
         if mismatches:
             raise SystemExit(f"续训配置与原训练不一致：{mismatches}")
     elif args.resume:
@@ -523,22 +569,35 @@ def main(argv: list | None = None) -> int:
         ),
     )
 
-    opd_sampler = CursorSampler(size = len(dataset.opd_rows), seed = args.seed, stream_id = 831)
-    dpo_sampler = CursorSampler(size = len(dataset.dpo_rows), seed = args.seed, stream_id = 832)
-
     step = 0
     if trainer_state is not None:
         load_projector(model = model, state = read_projector(path = resume_dir))
+        language.copy_to_model()
         optimizer.load_state_dict(state_dict = trainer_state.pop("optimizer"))
         scheduler.load_state_dict(state_dict = trainer_state["scheduler"])
         restore_rng_state(state = trainer_state["rng"])
         if HOST_RNG_KEY in trainer_state["rng"]:
             language.context.rng = trainer_state["rng"][HOST_RNG_KEY]
         step = int(trainer_state["step"])
-        opd_sampler.load_state_dict(state = trainer_state["opd_sampler"])
-        dpo_sampler.load_state_dict(state = trainer_state["dpo_sampler"])
-        print(f"从 {resume_dir.name} 续训：第 {step} 步。", flush = True)
+        opd_sampler, dpo_sampler = build_round_samplers(
+            opd_size = len(dataset.opd_rows),
+            dpo_size = len(dataset.dpo_rows),
+            seed = args.seed,
+            step = step,
+            new_round = bool(args.new_round),
+            trainer_state = trainer_state,
+        )
+        mode_note = "（新小轮重置游标）" if args.new_round else ""
+        print(f"从 {resume_dir.name} 续训{mode_note}：第 {step} 步。", flush = True)
     else:
+        opd_sampler, dpo_sampler = build_round_samplers(
+            opd_size = len(dataset.opd_rows),
+            dpo_size = len(dataset.dpo_rows),
+            seed = args.seed,
+            step = 0,
+            new_round = False,
+            trainer_state = None,
+        )
         (output_dir / "train_config.json").write_text(
             data = json.dumps(obj = config, ensure_ascii = False, indent = 2) + "\n",
             encoding = "utf-8",
@@ -569,7 +628,8 @@ def main(argv: list | None = None) -> int:
         output_dir = str(output_dir),
     )
 
-    torch.cuda.reset_peak_memory_stats()
+    if device == "cuda" and torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
     max_mem_gib = 0.0
     last_saved = step
     run_start = time.perf_counter()
@@ -746,8 +806,12 @@ def main(argv: list | None = None) -> int:
             optimizer.zero_grad(set_to_none = True)
             step += 1
 
-            mem_gib = torch.cuda.max_memory_allocated() / 2 ** 30
-            reserved_gib = torch.cuda.max_memory_reserved() / 2 ** 30
+            if device == "cuda" and torch.cuda.is_available():
+                mem_gib = torch.cuda.max_memory_allocated() / 2 ** 30
+                reserved_gib = torch.cuda.max_memory_reserved() / 2 ** 30
+            else:
+                mem_gib = 0.0
+                reserved_gib = 0.0
             max_mem_gib = max(max_mem_gib, mem_gib)
 
             if step % args.log_every == 0 or step == args.max_steps:
