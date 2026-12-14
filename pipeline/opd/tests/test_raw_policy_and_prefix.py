@@ -220,7 +220,7 @@ class RawPolicyAndPrefixTest(unittest.TestCase):
                 for txt in (sys_txt, usr_txt):
                     self.assertNotIn("<think>", txt)
                     self.assertNotIn("</think>", txt)
-                    self.assertIsNone(causal_qc._TEACHER_LEAK_RE.search(string = txt))
+                self.assertIsNone(causal_qc._TEACHER_LEAK_RE.search(string = usr_txt))
 
             p5a, p5b = prompts
             teacher_answers = [
@@ -259,10 +259,10 @@ class RawPolicyAndPrefixTest(unittest.TestCase):
                     "sample_id": "t86-5b-00",
                     "task_group": "5B",
                     "answer_text": (
-                        f"<think>\n1. [0.0, 48.0): 介绍海岸风力发电机选址。\n"
+                        f"<think>\n1. [0.0, 48.0): 根据这段文字描述，介绍海岸风力发电机选址。\n"
                         f"2. [48.0, 102.0): 跨边界说明海上桩基防腐工艺，涵盖 [{p5b['t_a']:.1f}, {p5b['t_b']:.1f})。\n"
                         f"</think>\n\n"
-                        f"该段落主要说明了海岸风力发电机的选址原则与海上桩基防腐工艺。"
+                        f"根据这段text description，该段落主要说明了海岸风力发电机的选址原则与海上桩基防腐工艺。"
                     ),
                     "gen_tokens": 44,
                     "status": "clean",
@@ -279,54 +279,79 @@ class RawPolicyAndPrefixTest(unittest.TestCase):
             self.assertEqual(metrics["teacher"]["monotonic_rate"], 1.0)
             self.assertEqual(metrics["teacher"]["answer_leak_hits"], 0)
             self.assertEqual(metrics["teacher"]["think_leak_hits"], 0)
-            self.assertEqual(metrics["teacher"]["leak_hits"], 0)
+            self.assertEqual(metrics["teacher"]["strict_break_hits"], 0)
             self.assertEqual(metrics["teacher"]["5A_makesense_ts"]["ok"], 1)
             self.assertEqual(metrics["teacher"]["5B_envelope_coverage"]["covered"], 1)
             self.assertEqual(metrics["teacher_unseeded"]["answer_leak_hits"], 0)
             self.assertEqual(metrics["teacher_unseeded"]["think_leak_hits"], 1)
+            self.assertEqual(metrics["teacher_unseeded"]["strict_answer_break_hits"], 1)
+            self.assertEqual(metrics["teacher_unseeded"]["strict_think_break_hits"], 2)
+            self.assertIn("文字描述", metrics["teacher_unseeded"]["strict_break_matched_terms"])
+            self.assertIn("text description", metrics["teacher_unseeded"]["strict_break_matched_terms"])
+
+            # 验证 _cmd_report 自动探测 V1/V2 对比表，并把完整输入与高亮标签渲染到 HTML 看板
+            t_ans_path = root / "answers_teacher.jsonl"
+            tu_ans_path = root / "answers_teacher_unseeded.jsonl"
+            t_ans_path.write_text(
+                data = "\n".join(json.dumps(obj = r, ensure_ascii = False) for r in teacher_answers) + "\n",
+                encoding = "utf-8",
+            )
+            tu_ans_path.write_text(
+                data = "\n".join(json.dumps(obj = r, ensure_ascii = False) for r in teacher_unseeded_answers) + "\n",
+                encoding = "utf-8",
+            )
+            pub_only = {k: v for k, v in metrics.items() if not k.startswith("_")}
+            (root / "qc_causal_30_metrics_v1.json").write_text(data = json.dumps(obj = pub_only), encoding = "utf-8")
+            (root / "qc_causal_30_metrics_v2.json").write_text(data = json.dumps(obj = pub_only), encoding = "utf-8")
 
             html_path = root / "qc.html"
-            causal_qc.render_t86_html_dashboard(
-                metrics = metrics,
-                prompt_rows = prompts,
-                teacher_rows = teacher_answers,
-                student_rows = [],
+            out_json_path = root / "qc_metrics.json"
+            causal_qc._cmd_report(args = SimpleNamespace(
+                prompts = prompts_path,
+                teacher_answers = t_ans_path,
+                teacher_unseeded = tu_ans_path,
+                teacher_nothink = None,
+                student_answers = None,
                 out_html = html_path,
-                teacher_unseeded_rows = teacher_unseeded_answers,
-            )
+                out_json = out_json_path,
+            ))
             rendered = html_path.read_text(encoding = "utf-8")
             self.assertIn("T86 现状 A 下 0.1s 因果", rendered)
+            self.assertIn("V1（Heard segments） vs V2（直白你听到的内容） vs V3（角色扮演）", rendered)
             self.assertIn("特权教师对照（无前缀自由思考", rendered)
+            self.assertIn(p5a["teacher_system"][:30], rendered)
+            self.assertIn(p5a["teacher_content"][0]["text"][:20], rendered)
+            self.assertIn(p5b["teacher_system"][:20], rendered)
+            self.assertIn('<mark class="leak-mark">文字描述</mark>', rendered)
+            self.assertIn('<mark class="leak-mark">text description</mark>', rendered)
             self.assertNotIn("不是", rendered)
 
-    def test_build_teacher_prompt_texts_ten_languages_what_you_heard(self):
-        expected_prefixes = {
-            "zh": "你听到的内容：",
-            "en": "What you heard:",
-            "ja": "あなたが聞いた内容：",
-            "ko": "당신이 들은 내용:",
-            "de": "Was du gehört hast:",
-            "fr": "Ce que tu as entendu :",
-            "ru": "То, что вы услышали:",
-            "pt": "O que você ouviu:",
-            "es": "Lo que escuchaste:",
-            "it": "Ciò che hai sentito:",
+    def test_build_teacher_prompt_texts_ten_languages_roleplay_and_dual_metrics(self):
+        expected_user_prefixes = {
+            "zh": "你听到的声音：",
+            "en": "The sound you heard:",
+            "ja": "あなたが聞いた音声：",
+            "ko": "당신이 들은 소리:",
+            "de": "Der Klang, den du gehört hast:",
+            "fr": "Le son que tu as entendu :",
+            "ru": "Звук, который вы услышали:",
+            "pt": "O som que você ouviu:",
+            "es": "El sonido que escuchaste:",
+            "it": "Il suono che hai sentito:",
         }
-        forbidden_phrases = (
-            "<think>",
-            "</think>",
-            "Heard segments",
-            "Target anchor",
-            "as a listener",
-            "as if",
-            "像亲耳收听一样",
-            "audio",
-            "recording",
-            "segment",
-            "text",
-            "【核对锚点】",
-        )
-        for lang, prefix in expected_prefixes.items():
+        expected_sys_markers = {
+            "zh": "扮演",
+            "en": "play the role",
+            "ja": "演じて",
+            "ko": "역할",
+            "de": "spielst die Rolle",
+            "fr": "incarner",
+            "ru": "играть роль",
+            "pt": "assumirá o papel",
+            "es": "desempeñarás el papel",
+            "it": "interpreterai il ruolo",
+        }
+        for lang, prefix in expected_user_prefixes.items():
             for group in ("5A", "5B"):
                 row = {"lang": lang, "task_group": group, "question": "Test question?"}
                 info = {
@@ -339,16 +364,17 @@ class RawPolicyAndPrefixTest(unittest.TestCase):
                     "envelope_text": "hello world",
                 }
                 sys_txt, usr_txt = causal_qc.build_teacher_prompt_texts(row = row, info = info)
+                self.assertIn(expected_sys_markers[lang], sys_txt)
+                self.assertIn("1. [t0, t1)", sys_txt)
                 self.assertTrue(
                     expr = usr_txt.startswith(prefix),
                     msg = f"{lang}/{group} user prompt did not start with {prefix!r}: {usr_txt!r}",
                 )
                 self.assertTrue(usr_txt.endswith("\n\nTest question?"))
                 for txt in (sys_txt, usr_txt):
-                    self.assertIsNone(causal_qc._TEACHER_LEAK_RE.search(string = txt))
-                    low = txt.lower()
-                    for phrase in forbidden_phrases:
-                        self.assertNotIn(phrase.lower(), low, msg = f"Found forbidden {phrase!r} in {lang}/{group}")
+                    self.assertNotIn("<think>", txt)
+                    self.assertNotIn("</think>", txt)
+                self.assertIsNone(causal_qc._TEACHER_LEAK_RE.search(string = usr_txt))
 
     def test_transcript_quality_gate_filters_noise_and_mislabeled_langs(self):
         # 丹麦语歌词误标 es

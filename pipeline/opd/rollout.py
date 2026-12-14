@@ -24,7 +24,7 @@ import torch
 from pipeline.eval import mm_bench, mm_local, mm_media, mm_vllm
 from pipeline.eval.vllm_generate import RAW_POLICY_SAMPLING
 from pipeline.eval.vllm_host import stop_ids_of
-from pipeline.opd import STUDENT_MODALITIES
+from pipeline.opd import STUDENT_MODALITIES, THINK_SEED_PREFIXES
 from pipeline.opd.dpo import build_dpo_labels, pair_mask_prefixes, sequence_log_probs, validate_fork_pair
 from pipeline.opd.media import build_student_inputs, move_multimodal_inputs, render_messages, validate_student_content, validate_teacher_content
 from pipeline.opd.store import ArrayShardWriter, MemmapReader, read_jsonl, write_jsonl
@@ -147,20 +147,6 @@ def rollout_mm_limits(items: list) -> dict:
     if sum(limits.values()) == 0:
         limits["audio"] = 1
     return limits
-
-
-THINK_SEED_PREFIXES = {
-    "zh": "让我先按时间顺序分段听清内容：\n1. [",
-    "en": "Let me listen chronologically segment by segment first:\n1. [",
-    "ja": "まず時系列に沿って区間ごとに内容を聞き取ってみよう：\n1. [",
-    "ko": "먼저 시간 순서대로 구간별 내용을 들어보겠습니다:\n1. [",
-    "de": "Lass mich zuerst chronologisch Abschnitt für Abschnitt anhören:\n1. [",
-    "fr": "Écoutons d'abord chronologiquement segment par segment :\n1. [",
-    "ru": "Сначала прослушаю содержание по порядку, отрезок за отрезком:\n1. [",
-    "pt": "Vou ouvir primeiro em ordem cronológica, segmento por segmento:\n1. [",
-    "es": "Primero voy a escuchar cronológicamente segmento por segmento:\n1. [",
-    "it": "Ascoltiamo prima in ordine cronologico segmento per segmento:\n1. [",
-}
 
 
 def resolve_think_prefix(item: dict) -> str:
