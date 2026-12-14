@@ -202,6 +202,8 @@ class CausalTimestampsTest(unittest.TestCase):
             lang = "en",
         )
         self.assertEqual(len(units), 5)
+        self.assertEqual(units[0]["t0"], 0.0)
+        self.assertEqual(units[0]["t1"], 0.6)
         self.assertEqual(units[0]["text"], "Alpha bravo")
         self.assertEqual(units[1]["text"], "charlie,")
         self.assertEqual(units[3]["t0"], 3.0)

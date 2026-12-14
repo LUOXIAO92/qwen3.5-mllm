@@ -336,7 +336,7 @@ def build_minimal_causal_units(
             gap_after = max(0.0, float(mapped_tokens[last + 1]["start"]) - float(mapped_tokens[last]["end"]))
         units.append({
             "idx": i + 1,
-            "t0": round(number = c_start, ndigits = 1),
+            "t0": 0.0 if i == 0 else round(number = c_start, ndigits = 1),
             "t1": round(number = c_end, ndigits = 1),
             "first": first,
             "last": last,
