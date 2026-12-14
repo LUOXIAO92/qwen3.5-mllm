@@ -18,6 +18,7 @@ import random
 import re
 import sys
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -31,7 +32,9 @@ from pipeline.opd.selfplay import generate_questions, prepare_pools, qc_dashboar
 from pipeline.opd.store import read_jsonl, write_jsonl
 
 SEED_T86 = 2026
+SEED_T86_400 = 202602
 DEFAULT_T82_POOLS = Path("/home/luoxiao/workspace/qwen3.5-asr-work/data/T82/pools/pools_all.jsonl")
+DEFAULT_T86_POOLS = Path("/home/luoxiao/workspace/qwen3.5-asr-work/data/T86/pools.jsonl")
 
 
 def _check_teacher_content_no_audio(content: list) -> None:
@@ -234,8 +237,9 @@ def _load_t86_exclusions(
     t81_110_path: Path,
     t81_55_path: Path,
     t82_pools_path: Path,
+    t86_pools_path: Path | None = None,
 ) -> dict:
-    """合并 #72 MakeSense、#81 110/55 与 #82 250 条样本排除集合，确保零重合。"""
+    """合并 #72 MakeSense、#81 110/55、#82 250 条及可选 #86 30 条样本排除集合，确保零重合。"""
     excl = prepare_pools.load_exclusions(
         t72_path = t72_path,
         t81_110_path = t81_110_path,
@@ -245,8 +249,10 @@ def _load_t86_exclusions(
     for _, cid in excl["video_keys"]:
         excl["clip_ids"].add(cid)
 
-    if t82_pools_path.exists():
-        for row in read_jsonl(path = t82_pools_path):
+    for extra_path in (t82_pools_path, t86_pools_path):
+        if extra_path is None or not Path(extra_path).exists():
+            continue
+        for row in read_jsonl(path = extra_path):
             for key in ("v2b_sample_id", "utt_id", "source_id"):
                 val = row.get(key)
                 if val:
@@ -847,6 +853,437 @@ def _cmd_prepare(args: argparse.Namespace) -> dict:
     return summary_serializable
 
 
+def _extract_fast_audio_candidate(
+    cand: dict,
+    sid: str,
+    task_group: str,
+    modality: str,
+    out_dir: Path,
+    split_mode: str | None = None,
+    question_style: str | None = None,
+) -> dict | None:
+    """纯 CPU 高速抽取 16 kHz 单声道 FLAC 音频，并在 av 模态仅读头信息获取 origin_shift_s（不解码视频帧）。"""
+    import soundfile as sf
+
+    out_dir.mkdir(parents = True, exist_ok = True)
+    flac_path = out_dir / f"{sid}.flac"
+    try:
+        dur = mm_media.convert_audio(source = cand["audio_path"], out_path = flac_path)
+        wave, sr = sf.read(file = str(flac_path), dtype = "float32", always_2d = False)
+        if sr != causal_timestamps.SAMPLE_RATE or getattr(wave, "size", 0) == 0:
+            flac_path.unlink(missing_ok = True)
+            return None
+        rms = float(np.sqrt(np.mean(np.square(wave))))
+        if rms < 1e-4:
+            flac_path.unlink(missing_ok = True)
+            return None
+        num_samples = int(wave.shape[0])
+    except Exception:
+        flac_path.unlink(missing_ok = True)
+        return None
+
+    item = {
+        "sample_id": sid,
+        "task_group": task_group,
+        "modality": modality,
+        "lang": cand["lang"],
+        "source": cand["source"],
+        "source_dir": cand["source_dir"],
+        "clip_id": cand["clip_id"],
+        "duration_s": round(number = float(dur), ndigits = 3),
+        "num_samples": num_samples,
+        "audio_path": str(flac_path),
+        "source_transcript": cand["transcript"],
+        "timecoded_segments": cand.get("timecoded_segments"),
+    }
+    if split_mode is not None:
+        item["split_mode"] = split_mode
+    if question_style is not None:
+        item["question_style"] = question_style
+    if modality == "av":
+        origin_shift_s = causal_timestamps.extract_origin_shift_s(av_source_path = cand["video_path"])
+        item["av_source_path"] = str(cand["video_path"])
+        item["origin_shift_s"] = round(number = origin_shift_s, ndigits = 3)
+        item["video_meta"] = {
+            "audio_start_seconds": origin_shift_s,
+            "audio_samples": num_samples,
+            "duration": round(number = float(dur), ndigits = 3),
+        }
+    else:
+        item["origin_shift_s"] = 0.0
+    return item
+
+
+def _verify_zero_overlap_200(rows: list[dict], excl: dict) -> None:
+    """严格校验 200 条底层题内部无重、且与 #72/#81/#82/#86 零重合。"""
+    seen_sids: set[str] = set()
+    seen_v2b: set[str] = set()
+    seen_clips: set[str] = set()
+    for r in rows:
+        sid = r["sample_id"]
+        if sid in seen_sids:
+            raise RuntimeError(f"重复 sample_id：{sid}")
+        seen_sids.add(sid)
+        v2b = r.get("v2b_sample_id")
+        if v2b:
+            if v2b in seen_v2b or v2b in excl["v2b_ids"]:
+                raise RuntimeError(f"v2b 样本发生重合：{v2b}")
+            match = makesense_ts.SAMPLE_ID.search(string = f'"sample_id": "{v2b}"')
+            if match is not None and match.group(2) in excl["t72_uids"]:
+                raise RuntimeError(f"与 #72 MakeSense 重合：{v2b}")
+            seen_v2b.add(str(v2b))
+        cid = r.get("clip_id")
+        sdir = r.get("source_dir")
+        if cid:
+            if cid in seen_clips or cid in excl["clip_ids"]:
+                raise RuntimeError(f"视频 clip_id 发生重合：{cid}")
+            if sdir and (str(sdir), str(cid)) in excl["video_keys"]:
+                raise RuntimeError(f"视频 (source_dir, clip_id) 发生重合：{(sdir, cid)}")
+            seen_clips.add(str(cid))
+
+
+def _cmd_prepare_400(args: argparse.Namespace) -> dict:
+    """CPU 子命令 prepare-400：零重合高速抽取 200 道底层题（140 5A + 60 5B），多线程仅抽 FLAC 与 origin_shift_s。"""
+    rng = random.Random(x = args.seed)
+    out_root = Path(args.out_root)
+    (out_root / "audio_5a").mkdir(parents = True, exist_ok = True)
+    (out_root / "audio_5b").mkdir(parents = True, exist_ok = True)
+    excl = _load_t86_exclusions(
+        t72_path = args.t72_makesense,
+        t81_110_path = args.t81_110,
+        t81_55_path = args.t81_55,
+        t82_pools_path = args.t82_pools,
+        t86_pools_path = args.t86_pools,
+    )
+    used_v2b_ids: set[str] = set(excl["v2b_ids"])
+    used_video_keys: set[tuple[str, str]] = set(excl["video_keys"])
+    used_clip_ids: set[str] = set(excl["clip_ids"])
+    langs10 = list(selfplay.ALIGNER_LANGS_10)
+
+    # ---------------- 5A 1/2：10 语种 × 7 条 v2b 纯音频 (8–30s) = 70 条 ----------------
+    print("[5A 1/2] 抽取 70 条 v2b 纯音频（10 语种 × 7，8–30s）...", flush = True)
+    v2b_buckets = prepare_pools._collect_v2b_buckets(
+        manifest_path = args.v2b_manifest,
+        langs = set(langs10),
+        min_dur = 8.0,
+        max_dur = 30.0,
+        exclusions = excl,
+    )
+    for lang in langs10:
+        clean_punct = [
+            r for r in v2b_buckets.get(lang, [])
+            if transcript_quality_problem(
+                text = r.get("original") or "",
+                lang = lang,
+                duration_s = float(r.get("duration_s") or 10.0),
+                is_5a = False,
+                min_chars = 16,
+                min_punct = 1,
+            ) is None
+        ]
+        if len(clean_punct) >= 28:
+            v2b_buckets[lang] = clean_punct
+        else:
+            v2b_buckets[lang] = [
+                r for r in v2b_buckets.get(lang, [])
+                if transcript_quality_problem(
+                    text = r.get("original") or "",
+                    lang = lang,
+                    duration_s = float(r.get("duration_s") or 10.0),
+                    is_5a = False,
+                    min_chars = 16,
+                    min_punct = 0,
+                ) is None
+            ]
+
+    v2b_5a = prepare_pools._select_and_extract_v2b(
+        buckets = v2b_buckets,
+        langs = tuple(langs10),
+        count = 70,
+        out_dir = out_root / "audio_5a",
+        prefix = "t86p-5a-aud",
+        shard_dir = args.v2b_shard_dir,
+        rng = rng,
+        used_v2b_ids = used_v2b_ids,
+        min_dur = 8.0,
+        max_dur = 30.0,
+    )
+    by_lang_v2b: dict[str, list[dict]] = defaultdict(list)
+    for item in v2b_5a:
+        by_lang_v2b[item["lang"]].append({
+            **item,
+            "task_group": "5A",
+            "modality": "audio",
+            "source_transcript": item["transcript"],
+            "origin_shift_s": 0.0,
+        })
+
+    # ---------------- 5A 2/2：10 语种 × 7 条 #75 av 音轨 (15–45s) = 70 条 ----------------
+    print("[5A 2/2] 多线程高速抽取 70 条 #75 av 音频（10 语种 × 7，15–45s）...", flush = True)
+    av_p2_by_lang: dict[str, list[dict]] = defaultdict(list)
+    av_p0_by_lang: dict[str, list[dict]] = defaultdict(list)
+    for src_dir in prepare_pools.VIDEO_SOURCES:
+        manifest = args.video_base / src_dir / "manifest.jsonl"
+        if not manifest.exists():
+            continue
+        with open(file = manifest, mode = "r", encoding = "utf-8") as handle:
+            for line in handle:
+                if not line.strip():
+                    continue
+                row = json.loads(s = line)
+                lang = str(row.get("lang") or "")
+                dur = float(row.get("duration") or 0.0)
+                cid = str(row.get("clip_id") or "")
+                if lang not in langs10 or not (15.0 <= dur <= 45.0):
+                    continue
+                if (src_dir, cid) in used_video_keys or cid in used_clip_ids:
+                    continue
+                vrel = row.get("video_path")
+                arel = row.get("audio_path")
+                if not vrel:
+                    continue
+                tx = str(row.get("transcript") or "").strip()
+                base_cand = {
+                    "source_dir": src_dir,
+                    "source": row.get("source") or src_dir,
+                    "clip_id": cid,
+                    "lang": lang,
+                    "duration": dur,
+                    "transcript": tx,
+                    "video_path": args.video_base / src_dir / vrel,
+                    "audio_path": (args.video_base / src_dir / arel) if arel else (args.video_base / src_dir / vrel),
+                }
+                if transcript_quality_problem(
+                    text = tx,
+                    lang = lang,
+                    duration_s = dur,
+                    is_5a = True,
+                    min_chars = 35,
+                    min_punct = 2,
+                ) is None:
+                    av_p2_by_lang[lang].append(base_cand)
+                elif transcript_quality_problem(
+                    text = tx,
+                    lang = lang,
+                    duration_s = dur,
+                    is_5a = True,
+                    min_chars = 35,
+                    min_punct = 0,
+                ) is None:
+                    av_p0_by_lang[lang].append(base_cand)
+
+    def extract_lang_av(lang: str) -> list[dict]:
+        p2 = list(av_p2_by_lang.get(lang, []))
+        p0 = list(av_p0_by_lang.get(lang, []))
+        rng.shuffle(p2)
+        rng.shuffle(p0)
+        pool = p2 + p0
+        got: list[dict] = []
+        idx = 0
+        while len(got) < 7 and idx < len(pool):
+            cand = pool[idx]
+            idx += 1
+            key = (cand["source_dir"], cand["clip_id"])
+            if key in used_video_keys or cand["clip_id"] in used_clip_ids:
+                continue
+            tmp_sid = f"t86p-5a-av-{lang}-{len(got):02d}"
+            item = _extract_fast_audio_candidate(
+                cand = cand,
+                sid = tmp_sid,
+                task_group = "5A",
+                modality = "av",
+                out_dir = out_root / "audio_5a",
+            )
+            if item is None:
+                continue
+            used_video_keys.add(key)
+            used_clip_ids.add(cand["clip_id"])
+            got.append(item)
+        if len(got) < 7:
+            raise RuntimeError(f"5A av 候选不足（{lang}）：{len(got)} < 7")
+        return got
+
+    with ThreadPoolExecutor(max_workers = int(args.workers)) as pool_exec:
+        av_results = list(pool_exec.map(extract_lang_av, langs10))
+
+    rows_5a: list[dict] = []
+    for li, lang in enumerate(langs10):
+        aud_list = by_lang_v2b[lang]
+        av_list = av_results[li]
+        if len(aud_list) != 7 or len(av_list) != 7:
+            raise RuntimeError(f"5A {lang} 数量异常：audio={len(aud_list)}, av={len(av_list)}")
+        for j in range(7):
+            sm_aud = "pause_clause" if ((li + j) % 2 == 0) else "arbitrary_word"
+            sm_av = "arbitrary_word" if ((li + j) % 2 == 0) else "pause_clause"
+            rows_5a.append({**aud_list[j], "split_mode": sm_aud})
+            rows_5a.append({**av_list[j], "split_mode": sm_av})
+
+    # 统一重编 sample_id，并在 pause_clause (70) 与 arbitrary_word (70) 中各自严格取 14 条（20%）为短问法
+    cnt_by_mode = {"pause_clause": 0, "arbitrary_word": 0}
+    for idx, row in enumerate(rows_5a):
+        row["sample_id"] = f"t86p-5a-{idx:03d}"
+        m = row["split_mode"]
+        row["question_style"] = "short_makesense" if (cnt_by_mode[m] % 5 == 4) else "verbatim_explicit"
+        cnt_by_mode[m] += 1
+
+    # ---------------- 5B：36 多语种 90–300s (18 audio + 18 av) + 24 FineVideo 180–480s (12 audio + 12 av) ----------------
+    print("[5B 1/2] 抽取 36 条多语种 90–300s（18 audio + 18 av）...", flush = True)
+    multi_cands = _collect_5b_multilingual_candidates(video_base = args.video_base, excl = excl)
+    by_lang_multi: dict[str, list[dict]] = defaultdict(list)
+    for c in multi_cands:
+        key = (c["source_dir"], c["clip_id"])
+        if key in used_video_keys or c["clip_id"] in used_clip_ids:
+            continue
+        by_lang_multi[c["lang"]].append(c)
+    for lang in by_lang_multi:
+        rng.shuffle(by_lang_multi[lang])
+    multi_langs = sorted(by_lang_multi.keys(), key = lambda l: (len(by_lang_multi[l]), l))
+    multi_cursors = {l: 0 for l in multi_langs}
+    chosen_multi: list[tuple[dict, str]] = []
+    while len(chosen_multi) < 36:
+        progressed = False
+        for lang in multi_langs:
+            if len(chosen_multi) >= 36:
+                break
+            bucket = by_lang_multi[lang]
+            while multi_cursors[lang] < len(bucket):
+                cand = bucket[multi_cursors[lang]]
+                multi_cursors[lang] += 1
+                key = (cand["source_dir"], cand["clip_id"])
+                if key in used_video_keys or cand["clip_id"] in used_clip_ids:
+                    continue
+                used_video_keys.add(key)
+                used_clip_ids.add(cand["clip_id"])
+                mod = "audio" if (len(chosen_multi) % 2 == 0) else "av"
+                chosen_multi.append((cand, mod))
+                progressed = True
+                break
+        if not progressed:
+            break
+    if len(chosen_multi) < 36:
+        raise RuntimeError(f"5B 多语种候选不足：{len(chosen_multi)} < 36")
+
+    def extract_5b_pair(job: tuple[int, dict, str]) -> dict | None:
+        idx, cand, mod = job
+        sid = f"t86p-5b-{idx:03d}"
+        return _extract_fast_audio_candidate(
+            cand = cand,
+            sid = sid,
+            task_group = "5B",
+            modality = mod,
+            out_dir = out_root / "audio_5b",
+        )
+
+    with ThreadPoolExecutor(max_workers = int(args.workers)) as pool_exec:
+        multi_items = list(pool_exec.map(extract_5b_pair, [(i, c, m) for i, (c, m) in enumerate(chosen_multi)]))
+    # 如有坏音频用额外候选补齐
+    rows_5b_multi: list[dict] = []
+    for i, item in enumerate(multi_items):
+        if item is not None:
+            rows_5b_multi.append(item)
+            continue
+        need_mod = chosen_multi[i][1]
+        sid = f"t86p-5b-{i:03d}"
+        replaced = None
+        for lang in multi_langs:
+            while multi_cursors[lang] < len(by_lang_multi[lang]):
+                cand = by_lang_multi[lang][multi_cursors[lang]]
+                multi_cursors[lang] += 1
+                key = (cand["source_dir"], cand["clip_id"])
+                if key in used_video_keys or cand["clip_id"] in used_clip_ids:
+                    continue
+                item_rep = _extract_fast_audio_candidate(
+                    cand = cand,
+                    sid = sid,
+                    task_group = "5B",
+                    modality = need_mod,
+                    out_dir = out_root / "audio_5b",
+                )
+                if item_rep is not None:
+                    used_video_keys.add(key)
+                    used_clip_ids.add(cand["clip_id"])
+                    replaced = item_rep
+                    break
+            if replaced is not None:
+                break
+        if replaced is None:
+            raise RuntimeError(f"5B 多语种补齐失败：{sid}")
+        rows_5b_multi.append(replaced)
+
+    print("[5B 2/2] 抽取 24 条 FineVideo 180–480s（12 audio + 12 av）...", flush = True)
+    fv_cands = [
+        c for c in _collect_5b_finevideo_candidates(video_base = args.video_base, excl = excl)
+        if (c["source_dir"], c["clip_id"]) not in used_video_keys and c["clip_id"] not in used_clip_ids
+    ]
+    rng.shuffle(fv_cands)
+    chosen_fv: list[tuple[dict, str]] = []
+    fv_cursor = 0
+    while len(chosen_fv) < 24 and fv_cursor < len(fv_cands):
+        cand = fv_cands[fv_cursor]
+        fv_cursor += 1
+        key = (cand["source_dir"], cand["clip_id"])
+        if key in used_video_keys or cand["clip_id"] in used_clip_ids:
+            continue
+        used_video_keys.add(key)
+        used_clip_ids.add(cand["clip_id"])
+        mod = "audio" if (len(chosen_fv) % 2 == 0) else "av"
+        chosen_fv.append((cand, mod))
+    if len(chosen_fv) < 24:
+        raise RuntimeError(f"5B FineVideo 候选不足：{len(chosen_fv)} < 24")
+
+    with ThreadPoolExecutor(max_workers = int(args.workers)) as pool_exec:
+        fv_items = list(pool_exec.map(extract_5b_pair, [(36 + i, c, m) for i, (c, m) in enumerate(chosen_fv)]))
+    rows_5b_fv: list[dict] = []
+    for i, item in enumerate(fv_items):
+        if item is not None:
+            rows_5b_fv.append(item)
+            continue
+        need_mod = chosen_fv[i][1]
+        sid = f"t86p-5b-{36 + i:03d}"
+        replaced = None
+        while fv_cursor < len(fv_cands):
+            cand = fv_cands[fv_cursor]
+            fv_cursor += 1
+            key = (cand["source_dir"], cand["clip_id"])
+            if key in used_video_keys or cand["clip_id"] in used_clip_ids:
+                continue
+            item_rep = _extract_fast_audio_candidate(
+                cand = cand,
+                sid = sid,
+                task_group = "5B",
+                modality = need_mod,
+                out_dir = out_root / "audio_5b",
+            )
+            if item_rep is not None:
+                used_video_keys.add(key)
+                used_clip_ids.add(cand["clip_id"])
+                replaced = item_rep
+                break
+        if replaced is None:
+            raise RuntimeError(f"5B FineVideo 补齐失败：{sid}")
+        rows_5b_fv.append(replaced)
+
+    rows_5b = rows_5b_multi + rows_5b_fv
+    all_rows = rows_5a + rows_5b
+    _verify_zero_overlap_200(rows = all_rows, excl = excl)
+    write_jsonl(path = out_root / "pools_200.jsonl", rows = all_rows)
+
+    summary = {
+        "seed": args.seed,
+        "total": len(all_rows),
+        "counts_by_group": dict(Counter(r["task_group"] for r in all_rows)),
+        "counts_by_modality": {f"{k[0]}/{k[1]}": v for k, v in Counter((r["task_group"], r["modality"]) for r in all_rows).items()},
+        "split_modes_5a": dict(Counter(r["split_mode"] for r in rows_5a)),
+        "styles_5a": dict(Counter(r["question_style"] for r in rows_5a)),
+        "langs_5a": dict(Counter(r["lang"] for r in rows_5a)),
+        "langs_5b": dict(Counter(r["lang"] for r in rows_5b)),
+        "zero_overlap_verified": True,
+    }
+    mm_media.write_json(path = out_root / "pools_200_summary.json", data = summary)
+    print(json.dumps(obj = summary, ensure_ascii = False, indent = 2))
+    return summary
+
+
 def build_align_jobs(pools_rows: list[dict]) -> list[dict]:
     """将 30 条素材池展开为 Qwen3-ForcedAligner-0.6B 打轴任务（>300s 自动拆子窗加 offset_s）。"""
     jobs: list[dict] = []
@@ -1364,6 +1801,125 @@ def _cmd_build_prompts(args: argparse.Namespace) -> dict:
     return summary
 
 
+def _cmd_build_paired_prompts(args: argparse.Namespace) -> dict:
+    """为 200 道底层题构造 400 条配对教师提示：Arm A（原版分句）vs Arm B（最小 0.1s 因果字/词单元），共用题面、目标区间与 V2 系统提示。"""
+    pools_rows = read_jsonl(path = args.pools)
+    aligned_by_id = merge_aligned_by_parent(aligned_rows = read_jsonl(path = args.aligned))
+    style_name = str(getattr(args, "teacher_prompt_style", "what_you_heard"))
+
+    paired_rows: list[dict] = []
+    for row in pools_rows:
+        cid = row["sample_id"]
+        lang = str(row["lang"])
+        aligned = aligned_by_id.get(cid)
+        if aligned is None or not aligned.get("tokens"):
+            raise RuntimeError(f"缺少或为空的强制打轴结果：{cid}")
+
+        num_samples = int(row.get("num_samples") or _audio_num_samples(row = row))
+        origin_shift_s = float(row.get("origin_shift_s") or causal_timestamps.extract_origin_shift_s(video_meta = row.get("video_meta")))
+        total_dur = float(row["duration_s"])
+        raw_text = str(row.get("source_transcript") or aligned.get("text") or "")
+
+        if row["task_group"] == "5A":
+            split_mode = str(row.get("split_mode") or "pause_clause")
+            info = causal_timestamps.build_5a_clauses_and_window(
+                tokens = aligned["tokens"],
+                total_dur = total_dur,
+                lang = lang,
+                num_samples = num_samples,
+                origin_shift_s = origin_shift_s,
+                raw_text = raw_text,
+                key = f"{args.seed}-{cid}",
+                split_mode = split_mode,
+            )
+            qstyle = row.get("question_style", "verbatim_explicit")
+            tmpl = EXPLICIT_5A_TEMPLATES.get(lang, EXPLICIT_5A_TEMPLATES["en"]) if qstyle == "verbatim_explicit" else SHORT_5A_TEMPLATES.get(lang, SHORT_5A_TEMPLATES["en"])
+            question = tmpl.format(tx = info["tx"], ty = info["ty"])
+            segs_a = info["segments"]
+        else:
+            info = causal_timestamps.build_5b_sentences_and_query(
+                tokens = aligned["tokens"],
+                total_dur = total_dur,
+                lang = lang,
+                num_samples = num_samples,
+                origin_shift_s = origin_shift_s,
+                raw_text = raw_text,
+                key = f"{args.seed}-{cid}",
+            )
+            span_desc = _format_5b_span_desc(lang = lang, q_start = info["query_start"], q_end = info["query_end"])
+            question = SUMMARY_5B_TEMPLATES.get(lang, SUMMARY_5B_TEMPLATES["en"]).format(span_desc = span_desc)
+            segs_a = info["sentences"]
+
+        enriched = {**row, "question": question}
+        segs_b = info["minimal_units"]
+        arm_specs = (
+            ("A_clause", "A", info["table_text"], segs_a),
+            ("B_word", "B", info["minimal_table_text"], segs_b),
+        )
+        for arm_name, suffix, table_text, segs in arm_specs:
+            teacher_sys, teacher_user = build_teacher_prompt_texts(
+                row = enriched,
+                info = {**info, "table_text": table_text},
+                teacher_prompt_style = style_name,
+            )
+            teacher_content = [{"type": "text", "text": teacher_user}]
+            _check_teacher_content_no_audio(content = teacher_content)
+            rec = {
+                **enriched,
+                "sample_id": f"{cid}__{suffix}",
+                "base_id": cid,
+                "arm": arm_name,
+                "origin_shift_s": round(number = origin_shift_s, ndigits = 3),
+                "num_samples": num_samples,
+                "thinking": True,
+                "seed_think_prefix": True,
+                "teacher_prompt_style": style_name,
+                "system": teacher_sys,
+                "teacher_system": teacher_sys,
+                "student_content": teacher_content,
+                "teacher_content": teacher_content,
+                "causal_table_text": table_text,
+                "n_input_segs": len(segs),
+                "causal_segments": segs,
+            }
+            if row["task_group"] == "5A":
+                rec.update({
+                    "split_mode_used": info.get("split_mode_used", row.get("split_mode")),
+                    "tx": info["tx"],
+                    "ty": info["ty"],
+                    "window_text": info["window_text"],
+                    "raw_window_text": info["raw_window_text"],
+                    "q": info["q"],
+                })
+            else:
+                rec.update({
+                    "query_start": info["query_start"],
+                    "query_end": info["query_end"],
+                    "t_a": info["t_a"],
+                    "t_b": info["t_b"],
+                    "left_cross_s": info["left_cross_s"],
+                    "right_cross_s": info["right_cross_s"],
+                    "envelope_text": info["envelope_text"],
+                })
+            paired_rows.append(rec)
+
+    write_jsonl(path = args.out_prompts, rows = paired_rows)
+    summary = {
+        "total": len(paired_rows),
+        "base_questions": len(pools_rows),
+        "A_clause": sum(1 for r in paired_rows if r["arm"] == "A_clause"),
+        "B_word": sum(1 for r in paired_rows if r["arm"] == "B_word"),
+        "5A_pairs": sum(1 for r in paired_rows if r["arm"] == "A_clause" and r["task_group"] == "5A"),
+        "5B_pairs": sum(1 for r in paired_rows if r["arm"] == "A_clause" and r["task_group"] == "5B"),
+        "arbitrary_word_used": sum(
+            1 for r in paired_rows
+            if r["arm"] == "A_clause" and r["task_group"] == "5A" and r.get("split_mode_used") == "arbitrary_word"
+        ),
+    }
+    print(json.dumps(obj = summary, ensure_ascii = False))
+    return summary
+
+
 def _build_llm_bridge(args: argparse.Namespace) -> dict | None:
     if not getattr(args, "llm_repeat_detection", False):
         return None
@@ -1393,6 +1949,7 @@ def _cmd_sample(args: argparse.Namespace) -> dict:
     )
 
     items = read_jsonl(path = args.prompts)
+    ab_paired = bool(getattr(args, "ab_paired", False))
     if args.role == "teacher":
         work_items = []
         for item in items:
@@ -1403,8 +1960,11 @@ def _cmd_sample(args: argparse.Namespace) -> dict:
                 "system": item.get("teacher_system"),
                 "student_content": item["teacher_content"],
             }
-            work_items.append({**base_teacher, "sample_id": f"{item['sample_id']}__seeded", "_orig_id": item["sample_id"], "_variant": "seeded", "seed_think_prefix": True})
-            work_items.append({**base_teacher, "sample_id": f"{item['sample_id']}__unseeded", "_orig_id": item["sample_id"], "_variant": "unseeded", "seed_think_prefix": False})
+            if ab_paired:
+                work_items.append({**base_teacher, "seed_think_prefix": bool(item.get("seed_think_prefix", True))})
+            else:
+                work_items.append({**base_teacher, "sample_id": f"{item['sample_id']}__seeded", "_orig_id": item["sample_id"], "_variant": "seeded", "seed_think_prefix": True})
+                work_items.append({**base_teacher, "sample_id": f"{item['sample_id']}__unseeded", "_orig_id": item["sample_id"], "_variant": "unseeded", "seed_think_prefix": False})
         sampling = dict(selfplay.ANSWER_SAMPLING["text_think"])
     else:
         work_items = [{**item, "thinking": True} for item in items]
@@ -1523,6 +2083,8 @@ def _cmd_sample(args: argparse.Namespace) -> dict:
             seed_ids = seed_prefixes.get(sid, [])
             rows.append({
                 "sample_id": sid,
+                **({"base_id": item["base_id"]} if item.get("base_id") is not None else {}),
+                **({"arm": item["arm"]} if item.get("arm") is not None else {}),
                 "task_group": item["task_group"],
                 "modality": item["modality"],
                 "lang": item["lang"],
@@ -1538,12 +2100,23 @@ def _cmd_sample(args: argparse.Namespace) -> dict:
                 "attempts": clean["attempts"] if clean else (args.max_resamples + 1),
                 "loop_triggered": neg is not None,
                 "loop_path": neg["path"] if neg else None,
+                "near_loop_exemptions": int(
+                    clean.get("near_loop_exemptions", 0) if clean else (neg.get("near_loop_exemptions", 0) if neg else 0)
+                ),
                 "drop_reason": sm.dropped.get(sid),
             })
         return rows, sm
 
     try:
-        if args.role == "teacher":
+        if args.role == "teacher" and ab_paired:
+            out_rows, _ = run_pass(
+                pass_items = work_items,
+                pass_sampling = sampling,
+                pass_name = "t86-teacher-ab400",
+                use_prefixes = True,
+            )
+            write_jsonl(path = args.out_jsonl, rows = out_rows)
+        elif args.role == "teacher":
             # 同一批在单次 vLLM 引擎中并跑前缀对齐（OPD 实际打分轨迹）与无前缀自由思考对照
             both_rows, _ = run_pass(
                 pass_items = work_items,
@@ -2333,6 +2906,626 @@ def _cmd_report(args: argparse.Namespace) -> dict:
     return public_metrics
 
 
+def _percentile(values: list[float], q: float) -> float:
+    if not values:
+        return 0.0
+    return float(np.percentile(a = np.asarray(values, dtype = np.float64), q = q))
+
+
+def _exact_think_token_count(arow: dict, parsed: dict) -> int:
+    """精确统计 <think> 内部 token 数（优先按 Qwen3.5 </think> 控制符 248069 切片，测试缺省时按字符比例估算）。"""
+    gen_ids = arow.get("assistant_token_ids") or []
+    gen_toks = int(arow.get("gen_tokens") or len(gen_ids) or 0)
+    if gen_ids:
+        try:
+            pos = gen_ids.index(248069)
+            return int(pos)
+        except ValueError:
+            if not parsed["think_closed"]:
+                return len(gen_ids)
+    raw_txt = str(arow.get("answer_text") or "")
+    if not parsed["think_closed"]:
+        return gen_toks
+    return max(0, int(round(gen_toks * len(parsed["think_body"]) / max(1, len(raw_txt)))))
+
+
+def _summarize_ab_arm_slice(pairs: list[tuple[dict, dict]], details: dict) -> dict:
+    """汇总 2x200 配对实验某一切片（Arm A 或 Arm B）全部质量、循环豁免与自主合并度指标。"""
+    n = len(pairs)
+    if n == 0:
+        return {"total": 0}
+    closed_cnt = 0
+    fmt_cnt = 0
+    mono_cnt = 0
+    ans_leak_cnt = 0
+    think_leak_cnt = 0
+    strict_ans_cnt = 0
+    strict_think_cnt = 0
+    strict_terms_counter: Counter[str] = Counter()
+    loop_counts: Counter[str] = Counter()
+    exempt_items = 0
+    exempt_total = 0
+    ts_5a: Counter[str] = Counter()
+    cov_5b_cnt = 0
+    cov_5b_total = 0
+    think_tok_list: list[float] = []
+    in_segs_list: list[float] = []
+    think_segs_list: list[float] = []
+    comp_ratios: list[float] = []
+    consolidated_cnt = 0
+    fmt_with_in = 0
+
+    for prow, arow in pairs:
+        sid = prow["sample_id"]
+        det = details[sid]
+        if det["think_closed"]:
+            closed_cnt += 1
+        if det["has_format"]:
+            fmt_cnt += 1
+        if det["monotonic"]:
+            mono_cnt += 1
+        if det["answer_leak_hit"]:
+            ans_leak_cnt += 1
+        if det["think_leak_hit"]:
+            think_leak_cnt += 1
+        if det["strict_answer_break_hit"]:
+            strict_ans_cnt += 1
+        if det["strict_think_break_hit"]:
+            strict_think_cnt += 1
+        for term in det["strict_answer_break_terms"] + det["strict_think_break_terms"]:
+            strict_terms_counter[term.lower()] += 1
+        if arow.get("loop_triggered"):
+            loop_counts[str(arow.get("loop_path") or "other")] += 1
+        ex = int(arow.get("near_loop_exemptions") or 0)
+        if ex > 0:
+            exempt_items += 1
+            exempt_total += ex
+        think_tok_list.append(float(det["think_tokens"]))
+        n_in = int(det["n_input_segs"])
+        n_th = int(det["n_think_segs"])
+        if n_in > 0:
+            in_segs_list.append(float(n_in))
+        if det["has_format"] and n_in > 0:
+            fmt_with_in += 1
+            think_segs_list.append(float(n_th))
+            comp_ratios.append(float(n_in) / max(1.0, float(n_th)))
+            if det["consolidated"]:
+                consolidated_cnt += 1
+        if prow["task_group"] == "5A" and det.get("verdict_5a"):
+            ts_5a[det["verdict_5a"]["outcome"]] += 1
+        elif prow["task_group"] == "5B" and det.get("eval_5b"):
+            cov_5b_total += 1
+            if det["eval_5b"]["covered"]:
+                cov_5b_cnt += 1
+
+    n_5a = sum(ts_5a.values())
+    return {
+        "total": n,
+        "think_closed": closed_cnt,
+        "think_close_rate": round(number = closed_cnt / n, ndigits = 4),
+        "format_ok": fmt_cnt,
+        "format_rate": round(number = fmt_cnt / n, ndigits = 4),
+        "monotonic_ok": mono_cnt,
+        "monotonic_rate": round(number = mono_cnt / n, ndigits = 4),
+        "answer_leak_hits": ans_leak_cnt,
+        "answer_leak_rate": round(number = ans_leak_cnt / n, ndigits = 4),
+        "think_leak_hits": think_leak_cnt,
+        "think_leak_rate": round(number = think_leak_cnt / n, ndigits = 4),
+        "strict_answer_break_hits": strict_ans_cnt,
+        "strict_answer_break_rate": round(number = strict_ans_cnt / n, ndigits = 4),
+        "strict_think_break_hits": strict_think_cnt,
+        "strict_think_break_rate": round(number = strict_think_cnt / n, ndigits = 4),
+        "strict_break_matched_terms": dict(strict_terms_counter.most_common()),
+        "loops": {
+            "total": sum(loop_counts.values()),
+            "A": loop_counts["A"],
+            "B": loop_counts["B"],
+            "C": loop_counts["C"],
+            "rate": round(number = sum(loop_counts.values()) / n, ndigits = 4),
+        },
+        "near_loop_exemptions_items": exempt_items,
+        "near_loop_exemptions_total": exempt_total,
+        "near_loop_exemption_rate": round(number = exempt_items / n, ndigits = 4),
+        "5A_makesense_ts": {
+            "total": n_5a,
+            "ok": ts_5a["ok"],
+            "leak": ts_5a["leak"],
+            "miss": ts_5a["miss"],
+            "ok_rate": round(number = ts_5a["ok"] / n_5a, ndigits = 4) if n_5a else 0.0,
+        },
+        "5B_envelope_coverage": {
+            "total": cov_5b_total,
+            "covered": cov_5b_cnt,
+            "coverage_rate": round(number = cov_5b_cnt / cov_5b_total, ndigits = 4) if cov_5b_total else 0.0,
+        },
+        "think_tokens": {
+            "median": round(number = _percentile(values = think_tok_list, q = 50), ndigits = 1),
+            "p90": round(number = _percentile(values = think_tok_list, q = 90), ndigits = 1),
+            "max": int(max(think_tok_list)) if think_tok_list else 0,
+        },
+        "meaning_unit_consolidation": {
+            "input_segs_median": round(number = _percentile(values = in_segs_list, q = 50), ndigits = 1),
+            "think_segs_median": round(number = _percentile(values = think_segs_list, q = 50), ndigits = 1),
+            "compression_ratio_median": round(number = _percentile(values = comp_ratios, q = 50), ndigits = 2),
+            "compression_ratio_p90": round(number = _percentile(values = comp_ratios, q = 90), ndigits = 2),
+            "consolidated_count": consolidated_cnt,
+            "total_with_format": fmt_with_in,
+            "consolidated_rate": round(number = consolidated_cnt / fmt_with_in, ndigits = 4) if fmt_with_in else 0.0,
+        },
+    }
+
+
+def _index_hydrogen_reviews(hydrogen_rows: list[dict] | None) -> dict[str, dict]:
+    """按 sample_id 索引 Hydrogen 全量审查结果。"""
+    out: dict[str, dict] = {}
+    for row in hydrogen_rows or []:
+        sid = row.get("sample_id")
+        if not sid and row.get("base_id") and row.get("arm"):
+            suf = "A" if str(row["arm"]).startswith("A") else "B"
+            sid = f"{row['base_id']}__{suf}"
+        if sid:
+            out[str(sid)] = row
+    return out
+
+
+def compute_ab_400_metrics(
+    prompt_rows: list[dict],
+    answer_rows: list[dict],
+    hydrogen_rows: list[dict] | None = None,
+) -> dict:
+    """计算 2x200=400 配对实验（组 A 原版分句 vs 组 B 最小因果字词）总体、切片、分语种与自主意义单元合并指标。"""
+    a_by_id = {r["sample_id"]: r for r in answer_rows}
+    details: dict[str, dict] = {}
+    pairs_by_arm: dict[str, list[tuple[dict, dict]]] = {"A_clause": [], "B_word": []}
+
+    for prow in prompt_rows:
+        sid = prow["sample_id"]
+        arm = str(prow.get("arm") or ("A_clause" if sid.endswith("__A") else "B_word"))
+        arow = a_by_id.get(sid)
+        if arow is None:
+            continue
+        parsed = inspect_causal_think_format(raw_text = arow.get("answer_text") or "")
+        n_in = int(prow.get("n_input_segs") or len(prow.get("causal_segments") or []))
+        n_th = len(parsed["parsed_segments"])
+        consolidated = bool(parsed["has_format"] and n_in > 0 and 2 <= n_th <= 0.5 * n_in)
+        det = {
+            **parsed,
+            "think_tokens": _exact_think_token_count(arow = arow, parsed = parsed),
+            "n_input_segs": n_in,
+            "n_think_segs": n_th,
+            "compression_ratio": round(number = n_in / max(1, n_th), ndigits = 2) if n_in > 0 else 0.0,
+            "consolidated": consolidated,
+            "near_loop_exemptions": int(arow.get("near_loop_exemptions") or 0),
+        }
+        if prow["task_group"] == "5A" and prow.get("q"):
+            det["verdict_5a"] = makesense_ts.judge(
+                q = prow["q"],
+                lang = str(prow["lang"]),
+                hypothesis = parsed["answer_body"],
+                tau = makesense_ts.BOUNDARY_TOLERANCE,
+            )
+        elif prow["task_group"] == "5B":
+            det["eval_5b"] = evaluate_5b_coverage(prompt_row = prow, parsed = parsed)
+        details[sid] = det
+        pairs_by_arm.setdefault(arm, []).append((prow, arow))
+
+    slices = {
+        "overall": lambda p: True,
+        "5A": lambda p: p["task_group"] == "5A",
+        "5A_pause_clause": lambda p: p["task_group"] == "5A" and p.get("split_mode") == "pause_clause",
+        "5A_arbitrary_word": lambda p: p["task_group"] == "5A" and p.get("split_mode") == "arbitrary_word",
+        "5B": lambda p: p["task_group"] == "5B",
+        "5B_multilingual": lambda p: p["task_group"] == "5B" and p.get("source_dir") != "HuggingFaceFV__finevideo",
+        "5B_finevideo": lambda p: p["task_group"] == "5B" and p.get("source_dir") == "HuggingFaceFV__finevideo",
+    }
+
+    arms_out: dict[str, dict] = {}
+    for arm_name in ("A_clause", "B_word"):
+        arm_pairs = pairs_by_arm.get(arm_name, [])
+        arm_slices = {
+            sname: _summarize_ab_arm_slice(pairs = [(p, a) for p, a in arm_pairs if pred(p)], details = details)
+            for sname, pred in slices.items()
+        }
+        by_lang = {}
+        for lang in selfplay.ALIGNER_LANGS_10:
+            sub = [(p, a) for p, a in arm_pairs if p["lang"] == lang]
+            if sub:
+                by_lang[lang] = _summarize_ab_arm_slice(pairs = sub, details = details)
+        arms_out[arm_name] = {**arm_slices, "by_lang": by_lang}
+
+    h_by_id = _index_hydrogen_reviews(hydrogen_rows = hydrogen_rows)
+    hydrogen_summary = {}
+    if h_by_id:
+        for arm_name in ("A_clause", "B_word"):
+            verdicts = Counter()
+            tags_counter = Counter()
+            for prow, _ in pairs_by_arm.get(arm_name, []):
+                hr = h_by_id.get(prow["sample_id"])
+                if hr is None:
+                    continue
+                v = str(hr.get("verdict") or ("pass" if hr.get("pass") is True else ("fail" if hr.get("pass") is False else "unknown")))
+                verdicts[v] += 1
+                for tg in (hr.get("tags") or []):
+                    tags_counter[str(tg)] += 1
+            hydrogen_summary[arm_name] = {
+                "reviewed": sum(verdicts.values()),
+                "verdicts": dict(verdicts),
+                "tags": dict(tags_counter.most_common()),
+            }
+
+    return {
+        "total_prompts": len(prompt_rows),
+        "total_answers": len(answer_rows),
+        "arms": arms_out,
+        "hydrogen": hydrogen_summary,
+        "_details": details,
+        "_hydrogen_by_id": h_by_id,
+    }
+
+
+def render_ab_400_html_dashboard(
+    metrics: dict,
+    prompt_rows: list[dict],
+    answer_rows: list[dict],
+    out_html: Path,
+) -> Path:
+    """生成 2x200=400 配对实验交互式单文件 HTML 看板（200 张配对卡，同卡对照 Arm A 与 Arm B 完整输入与输出）。"""
+    p_by_id = {r["sample_id"]: r for r in prompt_rows}
+    a_by_id = {r["sample_id"]: r for r in answer_rows}
+    details = metrics.get("_details", {})
+    h_by_id = metrics.get("_hydrogen_by_id", {})
+
+    base_order: list[str] = []
+    seen_base: set[str] = set()
+    for prow in prompt_rows:
+        bid = str(prow.get("base_id") or prow["sample_id"].rsplit("__", 1)[0])
+        if bid not in seen_base:
+            seen_base.add(bid)
+            base_order.append(bid)
+
+    def render_arm_pane(prow: dict | None, arow: dict | None, arm_label: str) -> tuple[str, bool, bool, bool]:
+        if prow is None:
+            return f'<div class="arm-pane">缺失 {html.escape(arm_label)}</div>', False, False, False
+        sid = prow["sample_id"]
+        det = details.get(sid, {})
+        hr = h_by_id.get(sid)
+        lang = str(prow["lang"])
+        sys_txt = str(prow.get("teacher_system") or "")
+        usr_txt = "\n".join(str(p.get("text") or "") for p in (prow.get("teacher_content") or []))
+        pref_txt = THINK_SEED_PREFIXES.get(lang, THINK_SEED_PREFIXES["en"])
+
+        anom = False
+        mini_badges: list[str] = []
+        if det:
+            if not det.get("think_closed"):
+                anom = True
+                mini_badges.append('<span class="badge bad">未闭合</span>')
+            if not det.get("monotonic"):
+                anom = True
+                mini_badges.append('<span class="badge warn">未单调</span>')
+            if det.get("answer_leak_hit"):
+                anom = True
+                mini_badges.append('<span class="badge bad">旧穿帮(答)</span>')
+            if det.get("strict_answer_break_hit"):
+                anom = True
+                mini_badges.append('<span class="badge bad">严苛破功(答)</span>')
+            elif det.get("strict_think_break_hit"):
+                mini_badges.append('<span class="badge warn">严苛破功(思)</span>')
+            if prow["task_group"] == "5A" and det.get("verdict_5a"):
+                oc = det["verdict_5a"]["outcome"]
+                if oc != "ok":
+                    anom = True
+                mini_badges.append(f'<span class="badge ts-{oc}">5A: {oc}</span>')
+            elif prow["task_group"] == "5B" and det.get("eval_5b"):
+                cov = det["eval_5b"]["covered"]
+                if not cov:
+                    anom = True
+                mini_badges.append(f'<span class="badge {"ts-ok" if cov else "ts-miss"}">5B: {"覆盖" if cov else "不足"}</span>')
+            ex = int(det.get("near_loop_exemptions") or 0)
+            if ex > 0:
+                mini_badges.append(f'<span class="badge pref">4-gram豁免×{ex}</span>')
+            n_in = int(det.get("n_input_segs") or 0)
+            n_th = int(det.get("n_think_segs") or 0)
+            ratio = det.get("compression_ratio", 0.0)
+            mini_badges.append(f'<span class="badge">{n_in}→{n_th}行 ({ratio}x)</span>')
+
+        h_html = ""
+        if hr is not None:
+            hv = str(hr.get("verdict") or hr.get("pass") or "")
+            hc = str(hr.get("comment") or hr.get("reason") or hr.get("summary") or "")
+            h_html = f'<div class="h-box"><strong>Hydrogen 审查：</strong>{html.escape(hv)} — {html.escape(hc)}</div>'
+
+        out_html_part = '<div class="sub-label">（尚未生成输出）</div>'
+        if arow is not None:
+            think_html = _highlight_strict_breaks(text = det.get("think_body") or "")
+            ans_html = _highlight_strict_breaks(text = det.get("answer_body") or "")
+            out_html_part = (
+                f'<div class="sub-label">&lt;think&gt; 推理（{det.get("think_tokens", 0)} tok / 共 {arow.get("gen_tokens", 0)} tok · {html.escape(str(arow.get("status")))}）：</div>'
+                f'<pre class="think-pre">{think_html}</pre>'
+                f'<div class="sub-label">最终回答：</div>'
+                f'<pre class="ans-pre">{ans_html}</pre>'
+            )
+
+        pane = (
+            f'<div class="arm-pane">'
+            f'<div class="box-title">{html.escape(arm_label)} {" ".join(mini_badges)}</div>'
+            f'{h_html}'
+            f'<div class="sub-label">System Prompt：</div>'
+            f'<pre class="prompt-pre">{html.escape(sys_txt)}</pre>'
+            f'<div class="sub-label">User Input：</div>'
+            f'<pre class="prompt-pre">{html.escape(usr_txt)}</pre>'
+            f'<div class="sub-label">Seed &lt;think&gt; Prefix：</div>'
+            f'<pre class="prefix-pre">{html.escape(pref_txt)}</pre>'
+            f'{out_html_part}'
+            f'</div>'
+        )
+        return pane, anom, bool(det.get("consolidated")), bool(int(det.get("near_loop_exemptions") or 0) > 0)
+
+    cards: list[str] = []
+    for bid in base_order:
+        pa = p_by_id.get(f"{bid}__A")
+        pb = p_by_id.get(f"{bid}__B")
+        ref = pa or pb
+        grp = ref["task_group"]
+        mod = ref["modality"]
+        lang = str(ref["lang"])
+        split_mode = str(ref.get("split_mode") or "")
+        aa = a_by_id.get(f"{bid}__A")
+        ab = a_by_id.get(f"{bid}__B")
+
+        pane_a, anom_a, _, ex_a = render_arm_pane(prow = pa, arow = aa, arm_label = "Arm A：原版分句")
+        pane_b, anom_b, cons_b, ex_b = render_arm_pane(prow = pb, arow = ab, arm_label = "Arm B：逐字/词最小 0.1s 因果")
+        tl_html = _t86_timeline_html(row = ref)
+        target_label = "5A 目标逐字窗口" if grp == "5A" else f"5B 完整句包络 [{ref['t_a']:.1f}s, {ref['t_b']:.1f})"
+        target_text = ref["window_text"] if grp == "5A" else ref["envelope_text"]
+
+        badges = [
+            f'<span class="badge grp">{html.escape(grp)}</span>',
+            f'<span class="badge mod">{html.escape(mod)}</span>',
+            f'<span class="badge lang">{html.escape(lang)}</span>',
+            f'<span class="badge dur">{float(ref["duration_s"]):.1f}s</span>',
+        ]
+        if split_mode:
+            badges.append(f'<span class="badge pref">{html.escape(split_mode)}</span>')
+        cards.append(
+            f'<div class="card" data-group="{grp}" data-modality="{mod}" data-split="{html.escape(split_mode)}" '
+            f'data-anomaly="{"1" if (anom_a or anom_b) else "0"}" '
+            f'data-consolidated="{"1" if cons_b else "0"}" '
+            f'data-exempt="{"1" if (ex_a or ex_b) else "0"}">'
+            f'<div class="card-head"><strong>{html.escape(bid)}</strong> {" ".join(badges)}</div>'
+            f'{tl_html}'
+            f'<div class="meta-line">来源：{html.escape(str(ref.get("source")))} / {html.escape(str(ref.get("clip_id") or ref.get("v2b_sample_id") or ""))} · origin_shift={ref.get("origin_shift_s", 0.0)}s</div>'
+            f'<div class="q-text">提问：{html.escape(ref["question"])}</div>'
+            f'<div class="ref-target"><strong>{html.escape(target_label)}：</strong>{html.escape(target_text)}</div>'
+            f'<div class="ab-grid">{pane_a}{pane_b}</div>'
+            f'</div>'
+        )
+
+    arms = metrics.get("arms", {})
+    arm_a = arms.get("A_clause", {})
+    arm_b = arms.get("B_word", {})
+    oa = arm_a.get("overall", {})
+    ob = arm_b.get("overall", {})
+
+    def slice_rows_html() -> str:
+        slice_defs = (
+            ("overall", "总计 (200 对)"),
+            ("5A", "5A 全部 (140 对)"),
+            ("5A_pause_clause", "5A 停顿切点 (70 对)"),
+            ("5A_arbitrary_word", "5A 任意词切点 (70 对)"),
+            ("5B", "5B 全部 (60 对)"),
+            ("5B_multilingual", "5B 多语种 1.5–5min (36 对)"),
+            ("5B_finevideo", "5B FineVideo 3–8min (24 对)"),
+        )
+        rows = []
+        for skey, slabel in slice_defs:
+            for aname, adata in (("Arm A (分句)", arm_a.get(skey, {})), ("Arm B (逐词)", arm_b.get(skey, {}))):
+                if not adata or not adata.get("total"):
+                    continue
+                cons = adata.get("meaning_unit_consolidation") or {}
+                tt = adata.get("think_tokens") or {}
+                rows.append(
+                    f"<tr>"
+                    f"<td><strong>{html.escape(slabel)}</strong> · {aname}</td>"
+                    f"<td>{adata.get('total', 0)}</td>"
+                    f"<td>{_fmt_pct(adata.get('think_close_rate'))}</td>"
+                    f"<td>{_fmt_pct(adata.get('format_rate'))}</td>"
+                    f"<td>{_fmt_pct(adata.get('monotonic_rate'))}</td>"
+                    f"<td>{_fmt_pct(adata.get('answer_leak_rate'))} / {_fmt_pct(adata.get('think_leak_rate'))}</td>"
+                    f"<td>{_fmt_pct(adata.get('strict_answer_break_rate'))} / {_fmt_pct(adata.get('strict_think_break_rate'))}</td>"
+                    f"<td>{_fmt_pct((adata.get('loops') or {}).get('rate'))} ({adata.get('near_loop_exemptions_items', 0)}/{adata.get('near_loop_exemptions_total', 0)})</td>"
+                    f"<td>{_fmt_pct((adata.get('5A_makesense_ts') or {}).get('ok_rate'))}</td>"
+                    f"<td>{_fmt_pct((adata.get('5B_envelope_coverage') or {}).get('coverage_rate'))}</td>"
+                    f"<td>{tt.get('median', 0)} / {tt.get('p90', 0)} / {tt.get('max', 0)}</td>"
+                    f"<td>{cons.get('input_segs_median', 0)}→{cons.get('think_segs_median', 0)} ({cons.get('compression_ratio_median', 0)}x · {_fmt_pct(cons.get('consolidated_rate'))})</td>"
+                    f"</tr>"
+                )
+        return "".join(rows)
+
+    def lang_rows_html() -> str:
+        rows = []
+        for lang in selfplay.ALIGNER_LANGS_10:
+            for aname, ldata in (("A", (arm_a.get("by_lang") or {}).get(lang, {})), ("B", (arm_b.get("by_lang") or {}).get(lang, {}))):
+                if not ldata or not ldata.get("total"):
+                    continue
+                cons = ldata.get("meaning_unit_consolidation") or {}
+                rows.append(
+                    f"<tr>"
+                    f"<td><strong>{html.escape(lang)}</strong> · Arm {aname}</td>"
+                    f"<td>{ldata.get('total', 0)}</td>"
+                    f"<td>{_fmt_pct(ldata.get('format_rate'))}</td>"
+                    f"<td>{_fmt_pct(ldata.get('monotonic_rate'))}</td>"
+                    f"<td>{_fmt_pct(ldata.get('strict_answer_break_rate'))} / {_fmt_pct(ldata.get('strict_think_break_rate'))}</td>"
+                    f"<td>{_fmt_pct((ldata.get('5A_makesense_ts') or {}).get('ok_rate'))}</td>"
+                    f"<td>{_fmt_pct((ldata.get('5B_envelope_coverage') or {}).get('coverage_rate'))}</td>"
+                    f"<td>{cons.get('input_segs_median', 0)}→{cons.get('think_segs_median', 0)} ({_fmt_pct(cons.get('consolidated_rate'))})</td>"
+                    f"</tr>"
+                )
+        return "".join(rows)
+
+    h_sum = metrics.get("hydrogen") or {}
+    h_panel_html = ""
+    if h_sum:
+        h_rows = "".join(
+            f"<tr><td>{aname}</td><td>{hdata.get('reviewed', 0)}</td>"
+            f"<td>{html.escape(json.dumps(obj = hdata.get('verdicts', {}), ensure_ascii = False))}</td>"
+            f"<td>{html.escape(json.dumps(obj = hdata.get('tags', {}), ensure_ascii = False))}</td></tr>"
+            for aname, hdata in h_sum.items()
+        )
+        h_panel_html = (
+            '<div class="panel"><div class="panel-title">Hydrogen 全量 400 条语义审查汇总</div>'
+            '<table><thead><tr><th>实验组</th><th>已审条数</th><th>结论分布</th><th>高频标签</th></tr></thead>'
+            f'<tbody>{h_rows}</tbody></table></div>'
+        )
+
+    ca = oa.get("meaning_unit_consolidation") or {}
+    cb = ob.get("meaning_unit_consolidation") or {}
+    page = f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>T86d V2 (what_you_heard) 2×200=400 配对实验看板</title>
+<style>
+body {{ font-family: system-ui, -apple-system, sans-serif; margin: 24px; background: #f8fafc; color: #0f172a; }}
+h1 {{ margin: 0 0 8px; font-size: 22px; }}
+.subtitle {{ color: #475569; font-size: 13px; margin-bottom: 18px; }}
+.kpi-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 18px; }}
+.kpi {{ background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 14px; }}
+.kpi-title {{ font-size: 12px; color: #64748b; margin-bottom: 4px; }}
+.kpi-val {{ font-size: 20px; font-weight: 700; color: #0f172a; }}
+.kpi-sub {{ font-size: 12px; color: #475569; margin-top: 4px; }}
+.panel {{ background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 14px; margin-bottom: 16px; overflow-x: auto; }}
+.panel-title {{ font-size: 14px; font-weight: 700; margin-bottom: 10px; }}
+table {{ width: 100%; border-collapse: collapse; font-size: 12px; }}
+th, td {{ border-bottom: 1px solid #e2e8f0; padding: 6px 8px; text-align: left; white-space: nowrap; }}
+.filters {{ margin: 14px 0; display: flex; gap: 8px; flex-wrap: wrap; }}
+button {{ padding: 6px 12px; border-radius: 6px; border: 1px solid #cbd5e1; background: #fff; cursor: pointer; font-size: 13px; }}
+button.active {{ background: #0f172a; color: #fff; border-color: #0f172a; }}
+.card {{ background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 14px; margin-bottom: 14px; }}
+.card-head {{ display: flex; align-items: center; gap: 6px; margin-bottom: 8px; flex-wrap: wrap; }}
+.ab-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 12px; margin-top: 10px; }}
+.arm-pane {{ border: 1px solid #cbd5e1; background: #f8fafc; border-radius: 8px; padding: 10px; min-width: 0; }}
+.box-title {{ font-size: 13px; font-weight: 700; color: #1e3a8a; margin-bottom: 6px; display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }}
+.sub-label {{ font-size: 12px; color: #475569; margin: 6px 0 2px; }}
+pre {{ white-space: pre-wrap; word-break: break-word; font-size: 12px; margin: 0; max-height: 240px; overflow-y: auto; background: #fff; padding: 8px; border-radius: 6px; border: 1px solid #e2e8f0; }}
+.prompt-pre {{ max-height: 180px; }}
+.prefix-pre {{ max-height: 90px; background: #f1f5f9; }}
+.think-pre {{ border-color: #bfdbfe; }}
+.badge {{ font-size: 11px; padding: 2px 7px; border-radius: 999px; background: #e2e8f0; color: #334155; }}
+.badge.grp {{ background: #dbeafe; color: #1e40af; }}
+.badge.mod {{ background: #e0e7ff; color: #3730a3; }}
+.badge.lang {{ background: #dcfce7; color: #166534; }}
+.badge.pref {{ background: #fef3c7; color: #92400e; }}
+.badge.ts-ok {{ background: #dcfce7; color: #166534; }}
+.badge.ts-leak, .badge.warn {{ background: #fef3c7; color: #92400e; }}
+.badge.ts-miss, .badge.bad {{ background: #fee2e2; color: #991b1b; }}
+.tl-wrap {{ margin-bottom: 6px; }}
+.tl-label {{ font-size: 12px; color: #475569; margin-bottom: 3px; }}
+.tl-bar {{ position: relative; height: 9px; background: #e2e8f0; border-radius: 999px; overflow: hidden; }}
+.tl-env {{ position: absolute; top: 0; bottom: 0; background: #93c5fd; }}
+.tl-win {{ position: absolute; top: 0; bottom: 0; background: #1d4ed8; }}
+.meta-line {{ font-size: 12px; color: #64748b; margin-bottom: 4px; }}
+.q-text {{ font-size: 14px; font-weight: 600; margin-bottom: 6px; }}
+.ref-target {{ font-size: 12px; padding: 6px; background: #eff6ff; border-left: 3px solid #2563eb; border-radius: 4px; }}
+.h-box {{ font-size: 12px; padding: 6px; margin-bottom: 6px; background: #fefce8; border: 1px solid #fde047; border-radius: 6px; }}
+mark.leak-mark {{ background: #fecaca; color: #991b1b; font-weight: 700; padding: 1px 4px; border-radius: 4px; border: 1px solid #ef4444; }}
+</style>
+</head>
+<body>
+<h1>T86d V2 (what_you_heard) 2×200=400 配对实验看板</h1>
+<div class="subtitle">200 道零重合底层题（5A 140 道含停顿切点/任意词切点各 70，5B 60 道含 1.5–5min 多语种 36 与 3–8min FineVideo 24）× Arm A（原版分句）与 Arm B（逐字/逐词最小 0.1s 因果时间轴）。</div>
+
+<div class="kpi-grid">
+  <div class="kpi"><div class="kpi-title">5A makesense_ts（Arm A vs Arm B）</div><div class="kpi-val">{_fmt_pct((oa.get('5A_makesense_ts') or {}).get('ok_rate'))} vs {_fmt_pct((ob.get('5A_makesense_ts') or {}).get('ok_rate'))}</div><div class="kpi-sub">停顿切点 {_fmt_pct(((arm_a.get('5A_pause_clause') or {}).get('5A_makesense_ts') or {}).get('ok_rate'))} vs {_fmt_pct(((arm_b.get('5A_pause_clause') or {}).get('5A_makesense_ts') or {}).get('ok_rate'))} · 任意词 {_fmt_pct(((arm_a.get('5A_arbitrary_word') or {}).get('5A_makesense_ts') or {}).get('ok_rate'))} vs {_fmt_pct(((arm_b.get('5A_arbitrary_word') or {}).get('5A_makesense_ts') or {}).get('ok_rate'))}</div></div>
+  <div class="kpi"><div class="kpi-title">5B 跨边界覆盖率（Arm A vs Arm B）</div><div class="kpi-val">{_fmt_pct((oa.get('5B_envelope_coverage') or {}).get('coverage_rate'))} vs {_fmt_pct((ob.get('5B_envelope_coverage') or {}).get('coverage_rate'))}</div><div class="kpi-sub">闭合 {_fmt_pct(oa.get('think_close_rate'))} / {_fmt_pct(ob.get('think_close_rate'))} · 单调 {_fmt_pct(oa.get('monotonic_rate'))} / {_fmt_pct(ob.get('monotonic_rate'))}</div></div>
+  <div class="kpi"><div class="kpi-title">严苛破功率 回答/思考（Arm A vs Arm B）</div><div class="kpi-val">{_fmt_pct(oa.get('strict_answer_break_rate'))}/{_fmt_pct(oa.get('strict_think_break_rate'))} vs {_fmt_pct(ob.get('strict_answer_break_rate'))}/{_fmt_pct(ob.get('strict_think_break_rate'))}</div><div class="kpi-sub">旧口径 回答: {_fmt_pct(oa.get('answer_leak_rate'))} vs {_fmt_pct(ob.get('answer_leak_rate'))}</div></div>
+  <div class="kpi"><div class="kpi-title">4-gram 单调时间表豁免（条数 / 次数）</div><div class="kpi-val">{oa.get('near_loop_exemptions_items', 0)}/{oa.get('near_loop_exemptions_total', 0)} vs {ob.get('near_loop_exemptions_items', 0)}/{ob.get('near_loop_exemptions_total', 0)}</div><div class="kpi-sub">最终循环率：Arm A {_fmt_pct((oa.get('loops') or {}).get('rate'))} · Arm B {_fmt_pct((ob.get('loops') or {}).get('rate'))}</div></div>
+  <div class="kpi"><div class="kpi-title">组 B &lt;think&gt; 自主意义单元合并度</div><div class="kpi-val">{cb.get('input_segs_median', 0)}→{cb.get('think_segs_median', 0)} ({cb.get('compression_ratio_median', 0)}x)</div><div class="kpi-sub">合并率（n_think ≤ 0.5·n_in）：Arm B {_fmt_pct(cb.get('consolidated_rate'))} vs Arm A {_fmt_pct(ca.get('consolidated_rate'))}</div></div>
+</div>
+
+{h_panel_html}
+
+<div class="panel">
+  <div class="panel-title">分项与切窗方式对比（Arm A 原版分句 vs Arm B 逐字/词最小 0.1s 因果时间轴）</div>
+  <table>
+    <thead><tr><th>切片 · 实验组</th><th>条数</th><th>闭合</th><th>0.1s 格式</th><th>单调</th><th>旧穿帮(答/思)</th><th>严苛破功(答/思)</th><th>循环 (豁免条/次)</th><th>5A makesense_ts</th><th>5B 覆盖</th><th>&lt;think&gt; tok (中位/P90/最大)</th><th>行数变化 (中位/合并率)</th></tr></thead>
+    <tbody>{slice_rows_html()}</tbody>
+  </table>
+</div>
+
+<div class="panel">
+  <div class="panel-title">10 语种明细对比</div>
+  <table>
+    <thead><tr><th>语种 · 实验组</th><th>条数</th><th>0.1s 格式</th><th>单调</th><th>严苛破功(答/思)</th><th>5A makesense_ts</th><th>5B 覆盖</th><th>行数变化 (中位/合并率)</th></tr></thead>
+    <tbody>{lang_rows_html()}</tbody>
+  </table>
+</div>
+
+<div class="filters">
+  <button class="active" onclick="applyAbFilter('all', this)">全部 ({len(base_order)})</button>
+  <button onclick="applyAbFilter('5A', this)">5A</button>
+  <button onclick="applyAbFilter('pause_clause', this)">5A 停顿切点</button>
+  <button onclick="applyAbFilter('arbitrary_word', this)">5A 任意词切点</button>
+  <button onclick="applyAbFilter('5B', this)">5B</button>
+  <button onclick="applyAbFilter('audio', this)">纯音频 audio</button>
+  <button onclick="applyAbFilter('av', this)">有声视频 av</button>
+  <button onclick="applyAbFilter('anomaly', this)">异常或未命中</button>
+  <button onclick="applyAbFilter('consolidated', this)">组 B 自主合并</button>
+  <button onclick="applyAbFilter('exempt', this)">触发 4-gram 豁免</button>
+</div>
+<div id="cards">{"".join(cards)}</div>
+<script>
+function applyAbFilter(kind, btn) {{
+  document.querySelectorAll('.filters button').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  document.querySelectorAll('.card').forEach(c => {{
+    let show = false;
+    if (kind === 'all') show = true;
+    else if (kind === '5A' || kind === '5B') show = (c.dataset.group === kind);
+    else if (kind === 'pause_clause' || kind === 'arbitrary_word') show = (c.dataset.split === kind);
+    else if (kind === 'audio' || kind === 'av') show = (c.dataset.modality === kind);
+    else if (kind === 'anomaly') show = (c.dataset.anomaly === '1');
+    else if (kind === 'consolidated') show = (c.dataset.consolidated === '1');
+    else if (kind === 'exempt') show = (c.dataset.exempt === '1');
+    c.style.display = show ? 'block' : 'none';
+  }});
+}}
+</script>
+</body>
+</html>"""
+
+    out_html = Path(out_html)
+    out_html.parent.mkdir(parents = True, exist_ok = True)
+    tmp = out_html.with_name(out_html.name + ".tmp")
+    tmp.write_text(data = page, encoding = "utf-8")
+    tmp.replace(target = out_html)
+    return out_html
+
+
+def _cmd_report_paired(args: argparse.Namespace) -> dict:
+    prompt_rows = read_jsonl(path = args.prompts)
+    answer_rows = read_jsonl(path = args.answers) if args.answers and args.answers.exists() else []
+    hydrogen_rows = read_jsonl(path = args.hydrogen_reviews) if args.hydrogen_reviews and args.hydrogen_reviews.exists() else []
+
+    metrics = compute_ab_400_metrics(
+        prompt_rows = prompt_rows,
+        answer_rows = answer_rows,
+        hydrogen_rows = hydrogen_rows,
+    )
+    render_ab_400_html_dashboard(
+        metrics = metrics,
+        prompt_rows = prompt_rows,
+        answer_rows = answer_rows,
+        out_html = args.out_html,
+    )
+    public_metrics = {k: v for k, v in metrics.items() if not k.startswith("_")}
+    if args.out_json is not None:
+        args.out_json.parent.mkdir(parents = True, exist_ok = True)
+        mm_media.write_json(path = args.out_json, data = public_metrics)
+    print(json.dumps(obj = public_metrics, ensure_ascii = False, indent = 2))
+    return public_metrics
+
+
 def parse_args(argv: list | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description = __doc__, formatter_class = argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest = "command", required = True)
@@ -2349,6 +3542,19 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
     p_prep.add_argument("--model-dir", default = prepare_pools.DEFAULT_MODEL_DIR, type = Path)
     p_prep.add_argument("--seed", default = SEED_T86, type = int)
 
+    p_prep400 = sub.add_parser(name = "prepare-400", help = "CPU 高速零重合抽取 200 道底层题（140 5A + 60 5B）")
+    p_prep400.add_argument("--out-root", required = True, type = Path)
+    p_prep400.add_argument("--v2b-manifest", default = prepare_pools.DEFAULT_V2B_MANIFEST, type = Path)
+    p_prep400.add_argument("--v2b-shard-dir", default = prepare_pools.DEFAULT_V2B_SHARD_DIR, type = Path)
+    p_prep400.add_argument("--video-base", default = prepare_pools.DEFAULT_VIDEO_BASE, type = Path)
+    p_prep400.add_argument("--t72-makesense", default = prepare_pools.DEFAULT_T72_MAKESENSE, type = Path)
+    p_prep400.add_argument("--t81-110", default = prepare_pools.DEFAULT_T81_110, type = Path)
+    p_prep400.add_argument("--t81-55", default = prepare_pools.DEFAULT_T81_55, type = Path)
+    p_prep400.add_argument("--t82-pools", default = DEFAULT_T82_POOLS, type = Path)
+    p_prep400.add_argument("--t86-pools", default = DEFAULT_T86_POOLS, type = Path)
+    p_prep400.add_argument("--workers", default = 8, type = int)
+    p_prep400.add_argument("--seed", default = SEED_T86_400, type = int)
+
     p_align = sub.add_parser(name = "make-align-jobs", help = "生成含 >300s 子窗的打轴任务清单")
     p_align.add_argument("--pools", required = True, type = Path)
     p_align.add_argument("--out-jobs", required = True, type = Path)
@@ -2360,10 +3566,18 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
     p_build.add_argument("--seed", default = SEED_T86, type = int)
     p_build.add_argument("--teacher-prompt-style", default = "what_you_heard", choices = TEACHER_PROMPT_STYLES)
 
+    p_build_ab = sub.add_parser(name = "build-paired-prompts", help = "构造 2x200=400 Arm A（分句）vs Arm B（最小因果字词）配对教师提示")
+    p_build_ab.add_argument("--pools", required = True, type = Path)
+    p_build_ab.add_argument("--aligned", required = True, type = Path)
+    p_build_ab.add_argument("--out-prompts", required = True, type = Path)
+    p_build_ab.add_argument("--seed", default = SEED_T86_400, type = int)
+    p_build_ab.add_argument("--teacher-prompt-style", default = "what_you_heard", choices = TEACHER_PROMPT_STYLES)
+
     p_samp = sub.add_parser(name = "sample", help = "运行特权教师或学生 #80 回答采样")
     p_samp.add_argument("--prompts", required = True, type = Path)
     p_samp.add_argument("--out-jsonl", required = True, type = Path)
     p_samp.add_argument("--role", required = True, choices = ("teacher", "student"))
+    p_samp.add_argument("--ab-paired", action = "store_true", help = "仅按 prompts 中的 teacher 配置单次并发采样全部配对条目")
     p_samp.add_argument("--model-dir", default = prepare_pools.DEFAULT_MODEL_DIR, type = Path)
     p_samp.add_argument("--language-model", default = None, type = Path)
     p_samp.add_argument("--projector", default = None, type = Path)
@@ -2393,6 +3607,13 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
     p_rep.add_argument("--out-html", required = True, type = Path)
     p_rep.add_argument("--out-json", default = None, type = Path)
 
+    p_rep_ab = sub.add_parser(name = "report-paired", help = "生成 2x200=400 配对实验汇总指标与交互式 HTML 看板")
+    p_rep_ab.add_argument("--prompts", required = True, type = Path)
+    p_rep_ab.add_argument("--answers", required = True, type = Path)
+    p_rep_ab.add_argument("--hydrogen-reviews", default = None, type = Path)
+    p_rep_ab.add_argument("--out-html", required = True, type = Path)
+    p_rep_ab.add_argument("--out-json", default = None, type = Path)
+
     return parser.parse_args(args = argv)
 
 
@@ -2400,14 +3621,20 @@ def main(argv: list | None = None) -> int:
     args = parse_args(argv = argv)
     if args.command == "prepare":
         _cmd_prepare(args = args)
+    elif args.command == "prepare-400":
+        _cmd_prepare_400(args = args)
     elif args.command == "make-align-jobs":
         _cmd_make_align_jobs(args = args)
     elif args.command == "build-prompts":
         _cmd_build_prompts(args = args)
+    elif args.command == "build-paired-prompts":
+        _cmd_build_paired_prompts(args = args)
     elif args.command == "sample":
         _cmd_sample(args = args)
     elif args.command == "report":
         _cmd_report(args = args)
+    elif args.command == "report-paired":
+        _cmd_report_paired(args = args)
     return 0
 
 

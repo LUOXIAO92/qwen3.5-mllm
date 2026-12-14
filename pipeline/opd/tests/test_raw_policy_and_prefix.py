@@ -65,10 +65,21 @@ class RawPolicyAndPrefixTest(unittest.TestCase):
         resolved = rollout.resolve_rollout_sampling(args = args)
         self.assertEqual(resolved, vllm_generate.RAW_POLICY_SAMPLING)
 
-        # 验证 10 种语言均可解析前缀
+        # 验证 10 种语言均可解析 1. [0.0, 前缀，并用真实 Qwen3_5Tokenizer 校验严格 BPE 前缀等价性
         for lang in ("zh", "en", "ja", "ko", "de", "fr", "ru", "pt", "es", "it"):
             p = rollout.resolve_think_prefix(item = {"lang": lang, "thinking": True, "seed_think_prefix": True})
-            self.assertTrue(p.endswith("\n1. ["), f"{lang}: {p!r}")
+            self.assertTrue(p.endswith("\n1. [0.0, "), f"{lang}: {p!r}")
+        model_dir = Path("/home/luoxiao/workspace/qwen3.5-asr/qwen3.5-2b-mllm")
+        if model_dir.exists():
+            from transformers import AutoTokenizer
+
+            tok = AutoTokenizer.from_pretrained(pretrained_model_name_or_path = str(model_dir), trust_remote_code = True)
+            for lang in ("zh", "en", "ja", "ko", "de", "fr", "ru", "pt", "es", "it"):
+                p = rollout.resolve_think_prefix(item = {"lang": lang, "thinking": True, "seed_think_prefix": True})
+                pref_ids = tok.encode(text = "<|im_start|>assistant\n<think>\n" + p, add_special_tokens = False)
+                for tail in ("3.7): hello", "0.2): world", "12.4): test"):
+                    full_ids = tok.encode(text = "<|im_start|>assistant\n<think>\n" + p + tail, add_special_tokens = False)
+                    self.assertEqual(full_ids[: len(pref_ids)], pref_ids, msg = f"BPE split mismatch for {lang} + {tail}")
         self.assertEqual(rollout.resolve_think_prefix(item = {"lang": "zh", "thinking": True, "seed_think_prefix": False}), "")
         self.assertEqual(rollout.resolve_think_prefix(item = {"lang": "zh", "thinking": False, "seed_think_prefix": True}), "")
 
@@ -508,6 +519,178 @@ class RawPolicyAndPrefixTest(unittest.TestCase):
                 content = [av_fallback],
             )
             self.assertGreater(total_len_fb, 20)
+
+    def test_build_paired_prompts_and_report_paired_with_hydrogen(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pools_path = root / "pools_200.jsonl"
+            aligned_path = root / "aligned_200.jsonl"
+            prompts_path = root / "prompts_400.jsonl"
+            answers_path = root / "answers_400.jsonl"
+            hydrogen_path = root / "hydrogen_reviews.jsonl"
+            html_path = root / "ab400.html"
+            json_path = root / "ab400_metrics.json"
+
+            pools_rows = [
+                {
+                    "sample_id": "t86p-5a-000",
+                    "task_group": "5A",
+                    "modality": "audio",
+                    "lang": "en",
+                    "duration_s": 14.0,
+                    "num_samples": 14 * 16000,
+                    "origin_shift_s": 0.0,
+                    "source": "v2b",
+                    "split_mode": "arbitrary_word",
+                    "question_style": "verbatim_explicit",
+                    "source_transcript": "First alpha bravo charlie delta. Second echo foxtrot golf hotel india.",
+                },
+                {
+                    "sample_id": "t86p-5b-000",
+                    "task_group": "5B",
+                    "modality": "av",
+                    "lang": "zh",
+                    "duration_s": 135.0,
+                    "num_samples": 135 * 16000,
+                    "origin_shift_s": 0.0,
+                    "source": "MultiVENT2.0",
+                    "source_dir": "hltcoe__MultiVENT2.0",
+                    "clip_id": "clip-5b-0",
+                    "source_transcript": "第一句介绍海岸风力发电机的选址原则。第二句跨过第一分钟说明海上桩基的防腐涂层工艺。第三句进一步补充维护船只的调度周期。",
+                },
+            ]
+            aligned_rows = [
+                {
+                    "sample_id": "t86p-5a-000",
+                    "lang": "en",
+                    "tokens": [
+                        {"word": "First", "start": 0.3, "end": 0.8},
+                        {"word": "alpha", "start": 0.9, "end": 1.4},
+                        {"word": "bravo", "start": 1.5, "end": 2.0},
+                        {"word": "charlie", "start": 2.1, "end": 2.7},
+                        {"word": "delta", "start": 2.8, "end": 3.4},
+                        {"word": "Second", "start": 5.0, "end": 5.6},
+                        {"word": "echo", "start": 5.7, "end": 6.3},
+                        {"word": "foxtrot", "start": 6.4, "end": 7.1},
+                        {"word": "golf", "start": 7.2, "end": 7.9},
+                        {"word": "hotel", "start": 8.0, "end": 8.8},
+                        {"word": "india", "start": 8.9, "end": 9.7},
+                    ],
+                },
+                {
+                    "sample_id": "t86p-5b-000",
+                    "lang": "zh",
+                    "tokens": (
+                        [{"word": ch, "start": 2.0 + i * 2.5, "end": 3.5 + i * 2.5} for i, ch in enumerate("第一句介绍海岸风力发电机的选址原则")]
+                        + [{"word": ch, "start": 52.0 + i * 2.2, "end": 53.5 + i * 2.2} for i, ch in enumerate("第二句跨过第一分钟说明海上桩基的防腐涂层工艺")]
+                        + [{"word": ch, "start": 105.0 + i * 1.8, "end": 106.2 + i * 1.8} for i, ch in enumerate("第三句进一步补充维护船只的调度周期")]
+                    ),
+                },
+            ]
+            for p, rows in ((pools_path, pools_rows), (aligned_path, aligned_rows)):
+                p.write_text(data = "\n".join(json.dumps(obj = r, ensure_ascii = False) for r in rows) + "\n", encoding = "utf-8")
+
+            summary = causal_qc._cmd_build_paired_prompts(args = SimpleNamespace(
+                pools = pools_path,
+                aligned = aligned_path,
+                out_prompts = prompts_path,
+                seed = 202602,
+                teacher_prompt_style = "what_you_heard",
+            ))
+            self.assertEqual(summary["total"], 4)
+            self.assertEqual(summary["A_clause"], 2)
+            self.assertEqual(summary["B_word"], 2)
+
+            prompts = causal_qc.read_jsonl(path = prompts_path)
+            by_id = {r["sample_id"]: r for r in prompts}
+            pa_5a, pb_5a = by_id["t86p-5a-000__A"], by_id["t86p-5a-000__B"]
+            self.assertEqual(pa_5a["question"], pb_5a["question"])
+            self.assertEqual(pa_5a["tx"], pb_5a["tx"])
+            self.assertEqual(pa_5a["ty"], pb_5a["ty"])
+            self.assertEqual(pa_5a["window_text"], pb_5a["window_text"])
+            self.assertEqual(pa_5a["teacher_system"], pb_5a["teacher_system"])
+            self.assertGreater(pb_5a["n_input_segs"], pa_5a["n_input_segs"])
+
+            pa_5b, pb_5b = by_id["t86p-5b-000__A"], by_id["t86p-5b-000__B"]
+            self.assertGreater(pb_5b["n_input_segs"], pa_5b["n_input_segs"])
+
+            # 组 B 在 5B 中自主将 50+ 个字合并成 3 条意义单元（满足 2 <= n_think <= 0.5 * n_in）
+            answers = [
+                {
+                    "sample_id": "t86p-5a-000__A",
+                    "base_id": "t86p-5a-000",
+                    "arm": "A_clause",
+                    "answer_text": f"<think>\n1. [0.0, 4.2): First alpha bravo charlie delta.\n2. [4.2, 14.0): Second echo foxtrot golf hotel india.\n</think>\n\n{pa_5a['window_text']}",
+                    "assistant_token_ids": [1] * 28 + [248069] + [2] * 6,
+                    "gen_tokens": 35,
+                    "status": "clean",
+                    "near_loop_exemptions": 0,
+                },
+                {
+                    "sample_id": "t86p-5a-000__B",
+                    "base_id": "t86p-5a-000",
+                    "arm": "B_word",
+                    "answer_text": f"<think>\n1. [0.0, 3.5): First alpha bravo charlie delta.\n2. [5.0, 9.8): Second echo foxtrot golf hotel india.\n</think>\n\n{pb_5a['window_text']}",
+                    "assistant_token_ids": [1] * 30 + [248069] + [2] * 6,
+                    "gen_tokens": 37,
+                    "status": "clean",
+                    "near_loop_exemptions": 1,
+                },
+                {
+                    "sample_id": "t86p-5b-000__A",
+                    "base_id": "t86p-5b-000",
+                    "arm": "A_clause",
+                    "answer_text": (
+                        f"<think>\n1. [0.0, 48.0): 海岸风电选址。\n"
+                        f"2. [48.0, 102.0): 海上桩基防腐，涵盖 [{pa_5b['t_a']:.1f}, {pa_5b['t_b']:.1f})。\n"
+                        f"3. [102.0, 135.0): 维护船只调度。\n</think>\n\n"
+                        f"该段落说明了海岸风力发电机的选址原则、海上桩基防腐工艺与维护船只的调度周期。"
+                    ),
+                    "assistant_token_ids": [1] * 45 + [248069] + [2] * 20,
+                    "gen_tokens": 66,
+                    "status": "clean",
+                    "near_loop_exemptions": 0,
+                },
+                {
+                    "sample_id": "t86p-5b-000__B",
+                    "base_id": "t86p-5b-000",
+                    "arm": "B_word",
+                    "answer_text": (
+                        f"<think>\n1. [0.0, 46.0): 海岸风电选址。\n"
+                        f"2. [52.0, 100.0): 海上桩基防腐，涵盖 [{pb_5b['t_a']:.1f}, {pb_5b['t_b']:.1f})。\n"
+                        f"3. [105.0, 135.0): 维护船只调度。\n</think>\n\n"
+                        f"该段落说明了海岸风力发电机的选址原则、海上桩基防腐工艺与维护船只的调度周期。"
+                    ),
+                    "assistant_token_ids": [1] * 46 + [248069] + [2] * 20,
+                    "gen_tokens": 67,
+                    "status": "clean",
+                    "near_loop_exemptions": 2,
+                },
+            ]
+            hydrogen_rows = [
+                {"sample_id": "t86p-5a-000__B", "verdict": "pass", "tags": ["consolidated"], "comment": "自主把逐词时间轴合并成语义短句"},
+            ]
+            answers_path.write_text(data = "\n".join(json.dumps(obj = r, ensure_ascii = False) for r in answers) + "\n", encoding = "utf-8")
+            hydrogen_path.write_text(data = "\n".join(json.dumps(obj = r, ensure_ascii = False) for r in hydrogen_rows) + "\n", encoding = "utf-8")
+
+            pub = causal_qc._cmd_report_paired(args = SimpleNamespace(
+                prompts = prompts_path,
+                answers = answers_path,
+                hydrogen_reviews = hydrogen_path,
+                out_html = html_path,
+                out_json = json_path,
+            ))
+            b_all = pub["arms"]["B_word"]["overall"]
+            self.assertEqual(b_all["near_loop_exemptions_items"], 2)
+            self.assertEqual(b_all["near_loop_exemptions_total"], 3)
+            self.assertGreaterEqual(b_all["meaning_unit_consolidation"]["consolidated_count"], 1)
+            self.assertEqual(b_all["think_tokens"]["max"], 46)
+            self.assertEqual(pub["hydrogen"]["B_word"]["reviewed"], 1)
+            rendered = html_path.read_text(encoding = "utf-8")
+            self.assertIn("Hydrogen 全量 400 条语义审查汇总", rendered)
+            self.assertIn("Arm B：逐字/词最小 0.1s 因果", rendered)
+            self.assertIn("自主把逐词时间轴合并成语义短句", rendered)
+            self.assertNotIn("不是", rendered)
 
 
 if __name__ == "__main__":

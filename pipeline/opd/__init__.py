@@ -15,14 +15,14 @@ TEACHER_MODALITIES = ("text", "image", "video")
 SAMPLING_RATE = 16000
 
 THINK_SEED_PREFIXES = {
-    "zh": "让我先按时间顺序分段听清内容：\n1. [",
-    "en": "Let me listen chronologically segment by segment first:\n1. [",
-    "ja": "まず時系列に沿って区間ごとに内容を聞き取ってみよう：\n1. [",
-    "ko": "먼저 시간 순서대로 구간별 내용을 들어보겠습니다:\n1. [",
-    "de": "Lass mich zuerst chronologisch Abschnitt für Abschnitt anhören:\n1. [",
-    "fr": "Écoutons d'abord chronologiquement segment par segment :\n1. [",
-    "ru": "Сначала прослушаю содержание по порядку, отрезок за отрезком:\n1. [",
-    "pt": "Vou ouvir primeiro em ordem cronológica, segmento por segmento:\n1. [",
-    "es": "Primero voy a escuchar cronológicamente segmento por segmento:\n1. [",
-    "it": "Ascoltiamo prima in ordine cronologico segmento per segmento:\n1. [",
+    "zh": "让我先按时间顺序分段听清内容：\n1. [0.0, ",
+    "en": "Let me listen chronologically segment by segment first:\n1. [0.0, ",
+    "ja": "まず時系列に沿って区間ごとに内容を聞き取ってみよう：\n1. [0.0, ",
+    "ko": "먼저 시간 순서대로 구간별 내용을 들어보겠습니다:\n1. [0.0, ",
+    "de": "Lass mich zuerst chronologisch Abschnitt für Abschnitt anhören:\n1. [0.0, ",
+    "fr": "Écoutons d'abord chronologiquement segment par segment :\n1. [0.0, ",
+    "ru": "Сначала прослушаю содержание по порядку, отрезок за отрезком:\n1. [0.0, ",
+    "pt": "Vou ouvir primeiro em ordem cronológica, segmento por segmento:\n1. [0.0, ",
+    "es": "Primero voy a escuchar cronológicamente segmento por segmento:\n1. [0.0, ",
+    "it": "Ascoltiamo prima in ordine cronologico segmento per segmento:\n1. [0.0, ",
 }

@@ -159,17 +159,16 @@ def run(job_dir: Path, log) -> None:
 
         if job.get("loop_near_wait") is None:
             raise RuntimeError("job.json 没有 loop_near_wait（近似循环判出后再等的 token 数 N，由用户确定）")
+        tokenizer = llm.get_tokenizer()
+
+        def decode(ids):
+            return tokenizer.decode(ids)
+
         llm_side = None
-        decode = None
         if job.get("llm_repeat"):
             from pipeline.eval.llm_repeat import WorkerSide
 
             llm_side = WorkerSide(llm_dir = job_dir / "llm", start = int(job["llm_repeat"]["start"]), every = int(job["llm_repeat"]["every"]))
-            tokenizer = llm.get_tokenizer()
-
-            def decode(ids):
-                return tokenizer.decode(ids)
-
             log(f"LLM 重复判定：生成到 {llm_side.start} 个 token 起，每多 {llm_side.every} 个 token 判定一次（宿主机转发）")
         generator = LoopStopEngine(
             engine = llm.llm_engine,
@@ -210,6 +209,8 @@ def run(job_dir: Path, log) -> None:
             extra["loop_onset"] = int(output.loop_onset)
             if output.loop_armed_at is not None:
                 extra["loop_armed_at"] = int(output.loop_armed_at)
+        if getattr(output, "near_loop_exemptions", 0):
+            extra["near_loop_exemptions"] = int(output.near_loop_exemptions)
         if getattr(output, "llm_checks", None):
             extra["llm_checks"] = output.llm_checks
         if request.get("logprobs") is not None:

@@ -34,7 +34,14 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from pipeline.replay.degeneration import NEAR_LOOP_THRESHOLD, local_repeat, loop_onset
+from pipeline.replay.degeneration import (
+    NEAR_LOOP_THRESHOLD,
+    is_monotonic_timestamp_schedule,
+    local_repeat,
+    loop_onset,
+)
+
+NEAR_EXEMPT_TAIL_TOKENS = 600
 
 
 def near_onset_of(rates, repeated):
@@ -114,6 +121,8 @@ class LoopStopEngine:
         self.checks = 0
         self.check_seconds = 0.0
         self.loops = {"exact": 0, "near": 0, "llm": 0}
+        self.near_exemptions = {}
+        self.near_exemptions_total = 0
         if llm is not None and decode is None:
             raise ValueError("启用 LLM 重复判定时必须给出 decode")
         self.llm = llm
@@ -132,6 +141,7 @@ class LoopStopEngine:
         self.tokens[request_id] = []
         self.judges[request_id] = LoopJudge(near_wait = self.near_wait)
         self.next_check[request_id] = self.every
+        self.near_exemptions[request_id] = 0
         if self.llm is not None:
             self.llm_next[request_id] = self.llm.start
             self.llm_checks[request_id] = []
@@ -146,6 +156,13 @@ class LoopStopEngine:
     def judge(self, request_id: str, ids: list) -> tuple:
         start = time.perf_counter()
         kind, onset = self.judges[request_id].check(ids = ids)
+        if kind == "near" and self.decode is not None:
+            tail_text = self.decode(ids[-NEAR_EXEMPT_TAIL_TOKENS:])
+            if is_monotonic_timestamp_schedule(text = tail_text):
+                self.judges[request_id].armed_at = None
+                self.near_exemptions[request_id] = self.near_exemptions.get(request_id, 0) + 1
+                self.near_exemptions_total += 1
+                kind, onset = None, None
         self.checks += 1
         self.check_seconds += time.perf_counter() - start
         if kind is not None:
@@ -174,6 +191,7 @@ class LoopStopEngine:
             loop_kind = kind,
             loop_onset = onset,
             loop_armed_at = armed,
+            near_loop_exemptions = int(self.near_exemptions.get(output.request_id, 0)),
             llm_checks = self.llm_checks.get(output.request_id),
         )
 
@@ -268,5 +286,6 @@ class LoopStopEngine:
             "check_seconds": round(number = self.check_seconds, ndigits = 2),
             "loops_exact": self.loops["exact"],
             "loops_near": self.loops["near"],
+            "near_loop_exemptions": self.near_exemptions_total,
             **({"llm": {"start": self.llm.start, "every": self.llm.every, "stopped": self.loops["llm"], **self.llm_totals}} if self.llm is not None else {}),
         }

@@ -182,6 +182,63 @@ class CausalTimestampsTest(unittest.TestCase):
         self.assertTrue(env_res["envelope_text"][0].isupper())
         self.assertTrue(env_res["envelope_text"].endswith("."))
 
+    def test_minimal_causal_units_and_5a_arbitrary_word(self):
+        # 相邻词 0.1s 桶不重叠时各自独立成行（即使 gap == 0.000s 也不合并），有停顿时保留时间跳变
+        raw_text = "Alpha bravo charlie, delta echo foxtrot."
+        toks = [
+            {"word": "Alpha", "start": 0.10, "end": 0.30},
+            {"word": "bravo", "start": 0.28, "end": 0.55},   # 碰撞重叠 (0.28 落在 0.2 桶 < 0.3) -> 与 Alpha 合并成 [0.1, 0.6)
+            {"word": "charlie", "start": 0.64, "end": 0.90}, # 与 0.6 不重叠 (hat_s=0.6 == hat_e=0.6) -> 独立 [0.6, 1.0)
+            {"word": "delta", "start": 1.00, "end": 1.25},   # gap=0.10s, hat_s=1.0 == 1.0 -> 独立 [1.0, 1.3)
+            {"word": "echo", "start": 3.00, "end": 3.20},    # 长停顿跳变 -> [3.0, 3.3)
+            {"word": "foxtrot", "start": 4.20, "end": 4.30}, # 长停顿跳变 -> [4.2, 4.4)
+        ]
+        re = causal_timestamps.reattach_punctuation(tokens = toks, raw_text = raw_text, lang = "en")
+        mapped = causal_timestamps.map_words_to_causal_buckets(tokens = re, num_samples = 6 * 16000)
+        units = causal_timestamps.build_minimal_causal_units(
+            mapped_tokens = mapped,
+            total_dur = 6.0,
+            raw_text = raw_text,
+            lang = "en",
+        )
+        self.assertEqual(len(units), 5)
+        self.assertEqual(units[0]["t0"], 0.0)
+        self.assertEqual(units[0]["t1"], 0.6)
+        self.assertEqual(units[0]["text"], "Alpha bravo")
+        self.assertEqual(units[1]["text"], "charlie,")
+        self.assertEqual(units[3]["t0"], 3.0)
+        self.assertEqual(units[4]["t0"], 4.2)
+        self.assertGreater(units[4]["t0"], units[3]["t1"])
+
+        # 5A arbitrary_word 模式：能在无停顿连续语流内部选出任意词窗口（至少一端不落子句边界）且通过 makesense_ts
+        long_raw = (
+            "First alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo. "
+            "Second lima mike november oscar papa quebec romeo sierra tango uniform victor."
+        )
+        words = [w.strip(".") for w in long_raw.split()]
+        cont_toks = []
+        for idx, w in enumerate(words):
+            pause = 0.4 if idx >= 12 else 0.0
+            s = round(number = 0.2 + idx * 0.50 + pause, ndigits = 3)
+            e = round(number = s + 0.44, ndigits = 3)
+            cont_toks.append({"word": w, "start": s, "end": e})
+        res_arb = causal_timestamps.build_5a_clauses_and_window(
+            tokens = cont_toks,
+            total_dur = 14.0,
+            lang = "en",
+            num_samples = 14 * 16000,
+            raw_text = long_raw,
+            key = "unit-5a-arb",
+            split_mode = "arbitrary_word",
+        )
+        self.assertEqual(res_arb["split_mode_used"], "arbitrary_word")
+        self.assertEqual(res_arb["verdict_selfcheck"]["outcome"], "ok")
+        self.assertTrue(2.5 <= (res_arb["ty"] - res_arb["tx"]) <= 18.0)
+        clause_starts = {seg["first"] for seg in res_arb["segments"]}
+        clause_ends = {seg["last"] for seg in res_arb["segments"]}
+        self.assertTrue(res_arb["first"] not in clause_starts or res_arb["last"] not in clause_ends)
+        self.assertIn("1. [", res_arb["minimal_table_text"])
+
     def test_subwindow_chunking_offset_and_long_bisect(self):
         entries = [
             {"start": f"00:{i // 2:02d}:{(i % 2) * 30:02d}.000", "end": f"00:{(i + 1) // 2:02d}:{((i + 1) % 2) * 30:02d}.000", "text": f"Sentence number {i} ends cleanly."}
