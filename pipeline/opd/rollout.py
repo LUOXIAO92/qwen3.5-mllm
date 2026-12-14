@@ -22,6 +22,7 @@ import numpy as np
 import torch
 
 from pipeline.eval import mm_bench, mm_local, mm_media, mm_vllm
+from pipeline.eval.vllm_generate import RAW_POLICY_SAMPLING
 from pipeline.eval.vllm_host import stop_ids_of
 from pipeline.opd import STUDENT_MODALITIES
 from pipeline.opd.dpo import build_dpo_labels, pair_mask_prefixes, sequence_log_probs, validate_fork_pair
@@ -148,6 +149,57 @@ def rollout_mm_limits(items: list) -> dict:
     return limits
 
 
+THINK_SEED_PREFIXES = {
+    "zh": "让我先按时间顺序分段听清内容：\n1. [",
+    "en": "Let me listen chronologically segment by segment first:\n1. [",
+    "ja": "まず時系列に沿って区間ごとに内容を聞き取ってみよう：\n1. [",
+    "ko": "먼저 시간 순서대로 구간별 내용을 들어보겠습니다:\n1. [",
+    "de": "Lass mich zuerst chronologisch Abschnitt für Abschnitt anhören:\n1. [",
+    "fr": "Écoutons d'abord chronologiquement segment par segment :\n1. [",
+    "ru": "Сначала прослушаю содержание по порядку, отрезок за отрезком:\n1. [",
+    "pt": "Vou ouvir primeiro em ordem cronológica, segmento por segmento:\n1. [",
+    "es": "Primero voy a escuchar cronológicamente segmento por segmento:\n1. [",
+    "it": "Ascoltiamo prima in ordine cronologico segmento per segmento:\n1. [",
+}
+
+
+def resolve_think_prefix(item: dict) -> str:
+    """当样本处于 think 模式且开启 seed_think_prefix（或显式给出 think_prefix）时，返回对应语种首行引导前缀。"""
+    if not bool(item.get("thinking", False)):
+        return ""
+    explicit = item.get("think_prefix")
+    if explicit:
+        return str(explicit)
+    if bool(item.get("seed_think_prefix", False)):
+        lang = str(item.get("lang") or "en")
+        return THINK_SEED_PREFIXES.get(lang, THINK_SEED_PREFIXES["en"])
+    return ""
+
+
+def build_seed_prefixes(items: list, prompter: mm_local.Prompter) -> dict[str, list[int]]:
+    """在 CPU 上为开启引导前缀的思考样本编码 prefix token ID（保留在助手序列开头，训练时不标 IGNORE_INDEX）。"""
+    prefixes: dict[str, list[int]] = {}
+    for item in items:
+        text = resolve_think_prefix(item = item)
+        prefixes[item["sample_id"]] = prompter.ids(text = text) if text else []
+    return prefixes
+
+
+def resolve_rollout_sampling(args: argparse.Namespace) -> dict:
+    """解析采样参数；开启 --raw-policy-sampling 时自动补全原始策略分布设置（含 top_k = -1）。"""
+    keys = ("temperature", "top_p", "top_k", "min_p", "presence_penalty", "repetition_penalty")
+    if getattr(args, "raw_policy_sampling", False):
+        resolved = {}
+        for k in keys:
+            val = getattr(args, k, None)
+            resolved[k] = RAW_POLICY_SAMPLING[k] if val is None else val
+        return resolved
+    missing = [f"--{k.replace('_', '-')}" for k in keys if getattr(args, k, None) is None]
+    if missing:
+        raise SystemExit(f"未开启 --raw-policy-sampling 时必须显式传入：{'、'.join(missing)}")
+    return {k: getattr(args, k) for k in keys}
+
+
 class RolloutStateMachine:
     """纯 CPU 状态机：管理初始采样与多轮三路重采样，生成干净轨迹与救活 DPO 对。"""
 
@@ -164,6 +216,7 @@ class RolloutStateMachine:
         top_p: float | None = None,
         nothink_temperature: float | None = None,
         nothink_top_p: float | None = None,
+        seed_prefixes: dict | None = None,
     ):
         self.items = {item["sample_id"]: item for item in items}
         self.order = [item["sample_id"] for item in items]
@@ -177,13 +230,17 @@ class RolloutStateMachine:
         self.top_p = top_p
         self.nothink_temperature = nothink_temperature
         self.nothink_top_p = nothink_top_p
+        self.seed_prefixes = {
+            sid: [int(t) for t in ((seed_prefixes or {}).get(sid) or [])]
+            for sid in self.order
+        }
 
         self.attempt = {sid: 0 for sid in self.order}
         self.pending = {
             sid: {
-                "prefix_ids": [],
+                "prefix_ids": list(self.seed_prefixes[sid]),
                 "seed": self._seed_for(sample_id = sid, attempt = 0),
-                "max_tokens": self.max_tokens,
+                "max_tokens": max(1, self.max_tokens - len(self.seed_prefixes[sid])),
             }
             for sid in self.order
         }
@@ -234,6 +291,8 @@ class RolloutStateMachine:
         for sample_id, state in self.pending.items():
             row = results_by_sample_id[sample_id]
             prefix_ids = state["prefix_ids"]
+            seed_ids = self.seed_prefixes[sample_id]
+            seed_len = len(seed_ids)
             cont_ids = [int(token) for token in (row.get("token_ids") or [])]
             full_ids = prefix_ids + cont_ids
             reason = row.get("finish_reason")
@@ -242,6 +301,7 @@ class RolloutStateMachine:
                 self.clean[sample_id] = {
                     "sample_id": sample_id,
                     "gen_ids": full_ids,
+                    "seed_prefix_len": seed_len,
                     "attempts": self.attempt[sample_id] + 1,
                     "rescued_from_loop": sample_id in self.active_neg,
                 }
@@ -280,6 +340,9 @@ class RolloutStateMachine:
                     llm_checks = adjusted_checks,
                     rollback_tokens = self.rollback_tokens,
                 )
+                if classified["path"] == "A" and classified["t_fork"] < seed_len:
+                    classified["t_fork"] = seed_len
+                    classified["prefix_ids"] = list(seed_ids)
                 prev_neg = self.active_neg.get(sample_id)
                 # 若本次从已有分叉继续重采但新切点不晚于旧分叉，保留旧分叉前缀确保共享前缀不变量成立
                 if prefix_ids and classified["path"] == "A" and prev_neg is not None and prev_neg["path"] == "A":
@@ -296,11 +359,11 @@ class RolloutStateMachine:
                     self.dropped[sample_id] = f"max_resamples:{loop_kind}"
                     continue
                 self.attempt[sample_id] += 1
-                new_prefix = classified["prefix_ids"]
+                new_prefix = classified["prefix_ids"] if classified["path"] == "A" else list(seed_ids)
                 remaining = self.max_tokens - len(new_prefix)
                 if remaining <= 0:
-                    new_prefix = []
-                    remaining = self.max_tokens
+                    new_prefix = list(seed_ids)
+                    remaining = max(1, self.max_tokens - seed_len)
                     self.active_neg[sample_id]["path"] = "B"
                     self.active_neg[sample_id]["t_fork"] = 0
                 next_pending[sample_id] = {
@@ -310,15 +373,15 @@ class RolloutStateMachine:
                 }
                 continue
 
-            # finish_reason == "length" 或其他非 stop 状态：在允许重采次数内从头再试，不构造循环负例
+            # finish_reason == "length" 或其他非 stop 状态：在允许重采次数内从头（含引导前缀）再试，不构造循环负例
             if self.attempt[sample_id] >= self.max_resamples:
                 self.dropped[sample_id] = f"max_resamples:{reason}"
                 continue
             self.attempt[sample_id] += 1
             next_pending[sample_id] = {
-                "prefix_ids": [],
+                "prefix_ids": list(seed_ids),
                 "seed": self._seed_for(sample_id = sample_id, attempt = self.attempt[sample_id]),
-                "max_tokens": self.max_tokens,
+                "max_tokens": max(1, self.max_tokens - seed_len),
             }
         self.pending = next_pending
 
@@ -521,6 +584,7 @@ def save_rollout_outputs(
                 "shard": shard,
                 "offset": offset,
                 "length": length,
+                "seed_prefix_len": entry.get("seed_prefix_len", 0),
                 "attempts": entry["attempts"],
                 "rescued_from_loop": entry["rescued_from_loop"],
             })
@@ -600,8 +664,13 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
         type = int,
         help = "单条生成上限",
     )
-    parser.add_argument("--temperature", required = True, type = float)
-    parser.add_argument("--top-p", required = True, type = float)
+    parser.add_argument(
+        "--raw-policy-sampling",
+        action = "store_true",
+        help = "使用原始策略分布采样（T=1.0, top_p=1.0, top_k=-1, min_p=0.0, presence_penalty=0.0, repetition_penalty=1.0）",
+    )
+    parser.add_argument("--temperature", default = None, type = float)
+    parser.add_argument("--top-p", default = None, type = float)
     parser.add_argument(
         "--nothink-temperature",
         type = float,
@@ -614,10 +683,10 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
         default = None,
         help = "非思考样本（thinking == False）使用的 top_p，未给时沿用 --top-p",
     )
-    parser.add_argument("--top-k", required = True, type = int)
-    parser.add_argument("--min-p", required = True, type = float)
-    parser.add_argument("--presence-penalty", required = True, type = float)
-    parser.add_argument("--repetition-penalty", required = True, type = float)
+    parser.add_argument("--top-k", default = None, type = int)
+    parser.add_argument("--min-p", default = None, type = float)
+    parser.add_argument("--presence-penalty", default = None, type = float)
+    parser.add_argument("--repetition-penalty", default = None, type = float)
     parser.add_argument(
         "--max-resamples",
         type = int,
@@ -676,8 +745,10 @@ def run_rollout(args: argparse.Namespace, log = print) -> dict:
     if not items:
         raise SystemExit("rollout 输入清单为空。")
     items_by_id = {item["sample_id"]: item for item in items}
+    sampling = resolve_rollout_sampling(args = args)
     prompter = mm_local.Prompter(model_dir = args.model_dir)
     base_prompts = build_base_prompts(items = items, prompter = prompter)
+    seed_prefixes = build_seed_prefixes(items = items, prompter = prompter)
 
     state_machine = RolloutStateMachine(
         items = items,
@@ -687,10 +758,11 @@ def run_rollout(args: argparse.Namespace, log = print) -> dict:
         rollback_tokens = args.rollback_tokens,
         seed_base = args.seed_base,
         seed_step = args.seed_step,
-        temperature = args.temperature,
-        top_p = args.top_p,
+        temperature = sampling["temperature"],
+        top_p = sampling["top_p"],
         nothink_temperature = args.nothink_temperature,
         nothink_top_p = args.nothink_top_p,
+        seed_prefixes = seed_prefixes,
     )
 
     if args.dry_run:
@@ -760,12 +832,12 @@ def run_rollout(args: argparse.Namespace, log = print) -> dict:
                 "return_prompt_ids": False,
                 "loop_check_every": args.loop_check_every,
                 "loop_near_wait": args.loop_near_wait,
-                "temperature": args.temperature,
-                "top_p": args.top_p,
-                "top_k": args.top_k,
-                "min_p": args.min_p,
-                "presence_penalty": args.presence_penalty,
-                "repetition_penalty": args.repetition_penalty,
+                "temperature": sampling["temperature"],
+                "top_p": sampling["top_p"],
+                "top_k": sampling["top_k"],
+                "min_p": sampling["min_p"],
+                "presence_penalty": sampling["presence_penalty"],
+                "repetition_penalty": sampling["repetition_penalty"],
             }
             if args.llm_repeat_detection:
                 settings["llm_repeat"] = {"start": args.llm_start, "every": args.llm_every}

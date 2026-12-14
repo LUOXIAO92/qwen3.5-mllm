@@ -17,6 +17,7 @@ import sys
 from pathlib import Path
 
 from pipeline.eval import mm_local, mm_media, mm_vllm
+from pipeline.eval.vllm_generate import RAW_POLICY_SAMPLING
 from pipeline.eval.vllm_host import stop_ids_of
 from pipeline.opd import selfplay
 from pipeline.opd.store import read_jsonl, write_jsonl
@@ -104,6 +105,11 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
     parser.add_argument("--llm-model", default = None, help = "外部重复判定模型名称")
     parser.add_argument("--llm-reasoning-effort", default = None, help = "外部重复判定可选推理强度")
     parser.add_argument("--llm-prompt-version", type = int, default = None)
+    parser.add_argument(
+        "--raw-policy-sampling",
+        action = "store_true",
+        help = "覆盖模型卡采样参数，改用原始策略分布（T=1.0, top_p=1.0, top_k=-1, min_p=0.0, presence_penalty=0.0, repetition_penalty=1.0）",
+    )
     parser.add_argument("--dry-run", action = "store_true", help = "仅在 CPU 上验证 500 条双模式请求展开与采样配置")
     return parser.parse_args(args = argv)
 
@@ -163,7 +169,12 @@ def run_sample_answers(args: argparse.Namespace) -> dict:
     answer_rows = []
     try:
         for group_name, items in groups.items():
-            preset = selfplay.ANSWER_SAMPLING[group_name]
+            base_preset = selfplay.ANSWER_SAMPLING[group_name]
+            preset = (
+                {**base_preset, **RAW_POLICY_SAMPLING}
+                if getattr(args, "raw_policy_sampling", False)
+                else dict(base_preset)
+            )
             teacher_items = build_teacher_view(items = items)
             base_prompts = {
                 t_item["sample_id"]: prompter.ids(
