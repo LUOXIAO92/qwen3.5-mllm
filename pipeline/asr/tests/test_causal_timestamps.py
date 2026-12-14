@@ -97,6 +97,8 @@ class CausalTimestampsTest(unittest.TestCase):
         self.assertGreaterEqual(len(res["segments"]), 3)
         self.assertEqual(res["verdict_selfcheck"]["outcome"], "ok")
         self.assertLess(res["tx"], res["ty"])
+        self.assertGreater(res["tx"], 0.0)
+        self.assertTrue(2.5 <= (res["ty"] - res["tx"]) <= 18.0)
         self.assertIn("1. [0.0,", res["table_text"])
 
     def test_build_5b_sentences_and_cross_boundary_envelope(self):
@@ -152,6 +154,33 @@ class CausalTimestampsTest(unittest.TestCase):
         long_mapped = causal_timestamps.map_words_to_causal_buckets(tokens = long_re, num_samples = 50 * 16000)
         long_spans = causal_timestamps._split_sentences_5b(tokens = long_mapped)
         self.assertGreaterEqual(len(long_spans), 2)
+
+        # 验证 5B 外扩对齐到真正句末标点边界，不停在超长无句号段落的内部逗号切分点
+        alpha_words = ["Alpha0"] + [f"alpha{i}" for i in range(1, 14)]
+        env_raw = (
+            "Opening context ends cleanly here. "
+            + " ".join(alpha_words)
+            + ", "
+            + " ".join(f"beta{i}" for i in range(14))
+            + ". Closing sentence wraps up."
+        )
+        # 构造 4 段：0..25s（真句），26..65s（逗号前半段，39s > 28s 会触发逗号切分），66..100s（逗号后半段），101..130s（末句）
+        t_open = [{"word": w.strip(".,"), "start": 1.0 + i * 4.5, "end": 3.0 + i * 4.5} for i, w in enumerate(["Opening", "context", "ends", "cleanly", "here"])]
+        t_alpha = [{"word": w, "start": 26.0 + i * 2.5, "end": 27.5 + i * 2.5} for i, w in enumerate(alpha_words)]
+        t_beta = [{"word": f"beta{i}", "start": 66.0 + i * 2.4, "end": 67.5 + i * 2.4} for i in range(14)]
+        t_close = [{"word": w.strip("."), "start": 102.0 + i * 5.0, "end": 104.0 + i * 5.0} for i, w in enumerate(["Closing", "sentence", "wraps", "up"])]
+        env_res = causal_timestamps.build_5b_sentences_and_query(
+            tokens = t_open + t_alpha + t_beta + t_close,
+            total_dur = 130.0,
+            lang = "en",
+            num_samples = 130 * 16000,
+            raw_text = env_raw,
+            key = "unit-5b-comma-expand",
+        )
+        # 确保无论选中哪个提问窗口，envelope_text 都完整起始于大写句首且终止于句号（不从 beta0 逗号后开始）
+        self.assertFalse(env_res["envelope_text"].startswith("beta"))
+        self.assertTrue(env_res["envelope_text"][0].isupper())
+        self.assertTrue(env_res["envelope_text"].endswith("."))
 
     def test_subwindow_chunking_offset_and_long_bisect(self):
         entries = [

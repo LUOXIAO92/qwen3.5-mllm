@@ -263,6 +263,47 @@ class RawPolicyAndPrefixTest(unittest.TestCase):
             self.assertIn("T86 现状 A 下 0.1s 因果", rendered)
             self.assertNotIn("不是", rendered)
 
+    def test_transcript_quality_gate_filters_noise_and_mislabeled_langs(self):
+        # 丹麦语歌词误标 es
+        da_tx = "Hvad er det, du gør, når du ikke kan få øje på noget, men vi skal også videre til byen sammen nu. " * 4
+        self.assertIsNotNone(causal_qc.transcript_quality_problem(text = da_tx, lang = "es", duration_s = 25.0, is_5a = True))
+
+        # 法语新闻误标 es（高语速）
+        fr_tx = "A cette occasion, le président a déclaré dans son discours que les relations entre les deux pays sont très importantes pour nous. " * 8
+        self.assertIsNotNone(causal_qc.transcript_quality_problem(text = fr_tx, lang = "es", duration_s = 80.0, is_5a = False))
+
+        # 稀疏台词 / 大段 BGM
+        sparse_it = "Buongiorno a tutti, come va oggi? Bene grazie, ci vediamo domani."
+        self.assertEqual(
+            causal_qc.transcript_quality_problem(text = sparse_it, lang = "it", duration_s = 64.0, is_5a = True),
+            "low_word_density",
+        )
+
+        # Whisper 静音幻觉与乱码西里尔字符
+        zh_halluc = "欢迎收看今天的新闻节目，请不吝点赞 订阅 转发支持我们的频道。 " * 3
+        self.assertEqual(
+            causal_qc.transcript_quality_problem(text = zh_halluc, lang = "zh", duration_s = 20.0, is_5a = True),
+            "hallucination_or_abuse",
+        )
+        zh_cyr = "今天沿海地区出现大风降温天气，请注意防范 игла 出行安全。 " * 3
+        self.assertEqual(
+            causal_qc.transcript_quality_problem(text = zh_cyr, lang = "zh", duration_s = 20.0, is_5a = True),
+            "foreign_script_in_zh",
+        )
+
+        # 德语粗口刷屏
+        de_abuse = "Du Hurensohn! Ich werde dich einfach abknallen und alles zerstören hier! " * 3
+        self.assertEqual(
+            causal_qc.transcript_quality_problem(text = de_abuse, lang = "de", duration_s = 20.0, is_5a = True),
+            "hallucination_or_abuse",
+        )
+
+        # 正常高质量西语、中文均应通过
+        good_es = "En esta conferencia vamos a explicar cómo funciona el sistema de energía solar para las viviendas modernas y sus ventajas principales."
+        self.assertIsNone(causal_qc.transcript_quality_problem(text = good_es, lang = "es", duration_s = 10.0, is_5a = True))
+        good_zh = "今天下午我们一起来讨论海洋工程中关于风力发电桩基防腐涂层的具体实验方案与施工注意事项。"
+        self.assertIsNone(causal_qc.transcript_quality_problem(text = good_zh, lang = "zh", duration_s = 12.0, is_5a = True))
+
 
 if __name__ == "__main__":
     unittest.main()

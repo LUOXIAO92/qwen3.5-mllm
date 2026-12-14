@@ -108,6 +108,66 @@ _NON_SPEECH_RE = re.compile(
     pattern = r"^(?:[\W_]*|music|bgm|applause|laughter|silence|موسيقى|음악|音楽|музыка|música|musica|musique|musik|纯音乐)$",
     flags = re.IGNORECASE,
 )
+_HALLUCINATION_AND_ABUSE_RE = re.compile(
+    pattern = (
+        r"(?:请不吝点赞|点赞\s*订阅|订阅.*转发|明镜与点点|打赏支持|优优独播剧场|"
+        r"amara\.org|subtitles?\s+by|captions?\s+by|字幕制作|字幕由|謝謝觀看|谢谢观看|"
+        r"\bhurensohn\b|\babknallen\b|\barschloch\b|\bfick\s+dich\b|\bmotherfucker\b)"
+    ),
+    flags = re.IGNORECASE,
+)
+_CJK_EFFECTIVE_RE = re.compile(pattern = r"[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uac00-\ud7af]")
+_CYRILLIC_RE = re.compile(pattern = r"[\u0400-\u04ff]")
+_ARABIC_RE = re.compile(pattern = r"[\u0600-\u06ff]")
+_HANGUL_RE = re.compile(pattern = r"[\uac00-\ud7af]")
+_KANA_RE = re.compile(pattern = r"[\u3040-\u30ff]")
+_THAI_RE = re.compile(pattern = r"[\u0e00-\u0e7f]")
+_HAN_RE = re.compile(pattern = r"[\u4e00-\u9fff\u3400-\u4dbf]")
+_LATIN_WORD_RE = re.compile(pattern = r"[a-zA-ZÀ-ÿ']+")
+
+# 拉丁字母语种高频功能词表（含北欧干扰词表以拦出误标到西/法/德中的丹麦语等）
+_LATIN_STOPWORDS = {
+    "en": {
+        "the", "and", "is", "are", "was", "were", "have", "has", "that", "this", "with", "for",
+        "from", "you", "they", "which", "what", "when", "where", "about", "into", "because",
+        "would", "could", "there", "their", "been", "not", "your", "here", "will", "just",
+    },
+    "de": {
+        "der", "die", "das", "und", "ist", "sind", "war", "nicht", "ich", "wir", "sie", "ein",
+        "eine", "einen", "einem", "einer", "mit", "für", "auf", "aus", "von", "zu", "zum",
+        "zur", "als", "auch", "noch", "aber", "oder", "wenn", "dass", "nach", "über", "wird",
+        "werden", "haben", "hat", "bei", "vor", "sehr",
+    },
+    "fr": {
+        "le", "la", "les", "des", "du", "un", "une", "et", "est", "sont", "dans", "pour",
+        "avec", "sur", "pas", "plus", "qui", "que", "ce", "cette", "ces", "il", "elle",
+        "nous", "vous", "ils", "elles", "mais", "ou", "donc", "aussi", "comme", "être",
+        "avoir", "c'est", "qu'il", "aux", "très", "bien",
+    },
+    "es": {
+        "el", "los", "las", "del", "en", "y", "es", "son", "que", "un", "una", "por",
+        "para", "con", "como", "pero", "más", "sus", "este", "esta", "esto", "desde",
+        "hasta", "sobre", "entre", "también", "cuando", "donde", "porque", "todo", "todos",
+        "está", "están", "fue", "han", "hay", "muy", "sin",
+    },
+    "it": {
+        "il", "lo", "gli", "le", "di", "del", "della", "dei", "che", "è", "sono", "un",
+        "una", "per", "con", "su", "nel", "nella", "come", "ma", "più", "anche", "questo",
+        "questa", "quello", "quella", "non", "si", "ci", "da", "dal", "dalla", "essere",
+        "hanno", "abbiamo", "tutti", "molto",
+    },
+    "pt": {
+        "os", "as", "do", "da", "dos", "das", "em", "no", "na", "é", "são", "que",
+        "um", "uma", "por", "para", "com", "como", "mas", "mais", "também", "não",
+        "seu", "sua", "isso", "este", "esta", "quando", "entre", "sobre", "foi", "tem",
+        "sido", "você", "eles", "muito", "pela", "pelo",
+    },
+    "_nordic": {
+        "det", "og", "hvad", "er", "jeg", "du", "han", "hun", "vi", "ikke", "til", "af",
+        "på", "med", "som", "fra", "har", "var", "kan", "vil", "skal", "når", "hvor",
+        "efter", "eller", "men", "sig", "denne", "dette", "også", "gør", "mig", "dig",
+    },
+}
 
 
 def _format_5b_span_desc(lang: str, q_start: float, q_end: float) -> str:
@@ -160,9 +220,89 @@ def _load_t86_exclusions(
     return excl
 
 
+def transcript_quality_problem(
+    text: str,
+    lang: str,
+    duration_s: float,
+    is_5a: bool = False,
+    min_chars: int = 30,
+    min_punct: int = 1,
+    check_density: bool = True,
+) -> str | None:
+    """校验转写质量（幻觉/脏话黑名单、文字纯度、拉丁停用词误标与语速密度下限），通过返回 None。"""
+    s = str(text or "").strip()
+    if len(s) < min_chars or _NON_SPEECH_RE.match(string = s) is not None:
+        return "too_short_or_nonspeech"
+    if _HALLUCINATION_AND_ABUSE_RE.search(string = s) is not None:
+        return "hallucination_or_abuse"
+
+    # 文字纯度校验：禁止乱码与跨语系字符混入
+    if _ARABIC_RE.search(string = s) is not None or _THAI_RE.search(string = s) is not None:
+        return "foreign_script_noise"
+    if lang == "zh":
+        if _CYRILLIC_RE.search(string = s) is not None or _HANGUL_RE.search(string = s) is not None or _KANA_RE.search(string = s) is not None:
+            return "foreign_script_in_zh"
+        if len(_HAN_RE.findall(string = s)) < 12:
+            return "insufficient_zh_chars"
+    elif lang == "ja":
+        if _CYRILLIC_RE.search(string = s) is not None or _HANGUL_RE.search(string = s) is not None:
+            return "foreign_script_in_ja"
+        if len(_KANA_RE.findall(string = s)) < 3:
+            return "missing_japanese_kana"
+    elif lang == "ko":
+        if _CYRILLIC_RE.search(string = s) is not None:
+            return "foreign_script_in_ko"
+        if len(_HANGUL_RE.findall(string = s)) < 8:
+            return "insufficient_ko_hangul"
+    elif lang == "ru":
+        if len(_CYRILLIC_RE.findall(string = s)) < 12:
+            return "insufficient_ru_cyrillic"
+    elif lang in _LATIN_STOPWORDS:
+        if _CYRILLIC_RE.search(string = s) is not None or _CJK_EFFECTIVE_RE.search(string = s) is not None:
+            return "foreign_script_in_latin"
+
+    # 语速密度下限校验
+    dur = max(float(duration_s), 0.1)
+    if lang in ("zh", "ja", "ko"):
+        eff_chars = len(_CJK_EFFECTIVE_RE.findall(string = s))
+        if check_density and (eff_chars / dur) < 2.2:
+            return "low_cjk_density"
+    else:
+        word_tokens = re.findall(pattern = r"[^\W\d_]+", string = s)
+        if len(word_tokens) >= 6 and len(set(w.lower() for w in word_tokens)) < 4:
+            return "repetitive_words"
+        min_wps = 1.5 if is_5a else 1.3
+        if check_density and (len(word_tokens) / dur) < min_wps:
+            return "low_word_density"
+
+    # 拉丁字母语种停用词核验：防止法语/丹麦语等误标进 es/it/de/pt
+    if lang in _LATIN_STOPWORDS:
+        l_words = _LATIN_WORD_RE.findall(string = s.lower())
+        if len(l_words) < 6:
+            return "too_few_latin_words"
+        target_hits = sum(w in _LATIN_STOPWORDS[lang] for w in l_words)
+        target_rate = target_hits / len(l_words)
+        if target_hits < 2 or target_rate < 0.06:
+            return "low_target_stopword_rate"
+        best_other_rate = max(
+            sum(w in sw for w in l_words) / len(l_words)
+            for k, sw in _LATIN_STOPWORDS.items()
+            if k != lang
+        )
+        if target_rate <= best_other_rate * 1.1:
+            return "latin_language_mismatch"
+
+    punct_cnt = sum(1 for ch in s if ch in causal_timestamps.CLAUSE_PUNCT_CHARS)
+    if punct_cnt < min_punct:
+        return "insufficient_punctuation"
+    return None
+
+
 def _is_spoken_transcript(text: str, min_chars: int = 30, min_punct: int = 1) -> bool:
     s = str(text or "").strip()
     if len(s) < min_chars or _NON_SPEECH_RE.match(string = s) is not None:
+        return False
+    if _HALLUCINATION_AND_ABUSE_RE.search(string = s) is not None:
         return False
     words = [w for w in re.split(pattern = r"\s+", string = s) if w]
     if len(words) >= 6 and len(set(w.lower() for w in words)) < 4:
@@ -172,7 +312,7 @@ def _is_spoken_transcript(text: str, min_chars: int = 30, min_punct: int = 1) ->
 
 
 def _collect_5a_video_candidates(video_base: Path, excl: dict) -> list[dict]:
-    """收集 #75 中可用于 5A（15–90s、10 语种、有人声带标点）的视频候选。"""
+    """收集 #75 中可用于 5A（15–90s、10 语种、语种纯净且语速密度达标）的视频候选。"""
     langs10 = set(selfplay.ALIGNER_LANGS_10)
     rows = []
     for src_dir in prepare_pools.VIDEO_SOURCES:
@@ -192,7 +332,14 @@ def _collect_5a_video_candidates(video_base: Path, excl: dict) -> list[dict]:
                 if (src_dir, cid) in excl["video_keys"] or cid in excl["clip_ids"]:
                     continue
                 tx = str(row.get("transcript") or "").strip()
-                if not _is_spoken_transcript(text = tx, min_chars = 35, min_punct = 2):
+                if transcript_quality_problem(
+                    text = tx,
+                    lang = lang,
+                    duration_s = dur,
+                    is_5a = True,
+                    min_chars = 35,
+                    min_punct = 2,
+                ) is not None:
                     continue
                 vrel = row.get("video_path")
                 arel = row.get("audio_path")
@@ -212,7 +359,7 @@ def _collect_5a_video_candidates(video_base: Path, excl: dict) -> list[dict]:
 
 
 def _collect_5b_multilingual_candidates(video_base: Path, excl: dict) -> list[dict]:
-    """收集 #75 MultiVENT2.0 与 Vript_Multilingual 下 90–300s 且含 >= 6 句末标点的 10 语种候选。"""
+    """收集 #75 MultiVENT2.0 与 Vript_Multilingual 下 90–300s 且语种纯净、语速达标、含 >= 6 句末标点的候选。"""
     langs10 = set(selfplay.ALIGNER_LANGS_10)
     rows = []
     for src_dir in ("hltcoe__MultiVENT2.0", "Mutonix__Vript_Multilingual"):
@@ -233,7 +380,16 @@ def _collect_5b_multilingual_candidates(video_base: Path, excl: dict) -> list[di
                     continue
                 tx = str(row.get("transcript") or "").strip()
                 sent_end_cnt = sum(1 for ch in tx if ch in causal_timestamps.SENTENCE_END_CHARS)
-                if sent_end_cnt < 6 or not _is_spoken_transcript(text = tx, min_chars = 120, min_punct = 6):
+                if sent_end_cnt < 6:
+                    continue
+                if transcript_quality_problem(
+                    text = tx,
+                    lang = lang,
+                    duration_s = dur,
+                    is_5a = False,
+                    min_chars = 120,
+                    min_punct = 6,
+                ) is not None:
                     continue
                 vrel = row.get("video_path")
                 arel = row.get("audio_path")
@@ -254,7 +410,7 @@ def _collect_5b_multilingual_candidates(video_base: Path, excl: dict) -> list[di
 
 
 def _collect_5b_finevideo_candidates(video_base: Path, excl: dict) -> list[dict]:
-    """收集 FineVideo 下 180–480s 且原生 clips/<id>.json 含句末标点的英语候选。"""
+    """收集 FineVideo 下 180–480s 且语速达标、原生 clips/<id>.json 含句末标点的英语候选。"""
     src_dir = "HuggingFaceFV__finevideo"
     manifest = video_base / src_dir / "manifest.jsonl"
     if not manifest.exists():
@@ -287,7 +443,16 @@ def _collect_5b_finevideo_candidates(video_base: Path, excl: dict) -> list[dict]
                 continue
             punct_tx = " ".join(str(e.get("text") or "").strip() for e in tts_entries if str(e.get("text") or "").strip())
             sent_end_cnt = sum(1 for ch in punct_tx if ch in causal_timestamps.SENTENCE_END_CHARS)
-            if sent_end_cnt < 6 or not _is_spoken_transcript(text = punct_tx, min_chars = 200, min_punct = 6):
+            if sent_end_cnt < 6:
+                continue
+            if transcript_quality_problem(
+                text = punct_tx,
+                lang = "en",
+                duration_s = dur,
+                is_5a = False,
+                min_chars = 200,
+                min_punct = 6,
+            ) is not None:
                 continue
             rows.append({
                 "source_dir": src_dir,
@@ -401,11 +566,35 @@ def _cmd_prepare(args: argparse.Namespace) -> dict:
         max_dur = 30.0,
         exclusions = excl,
     )
-    # 尽量优先保留带标点转写（或至少完整句词）
+    # 过滤掉碎片、幻觉与低语速样本，优先带标点完整句
     for lang in selfplay.ALIGNER_LANGS_10:
-        punct_first = [r for r in v2b_buckets.get(lang, []) if _is_spoken_transcript(text = r.get("original") or "", min_chars = 16, min_punct = 1)]
-        if len(punct_first) >= 4:
-            v2b_buckets[lang] = punct_first
+        clean_punct = [
+            r for r in v2b_buckets.get(lang, [])
+            if transcript_quality_problem(
+                text = r.get("original") or "",
+                lang = lang,
+                duration_s = float(r.get("duration_s") or 10.0),
+                is_5a = False,
+                min_chars = 16,
+                min_punct = 1,
+            ) is None
+        ]
+        if len(clean_punct) >= 4:
+            v2b_buckets[lang] = clean_punct
+        else:
+            clean_nopunct = [
+                r for r in v2b_buckets.get(lang, [])
+                if transcript_quality_problem(
+                    text = r.get("original") or "",
+                    lang = lang,
+                    duration_s = float(r.get("duration_s") or 10.0),
+                    is_5a = False,
+                    min_chars = 16,
+                    min_punct = 0,
+                ) is None
+            ]
+            if clean_nopunct:
+                v2b_buckets[lang] = clean_nopunct
 
     v2b_5a = prepare_pools._select_and_extract_v2b(
         buckets = v2b_buckets,

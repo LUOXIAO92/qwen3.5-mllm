@@ -401,6 +401,24 @@ def _split_clauses_5a(tokens: list[dict]) -> list[tuple[int, int]]:
     return spans
 
 
+def _segment_unit_density_ok(
+    mapped: list[dict],
+    first: int,
+    last: int,
+    dur_s: float,
+    lang: str,
+) -> bool:
+    """校验窗口内语速密度是否正常，避免把长时间背景音乐或稀疏对白选作 5A 定位窗口。"""
+    if dur_s <= 0.0:
+        return False
+    sub = mapped[first : last + 1]
+    if lang in ("zh", "ja", "ko"):
+        chars = sum(len(str(t.get("word") or "").strip()) for t in sub)
+        return (chars / dur_s) >= 1.8 and chars >= 5
+    words = len(sub)
+    return (words / dur_s) >= 1.1 and words >= 4
+
+
 def build_5a_clauses_and_window(
     tokens: list[dict],
     total_dur: float,
@@ -410,7 +428,7 @@ def build_5a_clauses_and_window(
     raw_text: str = "",
     key: str = "5a",
 ) -> dict:
-    """5A：构造 0.1s 因果分句表，并在停顿边界选出兼容 makesense_ts 的 [tx, ty] 逐字窗口。"""
+    """5A：构造 0.1s 因果分句表，优先从内部停顿子区间选出 2.5–18.0s 兼容 makesense_ts 的 [tx, ty] 窗口。"""
     if not tokens:
         raise ValueError(f"{key}：词级时间戳为空")
     samples = int(num_samples) if num_samples is not None else max(1, int(round(float(total_dur) * SAMPLE_RATE)))
@@ -431,8 +449,7 @@ def build_5a_clauses_and_window(
     n_seg = len(segments)
     dur_eff = max(float(total_dur), segments[-1]["t1"])
 
-    clean_candidates = []
-    relaxed_candidates = []
+    all_ok: list[dict] = []
     for a in range(n_seg):
         for b in range(a + 1, n_seg + 1):
             is_proper = a > 0 or b < n_seg
@@ -471,10 +488,35 @@ def build_5a_clauses_and_window(
             no_inside_miss = all(first <= idx <= last for idx in sw["required"])
             left_clean = a == 0 or (float(mapped[first]["start"]) >= tx + 0.05)
             right_clean = b == n_seg or (float(mapped[last]["end"]) <= ty - 0.05)
-            in_dur = 3.0 <= win_len <= 25.0
-            in_cov = 0.25 <= cov <= 0.55
-            score_dist = abs(cov - 0.40) + (0.0 if in_dur else 1.0) + (0.0 if in_cov else 0.5)
-            item = {
+            clean_bounds = bool(no_inside_miss and left_clean and right_clean)
+            dense_ok = _segment_unit_density_ok(
+                mapped = mapped,
+                first = first,
+                last = last,
+                dur_s = win_len,
+                lang = lang,
+            )
+            in_dur = 2.5 <= win_len <= 18.0
+            in_cov = (0.15 <= cov <= 0.55) if dur_eff > 36.0 else (0.25 <= cov <= 0.55)
+            strict_internal = n_seg >= 3 and a >= 1 and b < n_seg
+            internal_start = n_seg >= 2 and a >= 1
+
+            # 优先级分级：真内部（a>=1 且 b<n_seg） > 内部起点（a>=1） > 其余（a==0 等），均要求 2.5–18.0s 与语速正常
+            if strict_internal and in_dur and clean_bounds and dense_ok and in_cov:
+                tier = 0
+            elif strict_internal and in_dur and clean_bounds and dense_ok:
+                tier = 1
+            elif internal_start and in_dur and clean_bounds and dense_ok:
+                tier = 2
+            elif internal_start and in_dur and dense_ok:
+                tier = 3
+            elif in_dur and clean_bounds and dense_ok:
+                tier = 4
+            else:
+                tier = 5
+
+            score_dist = abs(win_len - 8.5) / 10.0 + abs(cov - 0.35)
+            all_ok.append({
                 "a": a,
                 "b": b,
                 "tx": tx,
@@ -486,20 +528,11 @@ def build_5a_clauses_and_window(
                 "cand_q": cand_q,
                 "window_text": seg_text,
                 "verdict": verdict,
-                "clean_bounds": bool(no_inside_miss and left_clean and right_clean),
+                "tier": tier,
                 "score_dist": score_dist,
-            }
-            if in_dur and in_cov and item["clean_bounds"]:
-                clean_candidates.append(item)
-            else:
-                relaxed_candidates.append(item)
+            })
 
-    pool = clean_candidates
-    if not pool:
-        clean_relaxed = [c for c in relaxed_candidates if c["clean_bounds"]]
-        pool = clean_relaxed or relaxed_candidates
-    if not pool:
-        # 极端情况兜底：取第 0 段或调用 makesense_ts.pick_window
+    if not all_ok:
         a, b = (0, 1)
         tx = segments[0]["t0"]
         ty = segments[0]["t1"]
@@ -521,6 +554,8 @@ def build_5a_clauses_and_window(
             "verdict": makesense_ts.judge(q = cand_q, lang = lang, hypothesis = win_text, tau = 0.15),
         }
     else:
+        best_tier = min(c["tier"] for c in all_ok)
+        pool = [c for c in all_ok if c["tier"] == best_tier]
         pool.sort(key = lambda c: (round(c["score_dist"], 3), c["a"], c["b"]))
         top_k = pool[: min(3, len(pool))]
         picked = top_k[random.Random(x = key).randrange(len(top_k))]
@@ -581,8 +616,8 @@ def _split_long_span_without_sent_end(tokens: list[dict], first: int, last: int,
     )
 
 
-def _split_sentences_5b(tokens: list[dict]) -> list[tuple[int, int]]:
-    """5B 整句切分：按句末标点 .?!。？！ 切分，合并 < 1.5s 极短碎片，长句 > 28s 二次切分。"""
+def _split_sentences_5b_with_bounds(tokens: list[dict]) -> list[tuple[int, int, bool, bool]]:
+    """5B 整句切分：记录每段是否真正开始新句 / 结束于句末标点（区别于超长句内部逗号切分点）。"""
     n_tok = len(tokens)
     if n_tok == 0:
         return []
@@ -593,7 +628,6 @@ def _split_sentences_5b(tokens: list[dict]) -> list[tuple[int, int]]:
             raw_spans.append((seg_first, idx))
             seg_first = idx + 1
 
-    # 合并 < 1.5s 的极短句到更近邻句
     merged = list(raw_spans)
     changed = True
     while changed and len(merged) > 1:
@@ -612,14 +646,21 @@ def _split_sentences_5b(tokens: list[dict]) -> list[tuple[int, int]]:
                 changed = True
                 break
 
-    final_spans: list[tuple[int, int]] = []
+    out: list[tuple[int, int, bool, bool]] = []
     for a, b in merged:
         span_dur = float(tokens[b]["end"]) - float(tokens[a]["start"])
         if span_dur > 28.0 and not tokens[b].get("has_sentence_end"):
-            final_spans.extend(_split_long_span_without_sent_end(tokens = tokens, first = a, last = b, max_dur_s = 28.0))
+            sub_spans = _split_long_span_without_sent_end(tokens = tokens, first = a, last = b, max_dur_s = 28.0)
+            for j, (sa, sb) in enumerate(sub_spans):
+                out.append((sa, sb, j == 0, j == len(sub_spans) - 1))
         else:
-            final_spans.append((a, b))
-    return final_spans
+            out.append((a, b, True, True))
+    return out
+
+
+def _split_sentences_5b(tokens: list[dict]) -> list[tuple[int, int]]:
+    """兼容接口：返回 (first, last) 列表。"""
+    return [(a, b) for a, b, _, _ in _split_sentences_5b_with_bounds(tokens = tokens)]
 
 
 def build_5b_sentences_and_query(
@@ -631,7 +672,7 @@ def build_5b_sentences_and_query(
     raw_text: str = "",
     key: str = "5b",
 ) -> dict:
-    """5B：按句末标点切句并选出跨边界提问区间 [T_q_start, T_q_end] 与最小完整句包络 [t_a, t_b)。"""
+    """5B：按句末标点切句并选出跨边界提问区间 [T_q_start, T_q_end] 与向外对齐到真句界的包络 [t_a, t_b)。"""
     if not tokens:
         raise ValueError(f"{key}：词级时间戳为空")
     samples = int(num_samples) if num_samples is not None else max(1, int(round(float(total_dur) * SAMPLE_RATE)))
@@ -641,7 +682,8 @@ def build_5b_sentences_and_query(
         num_samples = samples,
         origin_shift_s = origin_shift_s,
     )
-    spans = _split_sentences_5b(tokens = mapped)
+    bound_spans = _split_sentences_5b_with_bounds(tokens = mapped)
+    spans = [(a, b) for a, b, _, _ in bound_spans]
     sentences = build_causal_partition(
         mapped_tokens = mapped,
         spans = spans,
@@ -649,6 +691,10 @@ def build_5b_sentences_and_query(
         raw_text = raw_text,
         lang = lang,
     )
+    for seg, (_, _, is_start, is_end) in zip(sentences, bound_spans):
+        seg["starts_new_sentence"] = bool(is_start)
+        seg["ends_sentence"] = bool(is_end)
+
     n_sent = len(sentences)
     dur_eff = float(sentences[-1]["t1"])
 
@@ -658,7 +704,19 @@ def build_5b_sentences_and_query(
         active = [i for i, seg in enumerate(sentences) if seg["t1"] > q_start + 1e-6 and seg["t0"] < q_end - 1e-6]
         if not active:
             return None
-        a, b = active[0], active[-1] + 1
+        a0, b0 = active[0], active[-1] + 1
+        a, b = a0, b0
+        # 向左外扩到真正的句首边界（starts_new_sentence == True，单侧外扩不超过 45s）
+        while a > 0 and not sentences[a]["starts_new_sentence"]:
+            if (sentences[a0]["t0"] - sentences[a - 1]["t0"]) > 45.0:
+                break
+            a -= 1
+        # 向右外扩到真正的句末标点边界（ends_sentence == True，单侧外扩不超过 45s）
+        while b < n_sent and not sentences[b - 1]["ends_sentence"]:
+            if (sentences[b]["t1"] - sentences[b0 - 1]["t1"]) > 45.0:
+                break
+            b += 1
+
         t_a = sentences[a]["t0"]
         t_b = sentences[b - 1]["t1"]
         left_cross = q_start - t_a
@@ -667,6 +725,7 @@ def build_5b_sentences_and_query(
             return None
         max_cross = max(left_cross, right_cross)
         both_cross = left_cross >= 2.0 and right_cross >= 2.0
+        true_bounds = bool(sentences[a]["starts_new_sentence"] and sentences[b - 1]["ends_sentence"])
         is_proper = a > 0 or b < n_sent
         return {
             "query_start": float(q_start),
@@ -679,6 +738,7 @@ def build_5b_sentences_and_query(
             "right_cross": round(number = right_cross, ndigits = 1),
             "max_cross": round(number = max_cross, ndigits = 1),
             "both_cross": both_cross,
+            "true_bounds": true_bounds,
             "is_proper": is_proper,
             "grid_step": grid_step,
             "num_sents": b - a,
@@ -700,23 +760,25 @@ def build_5b_sentences_and_query(
                     continue
                 candidates.append(ev)
 
-    # 优先：真子集（不囊括整段） + 30–90s + 双侧跨越 >= 2.0s + 整洁大步长（60/30/10）
-    preferred = [c for c in candidates if c["is_proper"] and c["both_cross"]]
+    # 优先：起止均落在真句界 + 真子集 + 30–90s + 双侧跨越 >= 2.0s + 整洁步长
+    preferred = [c for c in candidates if c["true_bounds"] and c["is_proper"] and c["both_cross"]]
+    if not preferred:
+        preferred = [c for c in candidates if c["true_bounds"] and c["is_proper"] and c["max_cross"] >= 2.0]
+    if not preferred:
+        preferred = [c for c in candidates if c["true_bounds"] and c["max_cross"] >= 2.0]
+    if not preferred:
+        preferred = [c for c in candidates if c["is_proper"] and c["both_cross"]]
     if not preferred:
         preferred = [c for c in candidates if c["is_proper"] and c["max_cross"] >= 2.0]
-    if not preferred:
-        preferred = [c for c in candidates if c["max_cross"] >= 2.0]
 
     if not preferred:
-        # 短段兜底（如 90s 视频切在内部 5s 网格且宽度 20–60s）
         for qs in range(5, max_sec, 5):
             for qe in range(qs + 20, min(max_sec, qs + 90) + 1, 5):
                 ev = eval_query(q_start = float(qs), q_end = float(qe), grid_step = 5)
-                if ev is not None and ev["max_cross"] >= 2.0:
+                if ev is not None and ev["true_bounds"] and ev["max_cross"] >= 2.0:
                     preferred.append(ev)
 
     if not preferred:
-        # 最后兜底：选跨中点 [30%, 70%] 处的整 5 秒区间
         qs = float(max(0, (int(dur_eff * 0.25) // 5) * 5))
         qe = float(min(max_sec, max(int(qs + 30), (int(dur_eff * 0.75) // 5) * 5)))
         if qe <= qs:
@@ -725,6 +787,7 @@ def build_5b_sentences_and_query(
     else:
         preferred.sort(
             key = lambda c: (
+                0 if c["true_bounds"] else 1,
                 0 if c["is_proper"] else 1,
                 0 if c["both_cross"] else 1,
                 -c["grid_step"],
