@@ -883,71 +883,175 @@ def _audio_num_samples(row: dict) -> int:
     return max(1, int(round(float(row.get("duration_s") or 1.0) * causal_timestamps.SAMPLE_RATE)))
 
 
+_TEACHER_SYSTEM_5A = {
+    "zh": (
+        "回答时，请先在内心思考阶段（正式作答之前）从第一行起按 `1. [t0, t1): 原话` 的 0.1 秒单调半开区间顺序列出你听到的内容"
+        "（t0 < t1，后段起点不早于前段终点），再确定提问所问的时间段；"
+        "在最终正式回答中，只直接说出该时间段的逐字原话，不加任何开场白、区间标签或解释。"
+    ),
+    "en": (
+        "When answering, first list what you heard chronologically from the very first line of your internal reasoning (before your final response) "
+        "in 0.1s monotonic half-open intervals `1. [t0, t1): exact words` (t0 < t1, non-overlapping), then pinpoint the asked time span; "
+        "in your final response, state ONLY those exact words directly with no opening phrase, interval label, or explanation."
+    ),
+    "ja": (
+        "回答する際は、まず最終回答の前の内部思考段階の1行目から、あなたが聞いた内容を `1. [t0, t1): 聞いた言葉` の0.1秒単位の単調な半開区間形式"
+        "（t0 < t1、重複なし）で順番に挙げ、質問された時間帯を特定してください。"
+        "最終回答では、その時間帯の一字一句そのままの言葉だけを、前置き・区間ラベル・説明なしで直接述べてください。"
+    ),
+    "ko": (
+        "답변할 때는 먼저 최종 답변 전 내부 사고 단계의 첫 줄부터 당신이 들은 내용을 `1. [t0, t1): 들은 말` 형식의 0.1초 단위 단조 반개구간"
+        "(t0 < t1, 겹치지 않음)으로 순서대로 나열한 뒤 질문한 시간대를 찾으세요. "
+        "최종 답변에는 서두, 구간 표시, 설명 없이 해당 시간대의 말을 들린 그대로만 직접 말하세요."
+    ),
+    "de": (
+        "Liste beim Antworten zuerst ab der ersten Zeile deiner inneren Überlegung (vor der endgültigen Antwort) chronologisch auf, was du gehört hast, "
+        "im monotonen 0,1-Sekunden-Halbintervallformat `1. [t0, t1): genauer Wortlaut` (t0 < t1, ohne Überschneidung), und grenze den gefragten Zeitraum ein; "
+        "gib in der endgültigen Antwort NUR diesen genauen Wortlaut direkt wieder, ohne Einleitung, Intervallangabe oder Erklärung."
+    ),
+    "fr": (
+        "Pour répondre, commence dès la première ligne de ta réflexion interne (avant ta réponse finale) par lister chronologiquement ce que tu as entendu "
+        "au format d'intervalles semi-ouverts monotones de 0,1 s `1. [t0, t1): paroles exactes` (t0 < t1, sans chevauchement), puis repère la plage demandée ; "
+        "dans ta réponse finale, donne UNIQUEMENT ces paroles mot pour mot, sans phrase d'introduction, sans étiquette d'intervalle ni explication."
+    ),
+    "ru": (
+        "Отвечая, сначала с первой строки внутренних рассуждений (до окончательного ответа) перечислите по порядку услышанное вами "
+        "в формате монотонных полуоткрытых интервалов с шагом 0,1 с `1. [t0, t1): точные слова` (t0 < t1, без перекрытия), затем определите нужный промежуток времени; "
+        "в окончательном ответе приведите ТОЛЬКО эти точные слова напрямую, без вступления, меток интервалов и пояснений."
+    ),
+    "pt": (
+        "Ao responder, liste primeiro, desde a primeira linha do seu raciocínio interno (antes da resposta final), o que você ouviu em ordem cronológica "
+        "no formato de intervalos semiabertos monotônicos de 0,1 s `1. [t0, t1): palavras exatas` (t0 < t1, sem sobreposição) e depois localize o intervalo pedido; "
+        "na resposta final, diga APENAS essas palavras exatas diretamente, sem frase de abertura, rótulo de intervalo ou explicação."
+    ),
+    "es": (
+        "Al responder, primero enumera desde la primera línea de tu razonamiento interno (antes de la respuesta final) lo que escuchaste en orden cronológico "
+        "con el formato de intervalos semiabiertos monótonos de 0,1 s `1. [t0, t1): palabras exactas` (t0 < t1, sin solapamiento) y luego ubica el lapso consultado; "
+        "en tu respuesta final, di ÚNICAMENTE esas palabras exactas directamente, sin frase inicial, etiquetas de intervalo ni explicaciones."
+    ),
+    "it": (
+        "Quando rispondi, elenca prima, dalla prima riga del tuo ragionamento interno (prima della risposta finale), ciò che hai sentito in ordine cronologico "
+        "nel formato a intervalli semiaperti monotoni di 0,1 s `1. [t0, t1): parole esatte` (t0 < t1, senza sovrapposizioni), poi individua l'intervallo richiesto; "
+        "nella risposta finale, riporta SOLO quelle parole esatte direttamente, senza frasi introduttive, etichette di intervallo o spiegazioni."
+    ),
+}
+
+_TEACHER_SYSTEM_5B = {
+    "zh": (
+        "回答时，请先在内心思考阶段（正式作答之前）从第一行起按 `1. [t0, t1): 该句要点` 的 0.1 秒单调半开区间顺序列出你听到的完整句子"
+        "（t0 < t1，后句起点不早于前句终点），并指明涵盖提问时段的完整句子起止秒数 [{t_a:.1f}, {t_b:.1f})；"
+        "在最终正式回答中，直接给出涵盖该完整句子的自然连贯大意概括，不加开场白或区间标签。"
+    ),
+    "en": (
+        "When answering, first list the complete sentences you heard chronologically from the very first line of your internal reasoning "
+        "(before your final response) in 0.1s monotonic half-open intervals `1. [t0, t1): sentence gist` (t0 < t1, non-overlapping), "
+        "and note the full sentence span [{t_a:.1f}, {t_b:.1f}) covering the asked period; "
+        "in your final response, directly give a natural, coherent summary of that full sentence span with no opening phrase or interval labels."
+    ),
+    "ja": (
+        "回答する際は、まず最終回答の前の内部思考段階の1行目から、あなたが聞いた完全な文を `1. [t0, t1): その文の要点` の0.1秒単位の単調な半開区間形式"
+        "（t0 < t1、重複なし）で順番に挙げ、質問の時間帯を含む完全な文の開始と終了の秒数 [{t_a:.1f}, {t_b:.1f}) を示してください。"
+        "最終回答では、その完全な文全体の自然でまとまりのある要約を、前置きや区間ラベルなしで直接述べてください。"
+    ),
+    "ko": (
+        "답변할 때는 먼저 최종 답변 전 내부 사고 단계의 첫 줄부터 당신이 들은 완전한 문장들을 `1. [t0, t1): 문장 요점` 형식의 0.1초 단위 단조 반개구간"
+        "(t0 < t1, 겹치지 않음)으로 순서대로 나열하고 질문 구간을 아우르는 완전한 문장의 시작과 끝 시간 [{t_a:.1f}, {t_b:.1f})을 밝히세요. "
+        "최종 답변에는 서두나 구간 표시 없이 그 완전한 문장 전체의 자연스럽고 일관된 요약을 직접 말하세요."
+    ),
+    "de": (
+        "Liste beim Antworten zuerst ab der ersten Zeile deiner inneren Überlegung (vor der endgültigen Antwort) chronologisch die vollständigen Sätze auf, "
+        "die du gehört hast, im monotonen 0,1-Sekunden-Halbintervallformat `1. [t0, t1): Satzkern` (t0 < t1, ohne Überschneidung), "
+        "und nenne die genauen Start- und Endsekunden der vollständigen Sätze [{t_a:.1f}, {t_b:.1f}); "
+        "gib in der endgültigen Antwort direkt eine natürliche, zusammenhängende Zusammenfassung dieses gesamten Satzbereichs ohne Einleitung oder Intervallangaben."
+    ),
+    "fr": (
+        "Pour répondre, commence dès la première ligne de ta réflexion interne (avant ta réponse finale) par lister chronologiquement les phrases complètes entendues "
+        "au format d'intervalles semi-ouverts monotones de 0,1 s `1. [t0, t1): idée clé` (t0 < t1, sans chevauchement), "
+        "en précisant les bornes complètes des phrases [{t_a:.1f}, {t_b:.1f}) qui couvrent la période demandée ; "
+        "dans ta réponse finale, donne directement un résumé naturel et cohérent de cet ensemble complet de phrases, sans introduction ni étiquette d'intervalle."
+    ),
+    "ru": (
+        "Отвечая, сначала с первой строки внутренних рассуждений (до окончательного ответа) перечислите по порядку услышанные вами полные предложения "
+        "в формате монотонных полуоткрытых интервалов с шагом 0,1 с `1. [t0, t1): суть предложения` (t0 < t1, без перекрытия) "
+        "и укажите точные границы полных предложений [{t_a:.1f}, {t_b:.1f}), охватывающих заданный промежуток; "
+        "в окончательном ответе сразу дайте связный и естественный пересказ этих полных предложений без вступления и меток интервалов."
+    ),
+    "pt": (
+        "Ao responder, liste primeiro, desde a primeira linha do seu raciocínio interno (antes da resposta final), as frases completas que você ouviu em ordem cronológica "
+        "no formato de intervalos semiabertos monotônicos de 0,1 s `1. [t0, t1): ideia da frase` (t0 < t1, sem sobreposição), "
+        "indicando os segundos exatos de início e fim das frases completas [{t_a:.1f}, {t_b:.1f}); "
+        "na resposta final, apresente diretamente um resumo natural e coeso dessas frases completas, sem abertura ou rótulos de intervalo."
+    ),
+    "es": (
+        "Al responder, primero enumera desde la primera línea de tu razonamiento interno (antes de la respuesta final) las oraciones completas que escuchaste "
+        "en orden cronológico con el formato de intervalos semiabiertos monótonos de 0,1 s `1. [t0, t1): idea de la oración` (t0 < t1, sin solapamiento), "
+        "indicando los segundos exactos de inicio y fin de las oraciones completas [{t_a:.1f}, {t_b:.1f}); "
+        "en tu respuesta final, ofrece directamente un resumen natural y coherente de esas oraciones completas, sin introducción ni etiquetas de intervalo."
+    ),
+    "it": (
+        "Quando rispondi, elenca prima, dalla prima riga del tuo ragionamento interno (prima della risposta finale), le frasi complete che hai sentito in ordine cronologico "
+        "nel formato a intervalli semiaperti monotoni di 0,1 s `1. [t0, t1): senso della frase` (t0 < t1, senza sovrapposizioni), "
+        "indicando i secondi esatti di inizio e fine delle frasi complete [{t_a:.1f}, {t_b:.1f}); "
+        "nella risposta finale, fornisci direttamente un riassunto naturale e coerente di quelle frasi complete, senza introduzioni né etichette di intervallo."
+    ),
+}
+
+_TEACHER_USER_5A = {
+    "zh": "你听到的内容：\n{table_text}\n（其中 {tx:.1f} 秒到 {ty:.1f} 秒你听到的是：{window_text}）\n\n{question}",
+    "en": "What you heard:\n{table_text}\n(Between {tx:.1f} and {ty:.1f} seconds, what you heard word for word is: {window_text})\n\n{question}",
+    "ja": "あなたが聞いた内容：\n{table_text}\n（そのうち {tx:.1f} 秒から {ty:.1f} 秒にあなたが聞いた言葉：{window_text}）\n\n{question}",
+    "ko": "당신이 들은 내용:\n{table_text}\n(그중 {tx:.1f}초부터 {ty:.1f}초까지 당신이 들은 말: {window_text})\n\n{question}",
+    "de": "Was du gehört hast:\n{table_text}\n(Zwischen {tx:.1f} und {ty:.1f} Sekunden hast du wörtlich gehört: {window_text})\n\n{question}",
+    "fr": "Ce que tu as entendu :\n{table_text}\n(Entre {tx:.1f} et {ty:.1f} secondes, ce que tu as entendu mot pour mot est : {window_text})\n\n{question}",
+    "ru": "То, что вы услышали:\n{table_text}\n(С {tx:.1f} по {ty:.1f} секунду вы дословно услышали: {window_text})\n\n{question}",
+    "pt": "O que você ouviu:\n{table_text}\n(Entre {tx:.1f} e {ty:.1f} segundos, o que você ouviu palavra por palavra foi: {window_text})\n\n{question}",
+    "es": "Lo que escuchaste:\n{table_text}\n(Entre {tx:.1f} y {ty:.1f} segundos, lo que escuchaste palabra por palabra es: {window_text})\n\n{question}",
+    "it": "Ciò che hai sentito:\n{table_text}\n(Tra {tx:.1f} e {ty:.1f} secondi, ciò che hai sentito parola per parola è: {window_text})\n\n{question}",
+}
+
+_TEACHER_USER_5B = {
+    "zh": "你听到的内容：\n{table_text}\n（涵盖该提问时段的完整句子从 {t_a:.1f} 秒延续到 {t_b:.1f} 秒：{envelope_text}）\n\n{question}",
+    "en": "What you heard:\n{table_text}\n(The complete sentences spanning the asked period run from {t_a:.1f} to {t_b:.1f} seconds: {envelope_text})\n\n{question}",
+    "ja": "あなたが聞いた内容：\n{table_text}\n（質問の時間帯を含む完全な文は {t_a:.1f} 秒から {t_b:.1f} 秒まで：{envelope_text}）\n\n{question}",
+    "ko": "당신이 들은 내용:\n{table_text}\n(질문 구간을 아우르는 완전한 문장은 {t_a:.1f}초부터 {t_b:.1f}초까지입니다: {envelope_text})\n\n{question}",
+    "de": "Was du gehört hast:\n{table_text}\n(Die vollständigen Sätze, die den gefragten Zeitraum abdecken, reichen von {t_a:.1f} bis {t_b:.1f} Sekunden: {envelope_text})\n\n{question}",
+    "fr": "Ce que tu as entendu :\n{table_text}\n(Les phrases complètes couvrant la période demandée vont de {t_a:.1f} à {t_b:.1f} secondes : {envelope_text})\n\n{question}",
+    "ru": "То, что вы услышали:\n{table_text}\n(Полные предложения, охватывающие указанный промежуток, идут с {t_a:.1f} по {t_b:.1f} секунду: {envelope_text})\n\n{question}",
+    "pt": "O que você ouviu:\n{table_text}\n(As frases completas que abrangem o período pedido vão de {t_a:.1f} a {t_b:.1f} segundos: {envelope_text})\n\n{question}",
+    "es": "Lo que escuchaste:\n{table_text}\n(Las oraciones completas que abarcan el periodo consultado van de {t_a:.1f} a {t_b:.1f} segundos: {envelope_text})\n\n{question}",
+    "it": "Ciò che hai sentito:\n{table_text}\n(Le frasi complete che coprono il periodo richiesto vanno da {t_a:.1f} a {t_b:.1f} secondi: {envelope_text})\n\n{question}",
+}
+
+
 def build_teacher_prompt_texts(row: dict, info: dict) -> tuple[str, str]:
-    """构造特权教师纯文本系统提示与用户提示：严禁出现字面 think 控制符与负向禁词列表，全部采用正向听众设定。"""
+    """构造特权教师 10 语种母语直白「你听到的内容」系统与用户提示，不含字面控制符、角色扮演或文档标签。"""
     lang = str(row["lang"])
-    lang_name = LANG_DISPLAY_NAMES.get(lang, lang)
     group = row["task_group"]
     if group == "5A":
-        if lang == "zh":
-            sys_prompt = (
-                "请像自己从 0.0 秒起亲耳收听这段语音一样思考与作答。\n"
-                "在内心思考推理阶段（给出最终正式回答之前），直接从第一行起按 `1. [t0, t1): 原话` 的 "
-                "0.1 秒级单调半开区间格式顺序列出各段听到的内容（t0 < t1，后段起点不早于前段终点），"
-                "再对照提问起止秒数定位所需范围；\n"
-                "在最终正式回答中，只直接输出所求的逐字原话，像听完录音直接复述一样自然表达，不要附加解释或开场白。"
-            )
-            user_text = (
-                f"【从 0.0 秒起听到的各段内容】\n{info['table_text']}\n\n"
-                f"【问题】\n{row['question']}\n\n"
-                f"【核对锚点】\n{info['window_text']}"
-            )
-        else:
-            sys_prompt = (
-                f"Think and answer as a listener hearing this audio directly from 0.0 seconds (target language: {lang_name}).\n"
-                "During your internal reasoning stage (before your final response), start from the very first line using the "
-                "monotonic 0.1s half-open format `1. [t0, t1): exact words` (t0 < t1, non-overlapping) to list what you hear chronologically, "
-                "then locate the asked time range;\n"
-                f"In your final response, output ONLY the exact verbatim words in {lang_name} naturally as if recalling what you just heard, "
-                "with no extra commentary."
-            )
-            user_text = (
-                f"Heard segments from 0.0s:\n{info['table_text']}\n\n"
-                f"Question:\n{row['question']}\n\n"
-                f"Target anchor:\n{info['window_text']}"
-            )
+        sys_prompt = _TEACHER_SYSTEM_5A.get(lang, _TEACHER_SYSTEM_5A["en"])
+        user_tpl = _TEACHER_USER_5A.get(lang, _TEACHER_USER_5A["en"])
+        user_text = user_tpl.format(
+            table_text = info["table_text"],
+            tx = float(info["tx"]),
+            ty = float(info["ty"]),
+            window_text = info["window_text"],
+            question = row["question"],
+        )
         return sys_prompt, user_text
 
     # 5B 超长跨边界大意概括
-    t_a, t_b = info["t_a"], info["t_b"]
-    if lang == "zh":
-        sys_prompt = (
-            "请像自己从 0.0 秒起亲耳收听这段语音一样思考与作答。\n"
-            "在内心思考推理阶段（给出最终正式回答之前），直接从第一行起按 `1. [t0, t1): 该句核心内容` 的 "
-            "0.1 秒级单调半开区间格式顺序列出听到的完整句子（t0 < t1）；"
-            f"若提问区间跨过某句中间，请指出涵盖该时段的完整起止句范围 [{t_a:.1f}, {t_b:.1f})（从 {t_a:.1f} 秒句首到 {t_b:.1f} 秒句末标点结尾），"
-            "再汇总核心要点；\n"
-            "在最终正式回答中，只直接输出一段自然连贯的中文大意概括，完整涵盖上述起止句范围。"
-        )
-        user_text = (
-            f"【从 0.0 秒起听到的各段内容】\n{info['table_text']}\n\n"
-            f"【问题】\n{row['question']}\n\n"
-            f"【核对锚点】\n[{t_a:.1f}, {t_b:.1f}): {info['envelope_text']}"
-        )
-    else:
-        sys_prompt = (
-            f"Think and answer as a listener hearing this audio directly from 0.0 seconds (target language: {lang_name}).\n"
-            "During your internal reasoning stage (before your final response), start from the very first line using the "
-            "monotonic 0.1s half-open format `1. [t0, t1): key sentence content` (t0 < t1, non-overlapping) to list complete sentences chronologically; "
-            f"if the asked interval cuts across a sentence boundary, note the full sentence envelope [{t_a:.1f}, {t_b:.1f}) "
-            f"from sentence onset {t_a:.1f}s to sentence-ending punctuation at {t_b:.1f}s and synthesize the main points;\n"
-            f"In your final response, output ONLY a natural, coherent summary in {lang_name} covering that full sentence envelope."
-        )
-        user_text = (
-            f"Heard segments from 0.0s:\n{info['table_text']}\n\n"
-            f"Question:\n{row['question']}\n\n"
-            f"Target anchor:\n[{t_a:.1f}, {t_b:.1f}): {info['envelope_text']}"
-        )
+    t_a = float(info["t_a"])
+    t_b = float(info["t_b"])
+    sys_tpl = _TEACHER_SYSTEM_5B.get(lang, _TEACHER_SYSTEM_5B["en"])
+    user_tpl = _TEACHER_USER_5B.get(lang, _TEACHER_USER_5B["en"])
+    sys_prompt = sys_tpl.format(t_a = t_a, t_b = t_b)
+    user_text = user_tpl.format(
+        table_text = info["table_text"],
+        t_a = t_a,
+        t_b = t_b,
+        envelope_text = info["envelope_text"],
+        question = row["question"],
+    )
     return sys_prompt, user_text
 
 
