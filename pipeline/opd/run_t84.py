@@ -685,6 +685,7 @@ def _run_eval_av180_vllm(
 
     lm_path = ckpt_dir / "language_model.safetensors"
     proj_path = ckpt_dir / "projector.safetensors"
+    Path(args.gpu_lock).parent.mkdir(parents = True, exist_ok = True)
     with open(file = args.gpu_lock, mode = "a") as lock_handle:
         fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
         try:

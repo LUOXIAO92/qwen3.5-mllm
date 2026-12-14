@@ -98,6 +98,7 @@ def load_audio(
     sample_rate: int = SAMPLE_RATE,
 ) -> np.ndarray:
     """读取音频或视频音轨，转为单声道 float32；支持 offset_s / duration_s 内存虚拟截取。"""
+    path = Path(path)
     if offset_s is not None and duration_s is None:
         raise ValueError(f"提供 offset_s ({offset_s}) 时必须同时提供 duration_s")
 
