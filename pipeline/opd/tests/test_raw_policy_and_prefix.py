@@ -304,6 +304,62 @@ class RawPolicyAndPrefixTest(unittest.TestCase):
         good_zh = "今天下午我们一起来讨论海洋工程中关于风力发电桩基防腐涂层的具体实验方案与施工注意事项。"
         self.assertIsNone(causal_qc.transcript_quality_problem(text = good_zh, lang = "zh", duration_s = 12.0, is_5a = True))
 
+    def test_expected_prompt_len_handles_missing_av_and_image_tokens(self):
+        from PIL import Image
+        from pipeline.eval import mm_local
+
+        fake_prompter = mm_local.Prompter.__new__(mm_local.Prompter)
+        fake_prompter.stamp_cache = {}
+        fake_prompter.tokenizer = type(
+            "FakeTok",
+            (),
+            {"encode": staticmethod(lambda text, add_special_tokens = False: list(range(5)))},
+        )()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            img_path = Path(tmp) / "sample.png"
+            Image.new(mode = "RGB", size = (256, 256), color = (10, 20, 30)).save(fp = img_path)
+
+            # 1) prep.meta.av_tokens 存在且无顶层 tokens
+            av_with_meta = {
+                "type": "av",
+                "path": str(Path(tmp) / "v.mp4"),
+                "prep": {"frames": "f.npy", "audio": "a.npy", "meta": {"av_tokens": 350}},
+            }
+            # 2) prep.meta.av_tokens 缺失时兜底估算
+            av_fallback = {
+                "type": "av",
+                "path": str(Path(tmp) / "v2.mp4"),
+                "prep": {
+                    "meta": {
+                        "duration": 2.0,
+                        "audio_samples": 32000,
+                        "audio_start_seconds": 0.0,
+                        "frames_indices": [0, 10, 20, 30],
+                        "video_timestamps": [0.0, 0.5, 1.0, 1.5],
+                        "fps": 2.0,
+                        "height": 64,
+                        "width": 64,
+                    },
+                },
+            }
+            img_part = {"type": "image", "path": str(img_path)}
+
+            total_len_meta = rollout.expected_prompt_len(
+                prompter = fake_prompter,
+                ids = list(range(20)),
+                content = [av_with_meta, img_part, {"type": "text", "text": "hello"}],
+            )
+            # 20 + (350 - 3) + (64 - 1) = 430
+            self.assertEqual(total_len_meta, 430)
+
+            total_len_fb = rollout.expected_prompt_len(
+                prompter = fake_prompter,
+                ids = list(range(20)),
+                content = [av_fallback],
+            )
+            self.assertGreater(total_len_fb, 20)
+
 
 if __name__ == "__main__":
     unittest.main()

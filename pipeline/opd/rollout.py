@@ -417,16 +417,96 @@ def build_base_prompts(items: list, prompter: mm_local.Prompter) -> dict:
     return base_prompts
 
 
+def _estimate_av_tokens(prompter: mm_local.Prompter, part: dict) -> int:
+    """当 av 片段缺少顶层 tokens 时，优先读 prep.meta.av_tokens，否则按时间网格与帧网格兜底估算。"""
+    prep = part.get("prep") or {}
+    meta = prep.get("meta") if isinstance(prep, dict) else {}
+    if isinstance(meta, (str, Path)):
+        meta = json.loads(s = Path(meta).read_text(encoding = "utf-8"))
+    meta = meta or {}
+    if meta.get("av_tokens") is not None:
+        return int(meta["av_tokens"])
+
+    from pipeline.asr import causal_timestamps
+    from pipeline.opd import SAMPLING_RATE
+
+    audio_samples = int(meta.get("audio_samples") or 0)
+    if audio_samples <= 0 and prep.get("audio") and Path(prep["audio"]).exists():
+        audio_samples = int(np.load(file = prep["audio"], mmap_mode = "r").shape[0])
+    if audio_samples <= 0:
+        audio_samples = max(1, int(round(float(meta.get("duration") or 1.0) * SAMPLING_RATE)))
+    origin_shift = float(meta.get("audio_start_seconds") or 0.0)
+    audio_times = [g["tau"] for g in causal_timestamps.audio_token_grid(num_samples = audio_samples, origin_shift_s = origin_shift)]
+
+    v_ts = meta.get("video_timestamps")
+    if v_ts:
+        video_times = mm_media.frame_timestamps(indices = list(v_ts), fps = 1.0)
+    else:
+        video_times = mm_media.frame_timestamps(
+            indices = list(meta.get("frames_indices") or []),
+            fps = float(meta.get("fps") or 2.0),
+        )
+
+    per_frame = (int(meta.get("height") or 32) // mm_media.PATCH_FACTOR) * (int(meta.get("width") or 32) // mm_media.PATCH_FACTOR)
+    # 归并两路时间以统计相邻不同 .1f 时间标签个数（参考 audio_video_utils.merge_audio_video_order）
+    vi, ai = 0, 0
+    prev_label = None
+    total = 2  # <|audio_start|> + <|audio_end|>
+    while vi < len(video_times) and ai < len(audio_times):
+        if video_times[vi] <= audio_times[ai]:
+            t = video_times[vi]
+            total += 2 + per_frame
+            vi += 1
+        else:
+            t = audio_times[ai]
+            total += 1
+            ai += 1
+        lbl = f"{t:.1f}"
+        if lbl != prev_label:
+            total += prompter.stamp_tokens(seconds = t)
+            prev_label = lbl
+    for t in video_times[vi:]:
+        lbl = f"{t:.1f}"
+        if lbl != prev_label:
+            total += prompter.stamp_tokens(seconds = t)
+            prev_label = lbl
+        total += 2 + per_frame
+    for t in audio_times[ai:]:
+        lbl = f"{t:.1f}"
+        if lbl != prev_label:
+            total += prompter.stamp_tokens(seconds = t)
+            prev_label = lbl
+        total += 1
+    return total
+
+
+def _estimate_image_tokens(part: dict) -> int:
+    """当 image 片段缺少顶层 tokens 时，按图片尺寸与 smart_resize 规则估算视觉 token 数。"""
+    meta = part.get("meta")
+    if isinstance(meta, dict) and meta.get("tokens") is not None:
+        return int(meta["tokens"])
+    from PIL import Image
+
+    with Image.open(fp = part["path"]) as handle:
+        target_h, target_w = mm_media.image_target_size(height = handle.height, width = handle.width)
+    return mm_media.image_tokens(height = target_h, width = target_w)
+
+
 def expected_prompt_len(prompter: mm_local.Prompter, ids: list, content: list) -> int:
-    """估算展开多模态占位符后的提示长度；音频片段缺少 duration 时从音频波形长度补齐。"""
+    """估算展开多模态占位符后的提示长度；缺少 duration / tokens 时自动补齐。"""
     from pipeline.opd import SAMPLING_RATE
     from pipeline.train.data import load_audio
 
     normalized = []
     for part in content:
-        if part["type"] == "audio" and "duration" not in part:
+        kind = part["type"]
+        if kind == "audio" and "duration" not in part:
             wave = load_audio(path = part["path"])
             normalized.append({**part, "duration": len(wave) / SAMPLING_RATE})
+        elif kind == "av" and "tokens" not in part:
+            normalized.append({**part, "tokens": _estimate_av_tokens(prompter = prompter, part = part)})
+        elif kind == "image" and "tokens" not in part:
+            normalized.append({**part, "tokens": _estimate_image_tokens(part = part)})
         else:
             normalized.append(part)
     return prompter.expected_len(ids = ids, content = normalized)
