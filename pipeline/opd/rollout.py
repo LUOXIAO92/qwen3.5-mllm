@@ -673,6 +673,36 @@ def save_rollout_outputs(
     return traj_rows, pairs
 
 
+def compute_unseeded_timeline_stats(
+    traj_rows: list,
+    items_by_id: dict,
+    clean_by_id: dict,
+    tokenizer,
+) -> dict:
+    """统计第 5 类无前缀引导（seed_think_prefix 为假）干净轨迹在 <think> 中自主触发 1. [ 的条数与比例。"""
+    total = 0
+    triggered = 0
+    for row in traj_rows:
+        sid = row["sample_id"]
+        item = items_by_id.get(sid) or {}
+        is_pool5 = item.get("pool") in (5, "5") or item.get("task_group") in ("5A", "5B")
+        if not is_pool5 or bool(item.get("seed_think_prefix", False)):
+            continue
+        entry = clean_by_id.get(sid)
+        if not entry:
+            continue
+        total += 1
+        decoded = tokenizer.decode(token_ids = entry["gen_ids"], skip_special_tokens = True)
+        think_part = decoded.split("</think>", 1)[0] if "</think>" in decoded else decoded
+        if "1. [" in think_part:
+            triggered += 1
+    return {
+        "total": total,
+        "triggered": triggered,
+        "rate": round(number = triggered / total, ndigits = 4) if total > 0 else 0.0,
+    }
+
+
 def parse_args(argv: list | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description = __doc__, formatter_class = argparse.RawDescriptionHelpFormatter)
     parser.add_argument(
@@ -698,6 +728,18 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
         default = None,
         type = Path,
         help = "projector.safetensors（不给时用融合模型自带）",
+    )
+    parser.add_argument(
+        "--ref-language-model",
+        default = None,
+        type = Path,
+        help = "计算 DPO 参考对数概率使用的 language_model.safetensors（不给时回退 --language-model）",
+    )
+    parser.add_argument(
+        "--ref-projector",
+        default = None,
+        type = Path,
+        help = "计算 DPO 参考对数概率使用的 projector.safetensors（不给时回退 --projector）",
     )
     parser.add_argument(
         "--out-dir",
@@ -944,23 +986,32 @@ def run_rollout(args: argparse.Namespace, log = print) -> dict:
         state_machine = state_machine,
     )
     if not args.skip_ref_lp:
+        ref_language_model = args.ref_language_model if args.ref_language_model is not None else args.language_model
+        ref_projector = args.ref_projector if args.ref_projector is not None else args.projector
         dpo_records = score_dpo_ref_lp(
             pairs = pairs,
             items_by_id = items_by_id,
             model_dir = args.model_dir,
-            language_model = args.language_model,
-            projector = args.projector,
+            language_model = ref_language_model,
+            projector = ref_projector,
             out_dir = args.out_dir,
             chunk_size = args.loss_chunk_size,
         )
     else:
         dpo_records = []
+    unseeded_timeline = compute_unseeded_timeline_stats(
+        traj_rows = traj_rows,
+        items_by_id = items_by_id,
+        clean_by_id = state_machine.clean,
+        tokenizer = prompter.tokenizer,
+    )
     summary = {
         "total": len(items),
         "clean": len(traj_rows),
         "rescued": sum(1 for row in traj_rows if row["rescued_from_loop"]),
         "dpo_pairs": len(dpo_records),
         "dropped": len(state_machine.dropped),
+        "unseeded_timeline": unseeded_timeline,
     }
     (Path(args.out_dir) / "rollout_summary.json").write_text(
         data = json.dumps(obj = summary, ensure_ascii = False, indent = 2) + "\n",
