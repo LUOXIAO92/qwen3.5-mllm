@@ -361,6 +361,47 @@ def _mark_video_used(cand: dict, used_video_keys: set[tuple[str, str]], used_cli
     used_video_keys.add((str(cand["source"]), cid))
 
 
+def bucket_key_of(item: dict) -> int | str:
+    """返回任务细分桶键：Pool 1-4 返回 int(pool)，Pool 5 返回 '5A' 或 '5B'。"""
+    pool_id = int(item["pool"])
+    if pool_id == 5:
+        tg = str(item.get("task_group") or "").strip()
+        if tg not in ("5A", "5B"):
+            raise ValueError(f"Pool 5 样本缺少有效 task_group：{item.get('sample_id')} ({tg!r})")
+        return tg
+    return pool_id
+
+
+def eval_bucket_key_of(item: dict) -> tuple[str, int | str]:
+    """返回 eval_av_180 分片细分桶键：(eval_slice, 4|'5A'|'5B')。"""
+    return (str(item.get("eval_slice") or ""), bucket_key_of(item = item))
+
+
+def _load_cached_av_meta(
+    out_stem: Path,
+    cand: dict,
+) -> dict | None:
+    """仅当 .source.json 匹配当前 (source_dir, clip_id) 且完整媒体文件均存在时复用预处理缓存。"""
+    source_sidecar = out_stem.with_name(name = out_stem.name + ".source.json")
+    meta_json = out_stem.with_name(name = out_stem.name + ".json")
+    flac_path = out_stem.with_name(name = out_stem.name + ".flac")
+    if not (source_sidecar.is_file() and meta_json.is_file() and flac_path.is_file()):
+        return None
+    try:
+        sig = json.loads(s = source_sidecar.read_text(encoding = "utf-8"))
+        if sig.get("source_dir") != str(cand["source_dir"]) or sig.get("clip_id") != str(cand["clip_id"]):
+            return None
+        meta = json.loads(s = meta_json.read_text(encoding = "utf-8"))
+        frames_p = Path(meta.get("frames") or "")
+        audio_p = Path(meta.get("audio") or "")
+        if not (frames_p.is_file() and audio_p.is_file()):
+            return None
+        meta["audio_flac"] = str(flac_path)
+        return meta
+    except Exception:
+        return None
+
+
 def _materialize_av_record(
     cand: dict,
     sid: str,
@@ -374,15 +415,25 @@ def _materialize_av_record(
 ) -> dict | None:
     """预处理单条音视频片段（mm_media.prepare_av + 16 kHz FLAC），保留原视频时长。"""
     out_stem = out_dir / sid
-    meta = prepare_pools._prepare_av_clip(
-        video_path = cand["video_path"],
-        audio_path = cand["audio_path"],
-        out_stem = out_stem,
-        model_dir = model_dir,
-        tmp_dir = tmp_dir,
-    )
+    meta = _load_cached_av_meta(out_stem = out_stem, cand = cand)
     if meta is None:
-        return None
+        meta = prepare_pools._prepare_av_clip(
+            video_path = cand["video_path"],
+            audio_path = cand["audio_path"],
+            out_stem = out_stem,
+            model_dir = model_dir,
+            tmp_dir = tmp_dir,
+        )
+        if meta is None:
+            return None
+        source_sidecar = out_stem.with_name(name = out_stem.name + ".source.json")
+        mm_media.write_json(
+            path = source_sidecar,
+            data = {
+                "source_dir": str(cand["source_dir"]),
+                "clip_id": str(cand["clip_id"]),
+            },
+        )
     dur_s = round(number = float(meta["duration"] or cand["duration"]), ndigits = 3)
     vmeta = {
         "total_num_frames": meta["total_num_frames"],
@@ -418,7 +469,7 @@ def _materialize_av_record(
         "av_prep": {
             "frames": meta["frames"],
             "audio": meta["audio"],
-            "meta": str(out_stem.with_suffix(".json")),
+            "meta": str(out_stem.with_name(name = out_stem.name + ".json")),
         },
         "av_tokens": meta.get("av_tokens"),
         "source_transcript": cand["transcript"],
@@ -493,6 +544,8 @@ def _pick_videos_for_spec(
     rng: random.Random,
     materialize_fn,
     workers: int = 4,
+    shuffle: bool = True,
+    allow_shortfall: bool = False,
 ) -> list[dict]:
     """按 (lang, count) 配额并发提取并校验合格视频，失败项自动从同语言剩余候选补齐。"""
     picked_all: list[dict] = []
@@ -500,7 +553,8 @@ def _pick_videos_for_spec(
         if need <= 0:
             continue
         pool = list(candidates_by_lang.get(lang, []))
-        rng.shuffle(pool)
+        if shuffle:
+            rng.shuffle(pool)
         got: list[dict] = []
         idx = 0
         while len(got) < need and idx < len(pool):
@@ -519,27 +573,43 @@ def _pick_videos_for_spec(
             for item in results:
                 if item is not None and len(got) < need:
                     got.append(item)
-        if len(got) < need:
+        if len(got) < need and not allow_shortfall:
             raise RuntimeError(f"语言 {lang} 合格视频不足：{len(got)} < {need}")
         picked_all.extend(got)
     return picked_all
 
 
-def _prepare_eval_av_180(
+EVAL_RESERVE_TARGETS = {
+    ("in_domain_cjk", "4"): 6,
+    ("in_domain_cjk", "5A"): 6,
+    ("in_domain_cjk", "5B"): 4,
+    ("ood_en", "4"): 4,
+    ("ood_en", "5A"): 3,
+    ("ood_en", "5B"): 3,
+    ("ood_other", "4"): 8,
+    ("ood_other", "5A"): 6,
+    ("ood_other", "5B"): 3,
+}
+
+
+def _trailing_int_of_sid(sid: str) -> int:
+    m = re.search(pattern = r"(\d+)$", string = str(sid))
+    return int(m.group(1)) if m is not None else 0
+
+
+def _eval_reserve_complete(reserve_rows: list[dict]) -> bool:
+    """检查 eval_av_180 备用池是否已覆盖 4 / 5A / 5B 三个组与三个切片的最低配额。"""
+    counts = Counter((str(r.get("eval_slice") or ""), str(r.get("task_group") or "")) for r in reserve_rows)
+    return all(counts.get(k, 0) >= v for k, v in EVAL_RESERVE_TARGETS.items())
+
+
+def _collect_eval_video_buckets(
     video_rows: list[dict],
     video_base: Path,
-    media_dir: Path,
-    model_dir: Path,
-    tmp_dir: Path,
-    rng: random.Random,
     used_video_keys: set[tuple[str, str]],
     used_clip_ids: set[str],
-    workers: int,
-) -> tuple[list[dict], list[dict]]:
-    """最先从 #75 隔离 180 题多语种 av 验证集（域内 CJK 60 + 域外 en 30 + 域外其他 90）。"""
-    eval_dir = media_dir / "eval_av_180"
-    eval_dir.mkdir(parents = True, exist_ok = True)
-
+) -> tuple[dict[str, list[dict]], dict[str, list[dict]], dict[str, list[dict]]]:
+    """收集尚未使用的 eval_av_180 Pool 4 / 5A / 5B 候选视频按语种分桶。"""
     p4_by_lang: dict[str, list[dict]] = defaultdict(list)
     p5a_by_lang: dict[str, list[dict]] = defaultdict(list)
     p5b_by_lang: dict[str, list[dict]] = defaultdict(list)
@@ -552,7 +622,7 @@ def _prepare_eval_av_180(
         tx = row["transcript"]
         if not tx:
             continue
-        if 15.0 <= dur <= 90.0:
+        if 15.0 <= dur < 90.0:
             if video_transcript_problem(text = tx, lang = lang, duration_s = dur, is_5a = False, min_chars = 30, min_punct = 0) is None:
                 p4_by_lang[lang].append(row)
         if lang in selfplay.ALIGNER_LANGS_10 and 10.0 <= dur <= 45.0:
@@ -572,6 +642,134 @@ def _prepare_eval_av_180(
                 min_punct = min_p,
             ) is None:
                 p5b_by_lang[lang].append(cand)
+    return p4_by_lang, p5a_by_lang, p5b_by_lang
+
+
+def _top_up_eval_reserve(
+    existing_reserve: list[dict],
+    video_rows: list[dict],
+    video_base: Path,
+    media_dir: Path,
+    model_dir: Path,
+    tmp_dir: Path,
+    rng: random.Random,
+    used_video_keys: set[tuple[str, str]],
+    used_clip_ids: set[str],
+    workers: int,
+    p4_by_lang: dict[str, list[dict]] | None = None,
+    p5a_by_lang: dict[str, list[dict]] | None = None,
+    p5b_by_lang: dict[str, list[dict]] | None = None,
+    start_seq: int = 200,
+) -> list[dict]:
+    """补齐 eval_av_180 备用池，覆盖 4 / 5A / 5B 三个组与 in_domain_cjk / ood_en / ood_other 三个切片。"""
+    eval_dir = media_dir / "eval_av_180"
+    eval_dir.mkdir(parents = True, exist_ok = True)
+    if p4_by_lang is None or p5a_by_lang is None or p5b_by_lang is None:
+        p4_by_lang, p5a_by_lang, p5b_by_lang = _collect_eval_video_buckets(
+            video_rows = video_rows,
+            video_base = video_base,
+            used_video_keys = used_video_keys,
+            used_clip_ids = used_clip_ids,
+        )
+
+    reserve_rows = list(existing_reserve)
+    max_existing_num = max([_trailing_int_of_sid(sid = r.get("sample_id", "")) for r in reserve_rows] + [start_seq])
+    seq = {"n": max_existing_num}
+
+    def next_sid(prefix: str) -> str:
+        seq["n"] += 1
+        return f"{prefix}-{seq['n']:03d}"
+
+    counts = Counter((str(r.get("eval_slice") or ""), str(r.get("task_group") or "")) for r in reserve_rows)
+    slice_langs = {
+        ("in_domain_cjk", "4"): ("zh", "ja", "ko"),
+        ("in_domain_cjk", "5A"): ("zh", "ja", "ko"),
+        ("in_domain_cjk", "5B"): ("zh", "ko"),
+        ("ood_en", "4"): ("en",),
+        ("ood_en", "5A"): ("en",),
+        ("ood_en", "5B"): ("en",),
+        ("ood_other", "4"): ("ru", "es", "ar", "de", "fr", "pt", "it", "vi", "tr"),
+        ("ood_other", "5A"): ALIGNER_OTHER_6,
+        ("ood_other", "5B"): ("ru", "es", "de", "fr", "pt", "it"),
+    }
+    bucket_map = {
+        "4": (4, p4_by_lang),
+        "5A": (5, p5a_by_lang),
+        "5B": (5, p5b_by_lang),
+    }
+
+    for (eval_slice, task_group), target in EVAL_RESERVE_TARGETS.items():
+        cur_have = counts.get((eval_slice, task_group), 0)
+        deficit = target - cur_have
+        if deficit <= 0:
+            continue
+        pool_id, cand_map = bucket_map[task_group]
+        langs = slice_langs[(eval_slice, task_group)]
+        added_here: list[dict] = []
+        idx_l = 0
+        while len(added_here) < deficit and idx_l < len(langs) * deficit:
+            lang = langs[idx_l % len(langs)]
+            idx_l += 1
+            extra = {
+                "eval_slice": eval_slice,
+                "is_reserve": True,
+            }
+            if task_group == "5A":
+                extra["split_mode"] = "pause_clause" if (len(added_here) % 2 == 0) else "arbitrary_word"
+                extra["question_style"] = "short_makesense" if (len(added_here) % 5 == 4) else "verbatim_explicit"
+            got = _pick_videos_for_spec(
+                candidates_by_lang = cand_map,
+                quotas = [(lang, 1)],
+                used_video_keys = used_video_keys,
+                used_clip_ids = used_clip_ids,
+                rng = rng,
+                materialize_fn = lambda c, tg=task_group, pid=pool_id, ex=extra: _materialize_av_record(
+                    cand = c,
+                    sid = next_sid(prefix = f"eval-res-{tg.lower()}-{c['lang']}"),
+                    pool = pid,
+                    task_group = tg,
+                    thinking = True,
+                    out_dir = eval_dir,
+                    model_dir = model_dir,
+                    tmp_dir = tmp_dir,
+                    extra = {
+                        **ex,
+                        **(
+                            {"needs_asr_punct": _needs_asr_punct(lang = c["lang"], transcript = c["transcript"], task_group = "5B")}
+                            if tg == "5B"
+                            else {}
+                        ),
+                    },
+                ),
+                workers = workers,
+                allow_shortfall = True,
+            )
+            added_here.extend(got)
+        reserve_rows.extend(added_here)
+    return reserve_rows
+
+
+def _prepare_eval_av_180(
+    video_rows: list[dict],
+    video_base: Path,
+    media_dir: Path,
+    model_dir: Path,
+    tmp_dir: Path,
+    rng: random.Random,
+    used_video_keys: set[tuple[str, str]],
+    used_clip_ids: set[str],
+    workers: int,
+) -> tuple[list[dict], list[dict]]:
+    """最先从 #75 隔离 180 题多语种 av 验证集（域内 CJK 60 + 域外 en 30 + 域外其他 90）。"""
+    eval_dir = media_dir / "eval_av_180"
+    eval_dir.mkdir(parents = True, exist_ok = True)
+
+    p4_by_lang, p5a_by_lang, p5b_by_lang = _collect_eval_video_buckets(
+        video_rows = video_rows,
+        video_base = video_base,
+        used_video_keys = used_video_keys,
+        used_clip_ids = used_clip_ids,
+    )
 
     seq = {"n": 0}
 
@@ -816,32 +1014,25 @@ def _prepare_eval_av_180(
         raise RuntimeError(f"eval_av_180 域外其他语种 Pool 4 不足：{len(p4_other_picked)} < 54")
     eval_rows.extend(p4_other_picked)
 
-    # 为 eval 第 4 类准备少量替补候选（防造题偶发过滤）
-    reserve_rows: list[dict] = []
-    for lang in ("zh", "ja", "ko", "en", "ru", "ar", "es"):
-        for cand in p4_by_lang.get(lang, []):
-            if sum(1 for r in reserve_rows if r["lang"] == lang) >= 2:
-                break
-            if _is_video_used(cand = cand, used_video_keys = used_video_keys, used_clip_ids = used_clip_ids):
-                continue
-            _mark_video_used(cand = cand, used_video_keys = used_video_keys, used_clip_ids = used_clip_ids)
-            sl = "in_domain_cjk" if lang in CJK_LANGS else ("ood_en" if lang == "en" else "ood_other")
-            rec = _materialize_av_record(
-                cand = cand,
-                sid = next_sid(prefix = f"eval-res-p4-{lang}"),
-                pool = 4,
-                task_group = "4",
-                thinking = True,
-                out_dir = eval_dir,
-                model_dir = model_dir,
-                tmp_dir = tmp_dir,
-                extra = {"eval_slice": sl, "is_reserve": True},
-            )
-            if rec is not None:
-                reserve_rows.append(rec)
-
     if len(eval_rows) != 180:
         raise RuntimeError(f"eval_av_180 题数错误：{len(eval_rows)} != 180")
+
+    reserve_rows = _top_up_eval_reserve(
+        existing_reserve = [],
+        video_rows = video_rows,
+        video_base = video_base,
+        media_dir = media_dir,
+        model_dir = model_dir,
+        tmp_dir = tmp_dir,
+        rng = rng,
+        used_video_keys = used_video_keys,
+        used_clip_ids = used_clip_ids,
+        workers = workers,
+        p4_by_lang = p4_by_lang,
+        p5a_by_lang = p5a_by_lang,
+        p5b_by_lang = p5b_by_lang,
+        start_seq = seq["n"],
+    )
     return eval_rows, reserve_rows
 
 
@@ -963,7 +1154,7 @@ def _prepare_train_pool_1(
     _assign_balanced_thinking(rows = stem_rows, group_key = lambda r: r["lang"])
 
     reserve_specs = _sample_stem_excluding(
-        count = 40,
+        count = 54,
         seed = 8402,
         langs = langs18,
         question_types = stem_meta.QUESTION_TYPES[:6],
@@ -1073,7 +1264,7 @@ def _prepare_train_pool_2(
     reserve_v2b = prepare_pools._select_and_extract_v2b(
         buckets = v2b_18,
         langs = langs18,
-        count = 24,
+        count = 28,
         out_dir = media_dir / "pool2_v2b",
         prefix = "t84-p2-resv2b",
         shard_dir = shard_dir,
@@ -1083,7 +1274,7 @@ def _prepare_train_pool_2(
         max_dur = 30.0,
     )
     reserve_oral = _sample_stem_excluding(
-        count = 20,
+        count = 28,
         seed = 8404,
         langs = langs18,
         question_types = ("oral_conceptual",),
@@ -1112,6 +1303,8 @@ def _extract_tar_images(
     count: int,
     out_dir: Path,
     start_index: int,
+    skip: int = 0,
+    sid_prefix: str = "t84-p3-img",
 ) -> list[dict]:
     """流式遍历本地 tar.gz / tgz 压缩包抽取前 count 张合规自然场景图片，不解包整个归档。"""
     from PIL import Image
@@ -1119,6 +1312,7 @@ def _extract_tar_images(
     if not archive_path.exists():
         raise FileNotFoundError(f"本地自然图归档不存在：{archive_path}")
     results: list[dict] = []
+    matched = 0
     with tarfile.open(name = str(archive_path), mode = "r:gz") as tf:
         for member in tf:
             if len(results) >= count:
@@ -1139,8 +1333,11 @@ def _extract_tar_images(
                 continue
             if min(img.width, img.height) < 128:
                 continue
+            matched += 1
+            if matched <= skip:
+                continue
             rgb = img.convert(mode = "RGB") if img.mode != "RGB" else img
-            sid = f"t84-p3-img-{start_index + len(results):03d}"
+            sid = f"{sid_prefix}-{start_index + len(results):03d}"
             meta = mm_media.prepare_image(image = rgb, out_path = out_dir / f"{sid}.png")
             results.append({
                 "sample_id": sid,
@@ -1280,9 +1477,32 @@ def _prepare_train_pool_3(
             count = 224,
             out_dir = img_dir,
             start_index = len(img_rows),
+            skip = 56,
         ))
 
-    # 144 段 15–60s 纯视觉消音视频
+    # 32 张自然场景备用裸图（16 open_images + 16 crossmodal，跳过主样本区间）
+    reserve_images: list[dict] = []
+    openimages_res_skip = (56 + 224) if skip_hf_images else 56
+    reserve_images.extend(_extract_tar_images(
+        archive_path = openimages_tar,
+        tag = "open_images_val",
+        count = 16,
+        out_dir = img_dir,
+        start_index = len(reserve_images),
+        skip = openimages_res_skip,
+        sid_prefix = "t84-p3-resimg",
+    ))
+    reserve_images.extend(_extract_tar_images(
+        archive_path = crossmodal_tgz,
+        tag = "crossmodal_3600",
+        count = 16,
+        out_dir = img_dir,
+        start_index = len(reserve_images),
+        skip = 56,
+        sid_prefix = "t84-p3-resimg",
+    ))
+
+    # 144 段 15–60s 纯视觉消音视频 + 20 条备用视频
     silent_cands = [
         r for r in video_rows
         if 15.0 <= r["duration"] <= 60.0
@@ -1300,7 +1520,7 @@ def _prepare_train_pool_3(
     vid_dir.mkdir(parents = True, exist_ok = True)
     picked_videos: list[dict] = []
     cursors = {k: 0 for k in src_keys}
-    target_vid_total = 144 + 12  # 含 12 条备用
+    target_vid_total = 144 + 20  # 含 20 条备用（合计 Pool 3 备用 52 >= 48）
     while len(picked_videos) < target_vid_total:
         progressed = False
         for src in src_keys:
@@ -1355,11 +1575,15 @@ def _prepare_train_pool_3(
     for idx, r in enumerate(main_videos):
         r["lang"] = langs18[idx % len(langs18)]
         r["thinking"] = (idx % 2 == 0)
+    for idx, r in enumerate(reserve_images):
+        r["lang"] = langs18[idx % len(langs18)]
+        r["thinking"] = (idx % 2 == 0)
+        r["is_reserve"] = True
     for idx, r in enumerate(reserve_videos):
         r["lang"] = langs18[idx % len(langs18)]
         r["thinking"] = (idx % 2 == 0)
 
-    return img_rows + main_videos, reserve_videos
+    return img_rows + main_videos, reserve_images + reserve_videos
 
 
 def _prepare_train_pool_4(
@@ -1372,10 +1596,10 @@ def _prepare_train_pool_4(
     used_clip_ids: set[str],
     workers: int,
 ) -> tuple[list[dict], list[dict]]:
-    """Pool 4（640 题）：严格只用 zh/ja/ko 15–90s av 视频（214/213/213），thinking 1:1。"""
+    """Pool 4（640 题）：严格只用 zh/ja/ko 15 <= duration < 90s av 视频（214/213/213），thinking 1:1。"""
     p4_by_lang: dict[str, list[dict]] = defaultdict(list)
     for row in video_rows:
-        if row["lang"] not in CJK_LANGS or not (15.0 <= row["duration"] <= 90.0):
+        if row["lang"] not in CJK_LANGS or not (15.0 <= row["duration"] < 90.0):
             continue
         if _is_video_used(cand = row, used_video_keys = used_video_keys, used_clip_ids = used_clip_ids):
             continue
@@ -1413,7 +1637,7 @@ def _prepare_train_pool_4(
 
     reserve = _pick_videos_for_spec(
         candidates_by_lang = p4_by_lang,
-        quotas = [("zh", 8), ("ja", 8), ("ko", 8)],
+        quotas = [("zh", 22), ("ja", 22), ("ko", 22)],
         used_video_keys = used_video_keys,
         used_clip_ids = used_clip_ids,
         rng = rng,
@@ -1429,9 +1653,113 @@ def _prepare_train_pool_4(
             extra = {"is_reserve": True},
         ),
         workers = workers,
+        allow_shortfall = True,
     )
+    if len(reserve) < 64:
+        for fallback_lang in ("zh", "ko", "ja"):
+            if len(reserve) >= 66:
+                break
+            reserve.extend(_pick_videos_for_spec(
+                candidates_by_lang = p4_by_lang,
+                quotas = [(fallback_lang, 66 - len(reserve))],
+                used_video_keys = used_video_keys,
+                used_clip_ids = used_clip_ids,
+                rng = rng,
+                materialize_fn = lambda c: _materialize_av_record(
+                    cand = c,
+                    sid = next_sid(prefix = f"t84-p4-res-{c['lang']}"),
+                    pool = 4,
+                    task_group = "4",
+                    thinking = True,
+                    out_dir = out_dir,
+                    model_dir = model_dir,
+                    tmp_dir = tmp_dir,
+                    extra = {"is_reserve": True},
+                ),
+                workers = workers,
+                allow_shortfall = True,
+            ))
     _assign_balanced_thinking(rows = reserve, group_key = lambda r: r["lang"])
     return picked, reserve
+
+
+def select_5b_av_adaptive(
+    cands_5b: dict[str, list[dict]],
+    used_video_keys: set[tuple[str, str]],
+    used_clip_ids: set[str],
+    rng: random.Random,
+    materialize_fn,
+    workers: int = 4,
+    target_total: int = 160,
+) -> list[dict]:
+    """为 5B av 严格从 zh/ja/ko 抽取 target_total 条：ja 按可用量 85% 动态封顶 52，缺口平分给 zh 与 ko。"""
+    ja_avail = sum(
+        1 for c in cands_5b.get("ja", [])
+        if not _is_video_used(cand = c, used_video_keys = used_video_keys, used_clip_ids = used_clip_ids)
+    )
+    ja_quota = min(52, max(0, int(ja_avail * 0.85)))
+    got_ja = _pick_videos_for_spec(
+        candidates_by_lang = cands_5b,
+        quotas = [("ja", ja_quota)],
+        used_video_keys = used_video_keys,
+        used_clip_ids = used_clip_ids,
+        rng = rng,
+        materialize_fn = materialize_fn,
+        workers = workers,
+        shuffle = False,
+        allow_shortfall = True,
+    )
+
+    remaining = target_total - len(got_ja)
+    zh_need = (remaining // 2) + (remaining % 2)
+    ko_need = remaining // 2
+
+    got_zh = _pick_videos_for_spec(
+        candidates_by_lang = cands_5b,
+        quotas = [("zh", zh_need)],
+        used_video_keys = used_video_keys,
+        used_clip_ids = used_clip_ids,
+        rng = rng,
+        materialize_fn = materialize_fn,
+        workers = workers,
+        allow_shortfall = True,
+    )
+    ko_target = ko_need + max(0, zh_need - len(got_zh))
+    got_ko = _pick_videos_for_spec(
+        candidates_by_lang = cands_5b,
+        quotas = [("ko", ko_target)],
+        used_video_keys = used_video_keys,
+        used_clip_ids = used_clip_ids,
+        rng = rng,
+        materialize_fn = materialize_fn,
+        workers = workers,
+        allow_shortfall = True,
+    )
+
+    rows = got_zh + got_ko + got_ja
+    if len(rows) < target_total:
+        for fallback_lang in ("zh", "ko", "ja"):
+            if len(rows) >= target_total:
+                break
+            rows.extend(_pick_videos_for_spec(
+                candidates_by_lang = cands_5b,
+                quotas = [(fallback_lang, target_total - len(rows))],
+                used_video_keys = used_video_keys,
+                used_clip_ids = used_clip_ids,
+                rng = rng,
+                materialize_fn = materialize_fn,
+                workers = workers,
+                shuffle = (fallback_lang != "ja"),
+                allow_shortfall = True,
+            ))
+
+    if len(rows) < target_total:
+        raise RuntimeError(f"Pool 5B av 严格 CJK 合格视频不足：{len(rows)} < {target_total}")
+    rows = rows[:target_total]
+    for item in rows:
+        if item.get("lang") not in CJK_LANGS:
+            raise AssertionError(f"5B av 混入非 CJK 语种：{item.get('lang')}")
+    return rows
 
 
 def _prepare_train_pool_5(
@@ -1518,9 +1846,9 @@ def _prepare_train_pool_5(
             cjk_5a_cands[row["lang"]].append(row)
     seq_5a = {"n": 0}
 
-    def next_5a_sid(lang: str) -> str:
+    def next_5a_sid(lang: str, prefix: str = "t84-5a-av") -> str:
         seq_5a["n"] += 1
-        return f"t84-5a-av-{lang}-{seq_5a['n']:03d}"
+        return f"{prefix}-{lang}-{seq_5a['n']:03d}"
 
     rows_5a_av = _pick_videos_for_spec(
         candidates_by_lang = cjk_5a_cands,
@@ -1548,7 +1876,7 @@ def _prepare_train_pool_5(
             item["split_mode"] = "arbitrary_word" if ((li + j) % 2 == 0) else "pause_clause"
             item["question_style"] = "short_makesense" if (j % 5 == 4) else "verbatim_explicit"
 
-    # 3. 5B 候选收集（90-480s；先挑 5B av 160 条 zh=54, ko=54, ja=52，再从剩余长视频挑 5B audio 160 条）
+    # 3. 5B 候选收集（90-480s；先挑严格 CJK 5B av 160 条：ja 动态上限 + 缺口平分给 zh/ko，再从剩余长视频挑 5B audio 160 条）
     cands_5b: dict[str, list[dict]] = defaultdict(list)
     allowed_5b = set(POOL5B_AUDIO_LANGS) | set(CJK_LANGS)
     for row in video_rows:
@@ -1572,9 +1900,9 @@ def _prepare_train_pool_5(
 
     seq_5b_av = {"n": 0}
 
-    def next_5b_av_sid(lang: str) -> str:
+    def next_5b_av_sid(lang: str, prefix: str = "t84-5b-av") -> str:
         seq_5b_av["n"] += 1
-        return f"t84-5b-av-{lang}-{seq_5b_av['n']:03d}"
+        return f"{prefix}-{lang}-{seq_5b_av['n']:03d}"
 
     # 对日语长视频优先排入原带标点、不够再用缺标点且标 needs_asr_punct = True
     ja_with_punct = [c for c in cands_5b.get("ja", []) if not _needs_asr_punct(lang = "ja", transcript = c["transcript"], task_group = "5B")]
@@ -1583,10 +1911,8 @@ def _prepare_train_pool_5(
     rng.shuffle(ja_no_punct)
     cands_5b["ja"] = ja_with_punct + ja_no_punct
 
-    # 避免 pick_videos 再次 shuffle 打乱 ja 优先级：分开挑或先保底
-    rows_5b_av = _pick_videos_for_spec(
-        candidates_by_lang = cands_5b,
-        quotas = [("zh", 54), ("ko", 54), ("ja", 52)],
+    rows_5b_av = select_5b_av_adaptive(
+        cands_5b = cands_5b,
         used_video_keys = used_video_keys,
         used_clip_ids = used_clip_ids,
         rng = rng,
@@ -1604,6 +1930,7 @@ def _prepare_train_pool_5(
             },
         ),
         workers = workers,
+        target_total = 160,
     )
 
     # 4. 5B 纯音频 160 题（en, ko, ru, zh, ja, es 均衡分层抽取，绝不复用 video_key）
@@ -1640,28 +1967,135 @@ def _prepare_train_pool_5(
     if len(rows_5b_aud) < 160:
         raise RuntimeError(f"Pool 5B 纯音频长视频不足：{len(rows_5b_aud)} < 160")
 
-    # Pool 5 少量备用候选（防对齐偶发失败）
+    # 5. Pool 5 备用候选：5A (>=32: 20 audio + 18 CJK av) 与 5B (>=32: 16 audio + 16 zh/ko av)
     reserve_rows: list[dict] = []
+
+    res_5a_aud_raw = prepare_pools._select_and_extract_v2b(
+        buckets = v2b_5a_clean,
+        langs = langs10,
+        count = 20,
+        out_dir = p5a_aud_dir,
+        prefix = "t84-5a-resaud",
+        shard_dir = shard_dir,
+        rng = rng,
+        used_v2b_ids = used_v2b_ids,
+        min_dur = 6.0,
+        max_dur = 30.0,
+    )
+    for j, item in enumerate(res_5a_aud_raw):
+        reserve_rows.append({
+            **item,
+            "pool": 5,
+            "task_group": "5A",
+            "media_type": "audio",
+            "modality": "audio",
+            "thinking": True,
+            "origin_shift_s": 0.0,
+            "split_mode": "pause_clause" if j % 2 == 0 else "arbitrary_word",
+            "question_style": "short_makesense" if j % 5 == 4 else "verbatim_explicit",
+            "source_transcript": item["transcript"],
+            "is_reserve": True,
+        })
+
     reserve_5a_av = _pick_videos_for_spec(
         candidates_by_lang = cjk_5a_cands,
-        quotas = [("zh", 4), ("ja", 4), ("ko", 4)],
+        quotas = [("zh", 6), ("ja", 6), ("ko", 6)],
         used_video_keys = used_video_keys,
         used_clip_ids = used_clip_ids,
         rng = rng,
         materialize_fn = lambda c: _materialize_av_record(
             cand = c,
-            sid = next_5a_sid(lang = c["lang"]),
+            sid = next_5a_sid(lang = c["lang"], prefix = "t84-5a-resav"),
             pool = 5,
             task_group = "5A",
             thinking = True,
             out_dir = p5a_av_dir,
             model_dir = model_dir,
             tmp_dir = tmp_dir,
-            extra = {"is_reserve": True, "split_mode": "pause_clause", "question_style": "verbatim_explicit"},
+            extra = {"is_reserve": True},
         ),
         workers = workers,
+        allow_shortfall = True,
     )
+    for j, item in enumerate(reserve_5a_av):
+        item["split_mode"] = "arbitrary_word" if j % 2 == 0 else "pause_clause"
+        item["question_style"] = "short_makesense" if j % 5 == 4 else "verbatim_explicit"
     reserve_rows.extend(reserve_5a_av)
+
+    # 5B av 备用（16 条，严格 zh/ko）
+    reserve_5b_av = _pick_videos_for_spec(
+        candidates_by_lang = cands_5b,
+        quotas = [("zh", 8), ("ko", 8)],
+        used_video_keys = used_video_keys,
+        used_clip_ids = used_clip_ids,
+        rng = rng,
+        materialize_fn = lambda c: _materialize_av_record(
+            cand = c,
+            sid = next_5b_av_sid(lang = c["lang"], prefix = "t84-5b-resav"),
+            pool = 5,
+            task_group = "5B",
+            thinking = True,
+            out_dir = p5b_av_dir,
+            model_dir = model_dir,
+            tmp_dir = tmp_dir,
+            extra = {"is_reserve": True, "needs_asr_punct": False},
+        ),
+        workers = workers,
+        allow_shortfall = True,
+    )
+    if len(reserve_5b_av) < 16:
+        for fallback_lang in ("zh", "ko"):
+            if len(reserve_5b_av) >= 16:
+                break
+            reserve_5b_av.extend(_pick_videos_for_spec(
+                candidates_by_lang = cands_5b,
+                quotas = [(fallback_lang, 16 - len(reserve_5b_av))],
+                used_video_keys = used_video_keys,
+                used_clip_ids = used_clip_ids,
+                rng = rng,
+                materialize_fn = lambda c: _materialize_av_record(
+                    cand = c,
+                    sid = next_5b_av_sid(lang = c["lang"], prefix = "t84-5b-resav"),
+                    pool = 5,
+                    task_group = "5B",
+                    thinking = True,
+                    out_dir = p5b_av_dir,
+                    model_dir = model_dir,
+                    tmp_dir = tmp_dir,
+                    extra = {"is_reserve": True, "needs_asr_punct": False},
+                ),
+                workers = workers,
+                allow_shortfall = True,
+            ))
+    reserve_rows.extend(reserve_5b_av)
+
+    # 5B 纯音频备用（16 条，优先从剩余长视频按 POOL5B_AUDIO_LANGS 轮转抽取，跳过已耗尽语种）
+    res_5b_aud: list[dict] = []
+    while len(res_5b_aud) < 16:
+        progressed = False
+        for lang in POOL5B_AUDIO_LANGS:
+            if len(res_5b_aud) >= 16:
+                break
+            bucket = rem_5b[lang]
+            while cursors[lang] < len(bucket):
+                cand = bucket[cursors[lang]]
+                cursors[lang] += 1
+                if _is_video_used(cand = cand, used_video_keys = used_video_keys, used_clip_ids = used_clip_ids):
+                    continue
+                _mark_video_used(cand = cand, used_video_keys = used_video_keys, used_clip_ids = used_clip_ids)
+                sid = f"t84-5b-resaud-{lang}-{len(res_5b_aud):03d}"
+                item = _extract_5b_audio_record(cand = cand, sid = sid, out_dir = p5b_aud_dir)
+                if item is None:
+                    continue
+                item["is_reserve"] = True
+                item["needs_asr_punct"] = _needs_asr_punct(lang = cand["lang"], transcript = cand["transcript"], task_group = "5B")
+                res_5b_aud.append(item)
+                progressed = True
+                break
+        if not progressed:
+            break
+    reserve_rows.extend(res_5b_aud)
+
     return rows_5a_aud + rows_5a_av + rows_5b_aud + rows_5b_av, reserve_rows
 
 
@@ -1714,8 +2148,42 @@ def verify_t84_raw_invariants(
     }
 
 
+def _register_used_rows(
+    rows: list[dict],
+    used_replay_ids: set[str],
+    used_v2b_ids: set[str],
+    used_video_keys: set[tuple[str, str]],
+    used_clip_ids: set[str],
+    used_stem_keys: set[tuple[str, str, str, str]],
+) -> None:
+    """将已缓存池中的样本标识登记到全局去重集合，保证后续分池绝对零重合。"""
+    for row in rows:
+        if row.get("source_sample_id"):
+            used_replay_ids.add(str(row["source_sample_id"]))
+        for key in ("v2b_sample_id", "utt_id"):
+            if row.get(key):
+                used_v2b_ids.add(str(row[key]))
+        if row.get("topic_id") and row.get("question_type") and row.get("difficulty"):
+            used_stem_keys.add((
+                str(row.get("lang") or ""),
+                str(row["topic_id"]),
+                str(row["question_type"]),
+                str(row["difficulty"]),
+            ))
+        if row.get("clip_id"):
+            _mark_video_used(
+                cand = {
+                    "clip_id": row["clip_id"],
+                    "source_dir": row.get("source_dir") or row.get("source") or "",
+                    "source": row.get("source") or row.get("source_dir") or "",
+                },
+                used_video_keys = used_video_keys,
+                used_clip_ids = used_clip_ids,
+            )
+
+
 def _cmd_prepare_raw(args: argparse.Namespace) -> dict:
-    """阶段 A：纯 CPU + HF Parquet 缓存，生成 eval_av_180_raw.jsonl 与 pools_3200_raw.jsonl。"""
+    """阶段 A：纯 CPU + HF Parquet 缓存，生成 eval_av_180_raw.jsonl 与 pools_3200_raw.jsonl（支持分池断点缓存）。"""
     out_root = Path(args.out_root)
     raw_dir = out_root / "raw"
     media_dir = out_root / "media"
@@ -1725,13 +2193,22 @@ def _cmd_prepare_raw(args: argparse.Namespace) -> dict:
     media_dir.mkdir(parents = True, exist_ok = True)
 
     eval_raw_path = raw_dir / "eval_av_180_raw.jsonl"
+    eval_res_path = raw_dir / "eval_av_180_reserve.jsonl"
     train_raw_path = raw_dir / "pools_3200_raw.jsonl"
+    train_res_path = raw_dir / "pools_3200_reserve.jsonl"
     summary_path = raw_dir / "raw_summary.json"
-    if not args.overwrite and eval_raw_path.exists() and train_raw_path.exists() and summary_path.exists():
+    if (
+        not args.overwrite
+        and eval_raw_path.exists()
+        and eval_res_path.exists()
+        and train_raw_path.exists()
+        and train_res_path.exists()
+        and summary_path.exists()
+        and _eval_reserve_complete(reserve_rows = read_jsonl(path = eval_res_path))
+    ):
         print(f"跳过 prepare-raw（已存在 {eval_raw_path} 与 {train_raw_path}）。", flush = True)
         return json.loads(s = summary_path.read_text(encoding = "utf-8"))
 
-    rng = random.Random(x = args.seed)
     exclusions = load_t84_exclusions(
         t72_path = args.t72_makesense,
         t81_110_path = args.t81_110,
@@ -1746,93 +2223,177 @@ def _cmd_prepare_raw(args: argparse.Namespace) -> dict:
     used_clip_ids: set[str] = set(exclusions["clip_ids"])
     used_stem_keys: set[tuple[str, str, str, str]] = set(exclusions["stem_keys"])
 
-    print("[0/5] 扫描 #75 视频池并最先隔离 180 题多语种 av 验证集...", flush = True)
-    video_rows = _collect_all_video_rows(video_base = args.video_base)
-    eval_rows, eval_reserve = _prepare_eval_av_180(
-        video_rows = video_rows,
-        video_base = args.video_base,
-        media_dir = media_dir,
-        model_dir = args.model_dir,
-        tmp_dir = tmp_dir,
-        rng = rng,
-        used_video_keys = used_video_keys,
-        used_clip_ids = used_clip_ids,
-        workers = args.workers,
-    )
-    write_jsonl(path = eval_raw_path, rows = eval_rows)
-    write_jsonl(path = raw_dir / "eval_av_180_reserve.jsonl", rows = eval_reserve)
+    video_rows_cache: list[dict] | None = None
+    v2b_18_cache: dict[str, list[dict]] | None = None
 
-    print("[1/5] 准备 Pool 1（640 题文本与 STEM）...", flush = True)
-    p1_rows, p1_res = _prepare_train_pool_1(
-        replay_dir = args.replay_dir,
-        rng = rng,
-        used_replay_ids = used_replay_ids,
-        used_stem_keys = used_stem_keys,
-    )
+    def get_video_rows() -> list[dict]:
+        nonlocal video_rows_cache
+        if video_rows_cache is None:
+            print("扫描 #75 视频清单...", flush = True)
+            video_rows_cache = _collect_all_video_rows(video_base = args.video_base)
+        return video_rows_cache
 
-    print("[2/5] 扫描 v2b 清单并准备 Pool 2（640 题纯语音）...", flush = True)
-    v2b_18 = prepare_pools._collect_v2b_buckets(
-        manifest_path = args.v2b_manifest,
-        langs = set(selfplay.TARGET_LANGS_18),
-        min_dur = 1.5,
-        max_dur = 30.0,
-        exclusions = exclusions,
-    )
-    p2_rows, p2_res = _prepare_train_pool_2(
-        replay_dir = args.replay_dir,
-        v2b_18 = v2b_18,
-        shard_dir = args.v2b_shard_dir,
-        media_dir = media_dir,
-        rng = rng,
-        used_replay_ids = used_replay_ids,
-        used_v2b_ids = used_v2b_ids,
-        used_stem_keys = used_stem_keys,
-    )
+    def get_v2b_18() -> dict[str, list[dict]]:
+        nonlocal v2b_18_cache
+        if v2b_18_cache is None:
+            print("扫描 v2b 真人语音清单...", flush = True)
+            v2b_18_cache = prepare_pools._collect_v2b_buckets(
+                manifest_path = args.v2b_manifest,
+                langs = set(selfplay.TARGET_LANGS_18),
+                min_dur = 1.5,
+                max_dur = 30.0,
+                exclusions = exclusions,
+            )
+        return v2b_18_cache
 
-    print("[3/5] 准备 Pool 3（480 题：336 裸图 + 144 消音视频）...", flush = True)
-    p3_rows, p3_res = _prepare_train_pool_3(
-        video_rows = video_rows,
-        media_dir = media_dir,
-        parquet_cache_dir = parquet_cache,
-        openimages_tar = args.openimages_tar,
-        crossmodal_tgz = args.crossmodal_tgz,
-        rng = rng,
-        used_video_keys = used_video_keys,
-        used_clip_ids = used_clip_ids,
-        skip_hf_images = bool(args.skip_hf_images),
-    )
+    def register(rows: list[dict]) -> None:
+        _register_used_rows(
+            rows = rows,
+            used_replay_ids = used_replay_ids,
+            used_v2b_ids = used_v2b_ids,
+            used_video_keys = used_video_keys,
+            used_clip_ids = used_clip_ids,
+            used_stem_keys = used_stem_keys,
+        )
 
-    print("[4/5] 准备 Pool 4（640 题：严格 CJK 音画联合问答）...", flush = True)
-    p4_rows, p4_res = _prepare_train_pool_4(
-        video_rows = video_rows,
-        media_dir = media_dir,
-        model_dir = args.model_dir,
-        tmp_dir = tmp_dir,
-        rng = rng,
-        used_video_keys = used_video_keys,
-        used_clip_ids = used_clip_ids,
-        workers = args.workers,
-    )
+    # [0/5] eval_av_180（支持复用已有 180 题主验证集并自动增补缺少的 5A/5B 备用）
+    if not args.overwrite and eval_raw_path.exists():
+        eval_rows = read_jsonl(path = eval_raw_path)
+        if len(eval_rows) == 180:
+            eval_reserve = read_jsonl(path = eval_res_path) if eval_res_path.exists() else []
+            register(rows = eval_rows + eval_reserve)
+            if not _eval_reserve_complete(reserve_rows = eval_reserve):
+                print("[0/5] 复用已抽好的 eval_av_180_raw.jsonl，并增补缺少的 4/5A/5B 备用池...", flush = True)
+                eval_reserve = _top_up_eval_reserve(
+                    existing_reserve = eval_reserve,
+                    video_rows = get_video_rows(),
+                    video_base = args.video_base,
+                    media_dir = media_dir,
+                    model_dir = args.model_dir,
+                    tmp_dir = tmp_dir,
+                    rng = random.Random(x = args.seed + 50),
+                    used_video_keys = used_video_keys,
+                    used_clip_ids = used_clip_ids,
+                    workers = args.workers,
+                )
+                write_jsonl(path = eval_res_path, rows = eval_reserve)
+            else:
+                print(f"[0/5] 复用缓存：{eval_raw_path}（{len(eval_rows)} 主 + {len(eval_reserve)} 备用）", flush = True)
+        else:
+            eval_rows = []
+            eval_reserve = []
+    else:
+        eval_rows = []
+        eval_reserve = []
 
-    print("[5/5] 准备 Pool 5（800 题：480 5A + 320 5B）...", flush = True)
-    v2b_10 = {
-        lang: [r for r in v2b_18.get(lang, []) if 6.0 <= float(r["duration_s"]) <= 30.0]
-        for lang in selfplay.ALIGNER_LANGS_10
+    if len(eval_rows) != 180:
+        print("[0/5] 扫描 #75 视频池并最先隔离 180 题多语种 av 验证集...", flush = True)
+        eval_rows, eval_reserve = _prepare_eval_av_180(
+            video_rows = get_video_rows(),
+            video_base = args.video_base,
+            media_dir = media_dir,
+            model_dir = args.model_dir,
+            tmp_dir = tmp_dir,
+            rng = random.Random(x = args.seed),
+            used_video_keys = used_video_keys,
+            used_clip_ids = used_clip_ids,
+            workers = args.workers,
+        )
+        write_jsonl(path = eval_raw_path, rows = eval_rows)
+        write_jsonl(path = eval_res_path, rows = eval_reserve)
+
+    # [1/5]..[5/5] 分池缓存读取或执行
+    pool_results: dict[int, tuple[list[dict], list[dict]]] = {}
+    pool_labels = {
+        1: "Pool 1（640 题文本与 STEM）",
+        2: "Pool 2（640 题纯语音）",
+        3: "Pool 3（480 题：336 裸图 + 144 消音视频）",
+        4: "Pool 4（640 题：严格 CJK 音画联合问答）",
+        5: "Pool 5（800 题：480 5A + 320 5B）",
     }
-    p5_rows, p5_res = _prepare_train_pool_5(
-        v2b_10 = v2b_10,
-        video_rows = video_rows,
-        video_base = args.video_base,
-        shard_dir = args.v2b_shard_dir,
-        media_dir = media_dir,
-        model_dir = args.model_dir,
-        tmp_dir = tmp_dir,
-        rng = rng,
-        used_v2b_ids = used_v2b_ids,
-        used_video_keys = used_video_keys,
-        used_clip_ids = used_clip_ids,
-        workers = args.workers,
-    )
+    for pool_id in (1, 2, 3, 4, 5):
+        p_raw_path = raw_dir / f"pool_{pool_id}_raw.jsonl"
+        p_res_path = raw_dir / f"pool_{pool_id}_reserve.jsonl"
+        if not args.overwrite and p_raw_path.exists() and p_res_path.exists():
+            p_rows = read_jsonl(path = p_raw_path)
+            p_res = read_jsonl(path = p_res_path)
+            register(rows = p_rows + p_res)
+            pool_results[pool_id] = (p_rows, p_res)
+            print(f"[{pool_id}/5] 复用缓存：{p_raw_path}（{len(p_rows)} 主 + {len(p_res)} 备用）", flush = True)
+            continue
+
+        print(f"[{pool_id}/5] 准备 {pool_labels[pool_id]}...", flush = True)
+        pool_rng = random.Random(x = args.seed + pool_id * 100)
+        if pool_id == 1:
+            p_rows, p_res = _prepare_train_pool_1(
+                replay_dir = args.replay_dir,
+                rng = pool_rng,
+                used_replay_ids = used_replay_ids,
+                used_stem_keys = used_stem_keys,
+            )
+        elif pool_id == 2:
+            p_rows, p_res = _prepare_train_pool_2(
+                replay_dir = args.replay_dir,
+                v2b_18 = get_v2b_18(),
+                shard_dir = args.v2b_shard_dir,
+                media_dir = media_dir,
+                rng = pool_rng,
+                used_replay_ids = used_replay_ids,
+                used_v2b_ids = used_v2b_ids,
+                used_stem_keys = used_stem_keys,
+            )
+        elif pool_id == 3:
+            p_rows, p_res = _prepare_train_pool_3(
+                video_rows = get_video_rows(),
+                media_dir = media_dir,
+                parquet_cache_dir = parquet_cache,
+                openimages_tar = args.openimages_tar,
+                crossmodal_tgz = args.crossmodal_tgz,
+                rng = pool_rng,
+                used_video_keys = used_video_keys,
+                used_clip_ids = used_clip_ids,
+                skip_hf_images = bool(args.skip_hf_images),
+            )
+        elif pool_id == 4:
+            p_rows, p_res = _prepare_train_pool_4(
+                video_rows = get_video_rows(),
+                media_dir = media_dir,
+                model_dir = args.model_dir,
+                tmp_dir = tmp_dir,
+                rng = pool_rng,
+                used_video_keys = used_video_keys,
+                used_clip_ids = used_clip_ids,
+                workers = args.workers,
+            )
+        else:
+            v2b_18 = get_v2b_18()
+            v2b_10 = {
+                lang: [r for r in v2b_18.get(lang, []) if 6.0 <= float(r["duration_s"]) <= 30.0]
+                for lang in selfplay.ALIGNER_LANGS_10
+            }
+            p_rows, p_res = _prepare_train_pool_5(
+                v2b_10 = v2b_10,
+                video_rows = get_video_rows(),
+                video_base = args.video_base,
+                shard_dir = args.v2b_shard_dir,
+                media_dir = media_dir,
+                model_dir = args.model_dir,
+                tmp_dir = tmp_dir,
+                rng = pool_rng,
+                used_v2b_ids = used_v2b_ids,
+                used_video_keys = used_video_keys,
+                used_clip_ids = used_clip_ids,
+                workers = args.workers,
+            )
+        write_jsonl(path = p_raw_path, rows = p_rows)
+        write_jsonl(path = p_res_path, rows = p_res)
+        pool_results[pool_id] = (p_rows, p_res)
+
+    p1_rows, p1_res = pool_results[1]
+    p2_rows, p2_res = pool_results[2]
+    p3_rows, p3_res = pool_results[3]
+    p4_rows, p4_res = pool_results[4]
+    p5_rows, p5_res = pool_results[5]
 
     train_rows = p1_rows + p2_rows + p3_rows + p4_rows + p5_rows
     train_reserve = p1_res + p2_res + p3_res + p4_res + p5_res
@@ -1842,16 +2403,27 @@ def _cmd_prepare_raw(args: argparse.Namespace) -> dict:
         exclusions = exclusions,
     )
     write_jsonl(path = train_raw_path, rows = train_rows)
-    write_jsonl(path = raw_dir / "pools_3200_reserve.jsonl", rows = train_reserve)
+    write_jsonl(path = train_res_path, rows = train_reserve)
 
     summary = {
         "seed": args.seed,
         "invariants": inv,
         "eval_by_slice": dict(Counter(r["eval_slice"] for r in eval_rows)),
         "eval_by_group": dict(Counter(r["task_group"] for r in eval_rows)),
+        "eval_reserve_by_slice_group": {
+            f"{k[0]}|{k[1]}": v
+            for k, v in sorted(Counter((r["eval_slice"], str(r["task_group"])) for r in eval_reserve).items())
+        },
         "train_by_pool": dict(Counter(r["pool"] for r in train_rows)),
+        "train_reserve_by_bucket": {
+            str(k): v
+            for k, v in sorted(Counter(bucket_key_of(item = r) for r in train_reserve).items(), key = lambda kv: str(kv[0]))
+        },
         "train_p4_langs": dict(Counter(r["lang"] for r in p4_rows)),
-        "train_p5_groups": dict(Counter((r["task_group"], r["media_type"]) for r in p5_rows)),
+        "train_p5_groups": {
+            f"{k[0]}|{k[1]}": v
+            for k, v in sorted(Counter((r["task_group"], r["media_type"]) for r in p5_rows).items())
+        },
         "needs_asr_punct": sum(1 for r in eval_rows + train_rows if r.get("needs_asr_punct")),
     }
     mm_media.write_json(path = summary_path, data = summary)
@@ -2475,30 +3047,94 @@ def split_into_8_rounds(items_3200: list[dict], seed: int = 1234) -> list[list[d
     return rounds
 
 
+EVAL_EXPECTED_BUCKETS = {
+    ("in_domain_cjk", 4): 36,
+    ("in_domain_cjk", "5A"): 15,
+    ("in_domain_cjk", "5B"): 9,
+    ("ood_en", 4): 18,
+    ("ood_en", "5A"): 6,
+    ("ood_en", "5B"): 6,
+    ("ood_other", 4): 54,
+    ("ood_other", "5A"): 24,
+    ("ood_other", "5B"): 12,
+}
+
+TRAIN_EXPECTED_BUCKETS = {
+    1: 640,
+    2: 640,
+    3: 480,
+    4: 640,
+    "5A": 480,
+    "5B": 320,
+}
+
+
+def _pick_best_reserve(
+    cands: list[dict],
+    ref: dict | None,
+    cur: list[dict],
+) -> dict:
+    """从同桶备选列表中挑选最匹配失败样本特征（media_type / thinking / lang / source_kind）的替补项并移除。"""
+    if ref is not None:
+        best_idx = max(
+            range(len(cands)),
+            key = lambda idx: (
+                1 if cands[idx].get("media_type") == ref.get("media_type") else 0,
+                1 if bool(cands[idx].get("thinking")) == bool(ref.get("thinking")) else 0,
+                1 if cands[idx].get("source_kind") == ref.get("source_kind") else 0,
+                1 if cands[idx].get("lang") == ref.get("lang") else 0,
+                1 if cands[idx].get("split_mode") == ref.get("split_mode") else 0,
+                -idx,
+            ),
+        )
+        return cands.pop(best_idx)
+    think_true = sum(1 for item in cur if item.get("thinking"))
+    want_think = think_true <= (len(cur) - think_true)
+    best_idx = max(
+        range(len(cands)),
+        key = lambda idx: (1 if bool(cands[idx].get("thinking")) == want_think else 0, -idx),
+    )
+    return cands.pop(best_idx)
+
+
 def _substitute_failed_items(
     built_items: list[dict],
-    expected_counts: dict[int, int],
+    expected_counts: dict,
     reserve_built: list[dict],
+    raw_items: list[dict] | None = None,
 ) -> list[dict]:
-    """当造题/TTS/打轴出现偶发失败时，按类别与语种优先从备用池自动替补以保齐 3,200 / 180 条。"""
-    by_pool: dict[int, list[dict]] = defaultdict(list)
+    """按细分任务桶（1, 2, 3, 4, '5A', '5B' 或 eval 切片桶）精确替补失败样本，确保 5A/5B 绝不串桶。"""
+    sample_key = next(iter(expected_counts.keys()), None)
+    key_fn = eval_bucket_key_of if isinstance(sample_key, tuple) else bucket_key_of
+
+    by_bucket: dict = defaultdict(list)
     for item in built_items:
-        by_pool[int(item["pool"])].append(item)
-    res_by_pool: dict[int, list[dict]] = defaultdict(list)
+        by_bucket[key_fn(item = item)].append(item)
+    res_by_bucket: dict = defaultdict(list)
     for item in reserve_built:
-        res_by_pool[int(item["pool"])].append(item)
+        res_by_bucket[key_fn(item = item)].append(item)
+
+    failed_by_bucket: dict = defaultdict(list)
+    if raw_items is not None:
+        built_sids = {item["sample_id"] for item in built_items}
+        for row in raw_items:
+            if row["sample_id"] not in built_sids:
+                failed_by_bucket[key_fn(item = row)].append(row)
 
     out: list[dict] = []
-    for pool_id, target in sorted(expected_counts.items()):
-        cur = by_pool[pool_id]
+    for bucket_key, target in sorted(expected_counts.items(), key = lambda kv: str(kv[0])):
+        cur = list(by_bucket.get(bucket_key, []))
         if len(cur) > target:
             cur = cur[:target]
         elif len(cur) < target:
             need = target - len(cur)
-            cands = res_by_pool[pool_id]
+            cands = list(res_by_bucket.get(bucket_key, []))
             if len(cands) < need:
-                raise RuntimeError(f"Pool {pool_id} 有效样本不足且备用不足：{len(cur)} + {len(cands)} < {target}")
-            for rep in cands[:need]:
+                raise RuntimeError(f"任务桶 {bucket_key} 有效样本不足且备用不足：{len(cur)} + {len(cands)} < {target}")
+            failed_refs = list(failed_by_bucket.get(bucket_key, []))
+            for idx in range(need):
+                ref = failed_refs[idx] if idx < len(failed_refs) else None
+                rep = _pick_best_reserve(cands = cands, ref = ref, cur = cur)
                 rep_copy = dict(rep)
                 rep_copy.pop("is_reserve", None)
                 cur.append(rep_copy)
@@ -2534,12 +3170,18 @@ def _cmd_build_manifests(args: argparse.Namespace) -> dict:
     if args.dry_run:
         asr_need = [r for r in all_raw if r.get("needs_asr_punct")]
         align_jobs = _build_t84_align_jobs(rows = all_raw, out_dir = build_dir)
-        _, qgen_jobs = _build_t84_question_jobs(rows = eval_raw + train_raw, aligned_by_id = {})
-        tts_count = sum(1 for r in train_raw if int(r["pool"]) == 2 and r["source_kind"] in ("tts_free_chat", "tts_stem_oral"))
+        p14_all_dry = [r for r in all_raw if int(r["pool"]) in (1, 2, 3, 4)]
+        _, qgen_jobs = _build_t84_question_jobs(rows = p14_all_dry, aligned_by_id = {})
+        tts_count = sum(
+            1 for r in all_raw
+            if int(r["pool"]) == 2 and r.get("source_kind") in ("tts_free_chat", "tts_stem_oral")
+        )
         dry_summary = {
             "dry_run": True,
             "eval_raw": len(eval_raw),
+            "eval_reserve": len(eval_reserve),
             "train_raw": len(train_raw),
+            "train_reserve": len(train_reserve),
             "asr_punct_jobs": len(asr_need),
             "align_jobs": len(align_jobs),
             "qgen_jobs": len(qgen_jobs),
@@ -2699,8 +3341,9 @@ def _cmd_build_manifests(args: argparse.Namespace) -> dict:
     eval_built_res = build_group(raw_list = eval_reserve)
     eval_final = _substitute_failed_items(
         built_items = eval_built_main,
-        expected_counts = {4: 108, 5: 72},
+        expected_counts = EVAL_EXPECTED_BUCKETS,
         reserve_built = eval_built_res,
+        raw_items = eval_raw,
     )
 
     cascade_done_path = build_dir / "eval_cascade_refs.json"
@@ -2734,8 +3377,9 @@ def _cmd_build_manifests(args: argparse.Namespace) -> dict:
     train_built_res = build_group(raw_list = train_reserve)
     train_final = _substitute_failed_items(
         built_items = train_built_main,
-        expected_counts = {1: 640, 2: 640, 3: 480, 4: 640, 5: 800},
+        expected_counts = TRAIN_EXPECTED_BUCKETS,
         reserve_built = train_built_res,
+        raw_items = train_raw,
     )
     verify_t84_raw_invariants(eval_rows = eval_final, train_rows = train_final)
     write_jsonl(path = build_dir / "pools_3200_built.jsonl", rows = train_final)

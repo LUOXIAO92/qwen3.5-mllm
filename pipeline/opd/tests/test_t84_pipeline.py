@@ -5,8 +5,10 @@ CUDA_VISIBLE_DEVICES="" python -m unittest pipeline.opd.tests.test_t84_pipeline
 from __future__ import annotations
 
 import json
+import random
 import tempfile
 import unittest
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -727,6 +729,330 @@ class PrepareT84InvariantsTest(unittest.TestCase):
         self.assertEqual(built_5b["granularity"], "A_clause")
         self.assertIn("你听到的内容：", built_5b["teacher_content"][1]["text"])
         self.assertEqual([p["type"] for p in built_5b["teacher_content"]], ["video", "text"])
+
+    def test_5b_av_adaptive_quota_when_ja_is_scarce(self):
+        cands_5b = {
+            "ja": [
+                {"source_dir": "s", "source": "s", "clip_id": f"ja-{i}", "lang": "ja", "duration": 150.0, "transcript": "ja tx"}
+                for i in range(20)
+            ],
+            "zh": [
+                {"source_dir": "s", "source": "s", "clip_id": f"zh-{i}", "lang": "zh", "duration": 150.0, "transcript": "zh tx"}
+                for i in range(120)
+            ],
+            "ko": [
+                {"source_dir": "s", "source": "s", "clip_id": f"ko-{i}", "lang": "ko", "duration": 150.0, "transcript": "ko tx"}
+                for i in range(120)
+            ],
+            # 非 CJK 语种绝对不能被 5B av 抽走
+            "en": [
+                {"source_dir": "s", "source": "s", "clip_id": f"en-{i}", "lang": "en", "duration": 150.0, "transcript": "en tx"}
+                for i in range(50)
+            ],
+        }
+
+        def make_fake_mat(fail_ids: set[str]):
+            def _fn(cand: dict) -> dict | None:
+                if cand["clip_id"] in fail_ids:
+                    return None
+                return {
+                    "sample_id": f"5b-av-{cand['clip_id']}",
+                    "pool": 5,
+                    "task_group": "5B",
+                    "media_type": "av",
+                    "lang": cand["lang"],
+                    "clip_id": cand["clip_id"],
+                    "source_dir": cand["source_dir"],
+                }
+            return _fn
+
+        # 场景 1：20 条 ja 全部可解码时取 int(20 * 0.85) = 17 条，留 3 条备用，缺口 143 分给 zh=72, ko=71
+        used_vkeys_1: set[tuple[str, str]] = set()
+        used_cids_1: set[str] = set()
+        picked_1 = prepare_t84.select_5b_av_adaptive(
+            cands_5b = cands_5b,
+            used_video_keys = used_vkeys_1,
+            used_clip_ids = used_cids_1,
+            rng = random.Random(x = 1234),
+            materialize_fn = make_fake_mat(fail_ids = set()),
+            workers = 2,
+            target_total = 160,
+        )
+        self.assertEqual(len(picked_1), 160)
+        by_lang_1 = Counter(r["lang"] for r in picked_1)
+        self.assertEqual(dict(by_lang_1), {"zh": 72, "ko": 71, "ja": 17})
+        unused_ja_1 = [c for c in cands_5b["ja"] if c["clip_id"] not in used_cids_1]
+        self.assertEqual(len(unused_ja_1), 3)
+
+        # 场景 2：20 条 ja 中 6 条解码失败（只够产出 14 < 17），自动将 146 缺口平分为 zh=73, ko=73 且不抛异常
+        used_vkeys_2: set[tuple[str, str]] = set()
+        used_cids_2: set[str] = set()
+        picked_2 = prepare_t84.select_5b_av_adaptive(
+            cands_5b = cands_5b,
+            used_video_keys = used_vkeys_2,
+            used_clip_ids = used_cids_2,
+            rng = random.Random(x = 1234),
+            materialize_fn = make_fake_mat(fail_ids = {f"ja-{i}" for i in range(6)}),
+            workers = 2,
+            target_total = 160,
+        )
+        self.assertEqual(len(picked_2), 160)
+        by_lang_2 = Counter(r["lang"] for r in picked_2)
+        self.assertEqual(dict(by_lang_2), {"zh": 73, "ko": 73, "ja": 14})
+
+    def test_pool4_upper_bound_excludes_exact_90s(self):
+        # 构造 exact 90.0s 的稀缺 CJK 视频（应被 Pool 4 < 90.0 排除），其余均为 40.0s
+        video_rows = []
+        for lang, n_40 in (("zh", 240), ("ja", 240), ("ko", 240)):
+            if lang == "zh":
+                tx_body = "这是一段清晰的中文视频对白测试转写内容，用于检查时长边界条件。" * 4
+            elif lang == "ja":
+                tx_body = "これは音声と映像の境界条件を確認するための明確な日本語字幕テストです。" * 4
+            else:
+                tx_body = "이것은 오디오 및 비디오 길이 경계 조건을 확인하기 위한 명확한 한국어 테스트 문장입니다. " * 4
+            video_rows.append({
+                "source_dir": "s",
+                "source": "s",
+                "clip_id": f"{lang}-exact-90",
+                "lang": lang,
+                "duration": 90.0,
+                "transcript": tx_body,
+                "video_path": Path("/tmp/v.mp4"),
+                "audio_path": Path("/tmp/a.mp4"),
+            })
+            for i in range(n_40):
+                video_rows.append({
+                    "source_dir": "s",
+                    "source": "s",
+                    "clip_id": f"{lang}-ok-{i}",
+                    "lang": lang,
+                    "duration": 40.0,
+                    "transcript": tx_body,
+                    "video_path": Path("/tmp/v.mp4"),
+                    "audio_path": Path("/tmp/a.mp4"),
+                })
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def fake_mat(cand, sid, pool, task_group, thinking, out_dir, model_dir, tmp_dir, extra = None):
+                del out_dir, model_dir, tmp_dir
+                return {
+                    "sample_id": sid,
+                    "pool": pool,
+                    "task_group": task_group,
+                    "media_type": "av",
+                    "lang": cand["lang"],
+                    "thinking": thinking,
+                    "source_dir": cand["source_dir"],
+                    "source": cand["source"],
+                    "clip_id": cand["clip_id"],
+                    "duration_s": cand["duration"],
+                    **(extra or {}),
+                }
+
+            with mock.patch.object(prepare_t84, "_materialize_av_record", side_effect = fake_mat):
+                main_rows, res_rows = prepare_t84._prepare_train_pool_4(
+                    video_rows = video_rows,
+                    media_dir = root,
+                    model_dir = Path("m"),
+                    tmp_dir = root,
+                    rng = random.Random(x = 1),
+                    used_video_keys = set(),
+                    used_clip_ids = set(),
+                    workers = 2,
+                )
+        self.assertEqual(len(main_rows), 640)
+        self.assertGreaterEqual(len(res_rows), 64)
+        all_cids = {r["clip_id"] for r in main_rows + res_rows}
+        self.assertNotIn("zh-exact-90", all_cids)
+        self.assertNotIn("ja-exact-90", all_cids)
+        self.assertNotIn("ko-exact-90", all_cids)
+
+    def test_substitute_failed_items_exact_5a_5b_buckets_and_split_rounds(self):
+        full_train = self._synthetic_train_3200()
+        drop_sids = {
+            "p1-0000", "p1-0001", "p1-0320",
+            "p2-0000", "p2-0321", "p2-0480",
+            "p3-img-0000", "p3-img-0001", "p3-vid-0000",
+            "p4-0000", "p4-0001", "p4-0002",
+            "p5a-aud-0000", "p5a-aud-0001", "p5a-av-0000", "p5a-av-0001",
+            "p5b-aud-0000", "p5b-aud-0001", "p5b-av-0000",
+        }
+        partial_built = [r for r in full_train if r["sample_id"] not in drop_sids]
+
+        # 构造覆盖 1, 2, 3, 4, 5A, 5B 全部细分桶及多种 media_type 的备用池（故意使 5A 备用多于 5B，验证绝不串桶）
+        reserves = []
+        for idx in range(10):
+            reserves.append({"sample_id": f"res-p1-{idx}", "pool": 1, "source_kind": "stem_meta", "lang": "en", "thinking": (idx % 2 == 0), "modality": "text", "is_reserve": True})
+            reserves.append({"sample_id": f"res-p2-{idx}", "pool": 2, "source_kind": "v2b_real" if idx < 5 else "tts_stem_oral", "lang": "en", "thinking": (idx % 2 == 0), "modality": "audio", "is_reserve": True})
+            reserves.append({
+                "sample_id": f"res-p3-{idx}",
+                "pool": 3,
+                "media_type": "image" if idx < 6 else "video",
+                "image_domain": "natural" if idx < 6 else None,
+                "lang": "en",
+                "thinking": (idx % 2 == 0),
+                "modality": "image" if idx < 6 else "video",
+                "source_dir": "vript",
+                "clip_id": f"res_p3_{idx}",
+                "is_reserve": True,
+            })
+            reserves.append({
+                "sample_id": f"res-p4-{idx}",
+                "pool": 4,
+                "task_group": "4",
+                "media_type": "av",
+                "lang": ("zh", "ja", "ko")[idx % 3],
+                "thinking": (idx % 2 == 0),
+                "modality": "av",
+                "source_dir": "vript",
+                "clip_id": f"res_p4_{idx}",
+                "is_reserve": True,
+            })
+        for idx in range(12):
+            reserves.append({
+                "sample_id": f"res-5a-{idx}",
+                "pool": 5,
+                "task_group": "5A",
+                "media_type": "audio" if idx < 6 else "av",
+                "lang": "en" if idx < 6 else ("zh", "ja", "ko")[idx % 3],
+                "thinking": True,
+                "split_mode": "pause_clause",
+                "modality": "audio" if idx < 6 else "av",
+                "source_dir": "vript",
+                "clip_id": f"res_5a_{idx}",
+                "is_reserve": True,
+            })
+        for idx in range(6):
+            reserves.append({
+                "sample_id": f"res-5b-{idx}",
+                "pool": 5,
+                "task_group": "5B",
+                "media_type": "audio" if idx < 3 else "av",
+                "lang": "ru" if idx < 3 else ("zh", "ko")[idx % 2],
+                "thinking": True,
+                "modality": "audio" if idx < 3 else "av",
+                "source_dir": "multivent",
+                "clip_id": f"res_5b_{idx}",
+                "is_reserve": True,
+            })
+
+        repaired = prepare_t84._substitute_failed_items(
+            built_items = partial_built,
+            expected_counts = prepare_t84.TRAIN_EXPECTED_BUCKETS,
+            reserve_built = reserves,
+            raw_items = full_train,
+        )
+        bucket_counts = Counter(prepare_t84.bucket_key_of(item = r) for r in repaired)
+        self.assertEqual(dict(bucket_counts), prepare_t84.TRAIN_EXPECTED_BUCKETS)
+        self.assertEqual(sum(1 for r in repaired if r.get("task_group") == "5A" and r["media_type"] == "audio"), 240)
+        self.assertEqual(sum(1 for r in repaired if r.get("task_group") == "5A" and r["media_type"] == "av"), 240)
+        self.assertEqual(sum(1 for r in repaired if r.get("task_group") == "5B" and r["media_type"] == "audio"), 160)
+        self.assertEqual(sum(1 for r in repaired if r.get("task_group") == "5B" and r["media_type"] == "av"), 160)
+        rounds = prepare_t84.split_into_8_rounds(items_3200 = repaired, seed = 1234)
+        self.assertEqual(len(rounds), 8)
+        self.assertEqual(sum(len(r) for r in rounds), 3200)
+
+        # 同时验证 eval_av_180 按 (eval_slice, task_group) 精确替补
+        eval_180 = self._synthetic_eval_180()
+        for row in eval_180:
+            if row["lang"] in ("zh", "ja", "ko"):
+                row["eval_slice"] = "in_domain_cjk"
+            elif row["lang"] == "en":
+                row["eval_slice"] = "ood_en"
+            else:
+                row["eval_slice"] = "ood_other"
+        eval_partial = [r for r in eval_180 if r["sample_id"] not in (eval_180[0]["sample_id"], eval_180[-1]["sample_id"])]
+        eval_reserves = [
+            {**eval_180[0], "sample_id": "e-res-0", "clip_id": "e_res_0", "is_reserve": True},
+            {**eval_180[-1], "sample_id": "e-res-1", "clip_id": "e_res_1", "is_reserve": True},
+        ]
+        eval_repaired = prepare_t84._substitute_failed_items(
+            built_items = eval_partial,
+            expected_counts = prepare_t84.EVAL_EXPECTED_BUCKETS,
+            reserve_built = eval_reserves,
+            raw_items = eval_180,
+        )
+        self.assertEqual(
+            dict(Counter(prepare_t84.eval_bucket_key_of(item = r) for r in eval_repaired)),
+            prepare_t84.EVAL_EXPECTED_BUCKETS,
+        )
+
+    def test_prepare_raw_per_pool_cache_and_eval_reserve_topup(self):
+        eval_rows = self._synthetic_eval_180()
+        for r in eval_rows:
+            if r["lang"] in ("zh", "ja", "ko"):
+                r["eval_slice"] = "in_domain_cjk"
+            elif r["lang"] == "en":
+                r["eval_slice"] = "ood_en"
+            else:
+                r["eval_slice"] = "ood_other"
+        train_rows = self._synthetic_train_3200()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_root = Path(tmp)
+            raw_dir = out_root / "raw"
+            raw_dir.mkdir(parents = True, exist_ok = True)
+            write_jsonl(path = raw_dir / "eval_av_180_raw.jsonl", rows = eval_rows)
+            # 模拟旧缓存：eval_av_180_reserve 只有 Pool 4，缺少 5A/5B
+            write_jsonl(
+                path = raw_dir / "eval_av_180_reserve.jsonl",
+                rows = [{"sample_id": "e-res-p4-1", "pool": 4, "task_group": "4", "eval_slice": "in_domain_cjk", "lang": "zh", "clip_id": "er1", "source_dir": "vript"}],
+            )
+            for pid in (1, 2, 3, 4):
+                p_main = [r for r in train_rows if r["pool"] == pid]
+                write_jsonl(path = raw_dir / f"pool_{pid}_raw.jsonl", rows = p_main)
+                write_jsonl(path = raw_dir / f"pool_{pid}_reserve.jsonl", rows = [])
+
+            p5_main = [r for r in train_rows if r["pool"] == 5]
+            topup_calls = {"n": 0}
+            p14_calls = {"n": 0}
+
+            def fake_topup(**kwargs):
+                topup_calls["n"] += 1
+                res = list(kwargs["existing_reserve"])
+                for sl, tg in prepare_t84.EVAL_RESERVE_TARGETS:
+                    need = prepare_t84.EVAL_RESERVE_TARGETS[(sl, tg)] - sum(1 for r in res if r.get("eval_slice") == sl and str(r.get("task_group")) == tg)
+                    for i in range(max(0, need)):
+                        res.append({
+                            "sample_id": f"e-topup-{sl}-{tg}-{i}",
+                            "pool": 4 if tg == "4" else 5,
+                            "task_group": tg,
+                            "eval_slice": sl,
+                            "lang": "zh" if sl == "in_domain_cjk" else ("en" if sl == "ood_en" else "ru"),
+                            "clip_id": f"topup_{sl}_{tg}_{i}",
+                            "source_dir": "vript",
+                            "is_reserve": True,
+                        })
+                return res
+
+            def fail_if_called(**kwargs):
+                del kwargs
+                p14_calls["n"] += 1
+                raise AssertionError("已缓存分池不应重跑")
+
+            empty_excl = {"replay_ids": set(), "v2b_ids": set(), "video_keys": set(), "clip_ids": set(), "stem_keys": set()}
+            args = prepare_t84.parse_args(argv = ["prepare-raw", "--out-root", str(out_root)])
+            with (
+                mock.patch.object(prepare_t84, "load_t84_exclusions", return_value = empty_excl),
+                mock.patch.object(prepare_t84, "_collect_all_video_rows", return_value = []),
+                mock.patch.object(prepare_t84.prepare_pools, "_collect_v2b_buckets", return_value = {}),
+                mock.patch.object(prepare_t84, "_top_up_eval_reserve", side_effect = fake_topup),
+                mock.patch.object(prepare_t84, "_prepare_train_pool_1", side_effect = fail_if_called),
+                mock.patch.object(prepare_t84, "_prepare_train_pool_2", side_effect = fail_if_called),
+                mock.patch.object(prepare_t84, "_prepare_train_pool_3", side_effect = fail_if_called),
+                mock.patch.object(prepare_t84, "_prepare_train_pool_4", side_effect = fail_if_called),
+                mock.patch.object(prepare_t84, "_prepare_train_pool_5", return_value = (p5_main, [])),
+            ):
+                summary = prepare_t84._cmd_prepare_raw(args = args)
+
+            self.assertEqual(topup_calls["n"], 1)
+            self.assertEqual(p14_calls["n"], 0)
+            self.assertEqual(summary["invariants"]["train_total"], 3200)
+            self.assertTrue((raw_dir / "pool_5_raw.jsonl").is_file())
+            self.assertTrue((raw_dir / "pools_3200_raw.jsonl").is_file())
+            self.assertTrue((raw_dir / "raw_summary.json").is_file())
 
 
 class RunT84DriverAndEvalTest(unittest.TestCase):
