@@ -326,8 +326,20 @@ class RawPolicyAndPrefixTest(unittest.TestCase):
             self.assertIn('<mark class="leak-mark">text description</mark>', rendered)
             self.assertNotIn("不是", rendered)
 
-    def test_build_teacher_prompt_texts_ten_languages_roleplay_and_dual_metrics(self):
-        expected_user_prefixes = {
+    def test_build_teacher_prompt_texts_ten_languages_both_styles(self):
+        expected_heard_prefixes = {
+            "zh": "你听到的内容：",
+            "en": "What you heard:",
+            "ja": "あなたが聞いた内容：",
+            "ko": "당신이 들은 내용:",
+            "de": "Was du gehört hast:",
+            "fr": "Ce que tu as entendu :",
+            "ru": "То, что вы услышали:",
+            "pt": "O que você ouviu:",
+            "es": "Lo que escuchaste:",
+            "it": "Ciò che hai sentito:",
+        }
+        expected_roleplay_prefixes = {
             "zh": "你听到的声音：",
             "en": "The sound you heard:",
             "ja": "あなたが聞いた音声：",
@@ -351,7 +363,7 @@ class RawPolicyAndPrefixTest(unittest.TestCase):
             "es": "desempeñarás el papel",
             "it": "interpreterai il ruolo",
         }
-        for lang, prefix in expected_user_prefixes.items():
+        for lang, rp_prefix in expected_roleplay_prefixes.items():
             for group in ("5A", "5B"):
                 row = {"lang": lang, "task_group": group, "question": "Test question?"}
                 info = {
@@ -363,18 +375,42 @@ class RawPolicyAndPrefixTest(unittest.TestCase):
                     "t_b": 5.0,
                     "envelope_text": "hello world",
                 }
-                sys_txt, usr_txt = causal_qc.build_teacher_prompt_texts(row = row, info = info)
-                self.assertIn(expected_sys_markers[lang], sys_txt)
-                self.assertIn("1. [t0, t1)", sys_txt)
-                self.assertTrue(
-                    expr = usr_txt.startswith(prefix),
-                    msg = f"{lang}/{group} user prompt did not start with {prefix!r}: {usr_txt!r}",
+                # 1) 默认 what_you_heard（V2 直白既成事实 + 正式回答不重抄 1. [t0, t1)）
+                sys_w, usr_w = causal_qc.build_teacher_prompt_texts(
+                    row = row,
+                    info = info,
+                    teacher_prompt_style = "what_you_heard",
                 )
-                self.assertTrue(usr_txt.endswith("\n\nTest question?"))
-                for txt in (sys_txt, usr_txt):
+                self.assertIn("1. [t0, t1)", sys_w)
+                self.assertTrue(usr_w.startswith(expected_heard_prefixes[lang]))
+                self.assertTrue(usr_w.endswith("\n\nTest question?"))
+                for txt in (sys_w, usr_w):
                     self.assertNotIn("<think>", txt)
                     self.assertNotIn("</think>", txt)
-                self.assertIsNone(causal_qc._TEACHER_LEAK_RE.search(string = usr_txt))
+                    self.assertIsNone(causal_qc._STRICT_ROLEPLAY_BREAK_RE.search(string = txt))
+
+                # 2) roleplay（V3 角色扮演）
+                sys_r, usr_r = causal_qc.build_teacher_prompt_texts(
+                    row = row,
+                    info = info,
+                    teacher_prompt_style = "roleplay",
+                )
+                self.assertIn(expected_sys_markers[lang], sys_r)
+                self.assertIn("1. [t0, t1)", sys_r)
+                self.assertTrue(
+                    expr = usr_r.startswith(rp_prefix),
+                    msg = f"{lang}/{group} user prompt did not start with {rp_prefix!r}: {usr_r!r}",
+                )
+                self.assertTrue(usr_r.endswith("\n\nTest question?"))
+                for txt in (sys_r, usr_r):
+                    self.assertNotIn("<think>", txt)
+                    self.assertNotIn("</think>", txt)
+                self.assertIsNone(causal_qc._TEACHER_LEAK_RE.search(string = usr_r))
+
+        parsed_default = causal_qc.parse_args(argv = ["build-prompts", "--pools", "p.jsonl", "--aligned", "a.jsonl", "--out-prompts", "o.jsonl"])
+        self.assertEqual(parsed_default.teacher_prompt_style, "what_you_heard")
+        parsed_rp = causal_qc.parse_args(argv = ["build-prompts", "--pools", "p.jsonl", "--aligned", "a.jsonl", "--out-prompts", "o.jsonl", "--teacher-prompt-style", "roleplay"])
+        self.assertEqual(parsed_rp.teacher_prompt_style, "roleplay")
 
     def test_transcript_quality_gate_filters_noise_and_mislabeled_langs(self):
         # 丹麦语歌词误标 es
