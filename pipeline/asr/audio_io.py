@@ -5,9 +5,7 @@ import unicodedata
 from pathlib import Path
 
 import numpy as np
-import soundfile as sf
 import torch
-import torchaudio
 
 SAMPLE_RATE = 16000
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v"}
@@ -112,6 +110,8 @@ def load_audio(
         )
 
     try:
+        import soundfile as sf
+
         if offset_s is None:
             data, sr = sf.read(file = str(path), dtype = "float32", always_2d = True)
             if duration_s is not None:
@@ -135,6 +135,8 @@ def load_audio(
 
     mono = data.mean(axis = 1)
     if sr != sample_rate:
+        import torchaudio
+
         wave = torch.from_numpy(mono).unsqueeze(dim = 0)
         wave = torchaudio.functional.resample(
             waveform = wave,

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import time
 import warnings
 from pathlib import Path
@@ -47,6 +48,7 @@ from pipeline.asr.audio_io import (
 DEFAULT_MODEL = "Qwen/Qwen3-ForcedAligner-0.6B"
 ALIGNER_MODEL_NAME = "qwen3-forced-aligner-0.6b"
 MAX_AUDIO_SECONDS = 300.0
+MAX_ALIGN_TOKENS_BUDGET = 7600
 DEFAULT_TIMESTAMP_TOKEN_ID = 151705
 DEFAULT_TIMESTAMP_SEGMENT_MS = 80
 
@@ -218,6 +220,134 @@ def pick_text(row: dict, text_field: str | None) -> str:
     return ""
 
 
+def shift_alignment_tokens(tokens: list[dict], offset_s: float) -> list[dict]:
+    """将打轴词级时间戳整体平移 offset_s 秒（用于 >300s 子窗或长音频二分拼回全片）。"""
+    shift = float(offset_s)
+    if abs(shift) < 1e-9:
+        return [dict(tok) for tok in tokens]
+    return [
+        {
+            **tok,
+            "start": round(number = float(tok["start"]) + shift, ndigits = 3),
+            "end": round(number = float(tok["end"]) + shift, ndigits = 3),
+        }
+        for tok in tokens
+    ]
+
+
+def estimate_align_tokens(duration_s: float, word_count: int) -> int:
+    """估算 Qwen3-ForcedAligner 单次前向总序列长度（音频 token + 3 * 词数）。"""
+    return int(math.ceil(float(duration_s) * 13.0)) + 3 * int(word_count)
+
+
+def split_text_at_sentence_midpoint(text: str) -> tuple[str, str] | None:
+    """在中点附近句末标点（退回逗号或空白）处二分长文本，用于防止超出 8,192 上下文上限。"""
+    s = str(text or "").strip()
+    n = len(s)
+    if n < 8:
+        return None
+    low = max(1, int(n * 0.15))
+    high = min(n - 1, int(n * 0.85))
+    mid = n // 2
+
+    def best_split(punct_chars: set[str]) -> int | None:
+        cands = [idx + 1 for idx in range(low, high) if s[idx] in punct_chars]
+        if not cands:
+            return None
+        return min(cands, key = lambda pos: abs(pos - mid))
+
+    cut = best_split(punct_chars = set(".?!。？！"))
+    if cut is None:
+        cut = best_split(punct_chars = set(",，;；:：、…"))
+    if cut is None:
+        spaces = [idx for idx in range(low, high) if s[idx].isspace()]
+        cut = min(spaces, key = lambda pos: abs(pos - mid)) if spaces else mid
+
+    # 紧跟句末标点的右引号/右括号一并留在左半句
+    while cut < n and s[cut] in "\"'”’）)】】」』»":
+        cut += 1
+    left = s[:cut].strip()
+    right = s[cut:].strip()
+    if not left or not right:
+        return None
+    return left, right
+
+
+def find_quiet_split_sample(wav: np.ndarray, approx_frac: float, sr: int = SAMPLE_RATE) -> int:
+    """在按字符比例估计切点的 +-10% 区间内寻找 0.2s RMS 最低静音停顿采样点。"""
+    n_samples = int(wav.shape[0])
+    if n_samples < sr * 2:
+        return max(1, min(n_samples - 1, int(n_samples * approx_frac)))
+    center = int(n_samples * approx_frac)
+    radius = max(sr, int(n_samples * 0.10))
+    lo = max(sr // 2, center - radius)
+    hi = min(n_samples - sr // 2, center + radius)
+    if hi <= lo:
+        return max(1, min(n_samples - 1, center))
+    win = max(1, int(0.2 * sr))
+    step = max(1, int(0.05 * sr))
+    best_pos = center
+    best_rms = float("inf")
+    for pos in range(lo, hi, step):
+        seg = wav[max(0, pos - win // 2) : min(n_samples, pos + win // 2)]
+        rms = float(np.sqrt(np.mean(seg.astype(np.float64) ** 2))) if seg.size else float("inf")
+        if rms < best_rms:
+            best_rms = rms
+            best_pos = pos
+    return int(best_pos)
+
+
+def split_long_alignment_chunks(
+    wav: np.ndarray,
+    text: str,
+    lang: str,
+    split_words_fn,
+    base_offset_s: float = 0.0,
+    max_tokens_budget: int = MAX_ALIGN_TOKENS_BUDGET,
+    depth: int = 0,
+) -> list[dict]:
+    """当 <=300s 样本估算 token 超限时在句末标点 + 静音停顿处递归二分，返回待打轴子块列表。"""
+    dur_s = float(wav.shape[0]) / float(SAMPLE_RATE)
+    with warnings.catch_warnings():
+        warnings.simplefilter(action = "ignore", category = SyntaxWarning)
+        words = split_words_fn(text = text, language = LANG_TO_NAME[lang])
+    est = estimate_align_tokens(duration_s = dur_s, word_count = len(words))
+    if est <= max_tokens_budget or depth >= 4 or dur_s < 6.0:
+        return [{"wav": wav, "text": text, "duration_s": dur_s, "offset_s": float(base_offset_s)}]
+
+    split = split_text_at_sentence_midpoint(text = text)
+    if split is None:
+        return [{"wav": wav, "text": text, "duration_s": dur_s, "offset_s": float(base_offset_s)}]
+    left_txt, right_txt = split
+    frac = len(left_txt) / max(len(left_txt) + len(right_txt), 1)
+    cut_sample = find_quiet_split_sample(wav = wav, approx_frac = frac, sr = SAMPLE_RATE)
+    left_wav = wav[:cut_sample]
+    right_wav = wav[cut_sample:]
+    if left_wav.size < SAMPLE_RATE or right_wav.size < SAMPLE_RATE:
+        return [{"wav": wav, "text": text, "duration_s": dur_s, "offset_s": float(base_offset_s)}]
+
+    left_chunks = split_long_alignment_chunks(
+        wav = left_wav,
+        text = left_txt,
+        lang = lang,
+        split_words_fn = split_words_fn,
+        base_offset_s = float(base_offset_s),
+        max_tokens_budget = max_tokens_budget,
+        depth = depth + 1,
+    )
+    right_offset = float(base_offset_s) + float(cut_sample) / float(SAMPLE_RATE)
+    right_chunks = split_long_alignment_chunks(
+        wav = right_wav,
+        text = right_txt,
+        lang = lang,
+        split_words_fn = split_words_fn,
+        base_offset_s = right_offset,
+        max_tokens_budget = max_tokens_budget,
+        depth = depth + 1,
+    )
+    return left_chunks + right_chunks
+
+
 def align_batch(
     model,
     processor,
@@ -287,6 +417,17 @@ def main() -> None:
     parser.add_argument("--audio-root", default = None, help = "相对 audio_path 的根目录，默认为输入文件所在目录")
     parser.add_argument("--text-field", default = None, help = "参考文本字段名，默认依次读取 text/hypothesis/original")
     parser.add_argument("--stats-json", default = None, help = "可选，保存耗时、吞吐与显存统计 JSON")
+    parser.add_argument(
+        "--shift-offset",
+        action = "store_true",
+        help = "对输入中带 offset_s 的子窗自动将打轴结果加上 offset_s（也可通过行字段 add_offset = true 触发）",
+    )
+    parser.add_argument(
+        "--max-align-tokens",
+        type = int,
+        default = MAX_ALIGN_TOKENS_BUDGET,
+        help = "单次强制打轴估算 token 上限（超过时在句末标点与静音处递归二分，默认 7600）",
+    )
     args = parser.parse_args()
 
     input_path = Path(args.input)
@@ -329,15 +470,36 @@ def main() -> None:
         except Exception as exc:
             errors[i] = f"load_failed: {exc}"
 
-    order = sorted(audios, key = lambda i: durations[i])
+    sub_tasks: list[dict] = []
+    row_to_sub_indices: dict[int, list[int]] = {}
+    for i, wav in audios.items():
+        row = rows[i]
+        base_shift = float(row.get("offset_s") or 0.0) if (args.shift_offset or row.get("add_offset")) else 0.0
+        chunks = split_long_alignment_chunks(
+            wav = wav,
+            text = texts[i],
+            lang = row["lang"],
+            split_words_fn = processor.split_words_for_alignment,
+            base_offset_s = base_shift,
+            max_tokens_budget = args.max_align_tokens,
+        )
+        row_to_sub_indices[i] = []
+        for c in chunks:
+            sub_idx = len(sub_tasks)
+            sub_tasks.append({"orig_idx": i, "lang": row["lang"], **c})
+            row_to_sub_indices[i].append(sub_idx)
+
+    sub_durations = {idx: task["duration_s"] for idx, task in enumerate(sub_tasks)}
+    order = sorted(range(len(sub_tasks)), key = lambda idx: sub_durations[idx])
     batches = duration_batches(
         order = order,
-        seconds = durations,
+        seconds = sub_durations,
         max_items = args.batch_size,
         max_seconds = args.max_batch_seconds,
     )
 
-    tokens_by_idx: dict[int, list[dict]] = {}
+    sub_tokens: dict[int, list[dict]] = {}
+    sub_errors: dict[int, str] = {}
     audio_seconds = 0.0
     torch.cuda.reset_peak_memory_stats()
     torch.cuda.synchronize()
@@ -347,17 +509,20 @@ def main() -> None:
             res = align_batch(
                 model = model,
                 processor = processor,
-                audios = [audios[i] for i in chunk],
-                texts = [texts[i] for i in chunk],
-                langs = [rows[i]["lang"] for i in chunk],
+                audios = [sub_tasks[idx]["wav"] for idx in chunk],
+                texts = [sub_tasks[idx]["text"] for idx in chunk],
+                langs = [sub_tasks[idx]["lang"] for idx in chunk],
                 timestamp_token_id = ts_token_id,
                 timestamp_segment_time = segment_ms,
             )
             for idx, tok_list in zip(chunk, res):
-                tokens_by_idx[idx] = tok_list
+                sub_tokens[idx] = shift_alignment_tokens(
+                    tokens = tok_list,
+                    offset_s = sub_tasks[idx]["offset_s"],
+                )
                 if not tok_list:
-                    errors[idx] = "empty_alignment"
-            audio_seconds += sum(durations[i] for i in chunk)
+                    sub_errors[idx] = "empty_alignment"
+            audio_seconds += sum(sub_durations[idx] for idx in chunk)
         except Exception as batch_exc:
             # 某批发生异常时退回逐条运行，避免整批丢失
             for idx in chunk:
@@ -365,20 +530,35 @@ def main() -> None:
                     single = align_batch(
                         model = model,
                         processor = processor,
-                        audios = [audios[idx]],
-                        texts = [texts[idx]],
-                        langs = [rows[idx]["lang"]],
+                        audios = [sub_tasks[idx]["wav"]],
+                        texts = [sub_tasks[idx]["text"]],
+                        langs = [sub_tasks[idx]["lang"]],
                         timestamp_token_id = ts_token_id,
                         timestamp_segment_time = segment_ms,
                     )
-                    tokens_by_idx[idx] = single[0]
+                    sub_tokens[idx] = shift_alignment_tokens(
+                        tokens = single[0],
+                        offset_s = sub_tasks[idx]["offset_s"],
+                    )
                     if not single[0]:
-                        errors[idx] = "empty_alignment"
-                    audio_seconds += durations[idx]
+                        sub_errors[idx] = "empty_alignment"
+                    audio_seconds += sub_durations[idx]
                 except Exception as item_exc:
-                    errors[idx] = f"align_failed: {item_exc} (batch: {batch_exc})"
+                    sub_errors[idx] = f"align_failed: {item_exc} (batch: {batch_exc})"
     torch.cuda.synchronize()
     wall = time.time() - t0
+
+    tokens_by_idx: dict[int, list[dict]] = {}
+    for i, sub_indices in row_to_sub_indices.items():
+        merged: list[dict] = []
+        errs: list[str] = []
+        for s_idx in sub_indices:
+            merged.extend(sub_tokens.get(s_idx, []))
+            if s_idx in sub_errors:
+                errs.append(sub_errors[s_idx])
+        tokens_by_idx[i] = merged
+        if errs:
+            errors[i] = "; ".join(errs)
 
     out_rows = []
     for i, row in enumerate(rows):
@@ -390,6 +570,9 @@ def main() -> None:
             "text": texts.get(i, pick_text(row = row, text_field = args.text_field)),
             "tokens": tokens_by_idx.get(i, []),
         }
+        for passthrough in ("parent_sample_id", "sub_index", "offset_s", "add_offset"):
+            if passthrough in row:
+                rec[passthrough] = row[passthrough]
         if i in errors:
             rec["error"] = errors[i]
         out_rows.append(rec)

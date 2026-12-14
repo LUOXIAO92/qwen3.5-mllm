@@ -58,6 +58,14 @@ import time
 from pathlib import Path
 
 STOP_TOKENS = ("<|im_end|>", "<|endoftext|>")
+RAW_POLICY_SAMPLING = {
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "top_k": -1,
+    "min_p": 0.0,
+    "presence_penalty": 0.0,
+    "repetition_penalty": 1.0,
+}
 
 
 def inflight_limit(concurrency: float, factor: float, explicit: int, max_num_seqs: int, count: int) -> int:
@@ -75,17 +83,25 @@ def sampling_params(SamplingParams, final_only, job: dict, seed: int, request: d
     """
     request = request or {}
     extra = {key: request[key] for key in ("logprobs", "logprob_token_ids", "prompt_logprobs") if request.get(key) is not None}
+
+    def pick(key: str, default):
+        if key in request and request[key] is not None:
+            return request[key]
+        if key in job and job[key] is not None:
+            return job[key]
+        return default
+
     return SamplingParams(
         n = 1,
-        temperature = request.get("temperature", job["temperature"]),
-        top_p = request.get("top_p", job.get("top_p", 1.0)),
-        top_k = request.get("top_k", job.get("top_k", 0)),
-        min_p = request.get("min_p", job.get("min_p", 0.0)),
-        presence_penalty = request.get("presence_penalty", job.get("presence_penalty", 0.0)),
+        temperature = pick(key = "temperature", default = job["temperature"]),
+        top_p = pick(key = "top_p", default = 1.0),
+        top_k = pick(key = "top_k", default = 0),
+        min_p = pick(key = "min_p", default = 0.0),
+        presence_penalty = pick(key = "presence_penalty", default = 0.0),
         frequency_penalty = 0.0,
-        repetition_penalty = request.get("repetition_penalty", job.get("repetition_penalty", 1.0)),
+        repetition_penalty = pick(key = "repetition_penalty", default = 1.0),
         seed = seed,
-        max_tokens = request.get("max_tokens", job["max_tokens"]),
+        max_tokens = pick(key = "max_tokens", default = job["max_tokens"]),
         stop_token_ids = list(job["stop_token_ids"]),
         detokenize = False,
         output_kind = final_only,
