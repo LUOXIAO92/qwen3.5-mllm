@@ -675,6 +675,54 @@ class SummaryTest(unittest.TestCase):
         self.assertNotIn("config", data["runs"]["c-mix"]["probe"])
         self.assertEqual(data["runs"]["c0"]["train"]["dev_loss"], 0.674)
 
+    def test_opd_run_discover_and_summary_no_cpt_fields(self):
+        """OPD 运行缺少 eval_log.jsonl / replay_log.jsonl 与 loss / asr_loss / replay_loss 字段时不报 KeyError。"""
+        opd_key = "opd84-cjk-av-rkl32-dpo-800"
+        label = f"{opd_key}@800"
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = fake_paths(root = tmp)
+            run_dir = Path(paths["runs_root"]) / c_runs.run_name(key = opd_key)
+            ckpt = run_dir / "checkpoint-0000800"
+            write_safetensors(path = ckpt / "language_model.safetensors", numbers = 16)
+            write_safetensors(path = ckpt / "projector.safetensors")
+            (ckpt / "projector.json").write_text(data = "{}", encoding = "utf-8")
+            (run_dir / "train_config.json").write_text(
+                data = json.dumps(obj = {"init_checkpoint": "/x/checkpoint-0317483", "init_projector": None, "opd_loss": "rkl32"}),
+                encoding = "utf-8",
+            )
+            opd_rows = [
+                {"step": 100, "lr": 5e-6, "lm_lr": 1e-6, "opd_loss": 0.05, "opd_nll": 0.7, "dpo_loss": 0.14, "max_memory_allocated_gib": 18.0},
+                {"step": 800, "lr": 5e-7, "lm_lr": 1e-7, "opd_loss": 0.025, "opd_nll": 0.83, "dpo_loss": 0.138, "max_memory_allocated_gib": 19.259},
+            ]
+            (run_dir / "train_log.jsonl").write_text(
+                data = "".join(json.dumps(obj = row) + "\n" for row in opd_rows),
+                encoding = "utf-8",
+            )
+            runs = c71_local.discover_runs(runs_root = paths["runs_root"], keys = [label])
+            self.assertTrue(runs[label]["ready"])
+            self.assertEqual(runs[label]["optional_missing"], [])
+            fake_results(
+                eval_root = paths["eval_root"],
+                label = label,
+                gap = 0.08,
+                ppl_zh = 10.5,
+                closed = 0.92,
+            )
+            labels = c71_local.write_summary(
+                paths = paths,
+                runs = runs,
+                keys = [label],
+                with_report = False,
+                log = print,
+            )
+            text = (paths["out_dir"] / "summary" / "summary.md").read_text(encoding = "utf-8")
+            data = json.loads(s = (paths["out_dir"] / "summary" / "summary.json").read_text(encoding = "utf-8"))
+        self.assertEqual(labels, [label])
+        self.assertIn(f"| {label} |  |  |  | 0.0800 |", text)
+        self.assertEqual(data["runs"][label]["train"]["last_step"], 800)
+        self.assertAlmostEqual(data["runs"][label]["train"]["opd_loss"], 0.025, places = 4)
+        self.assertAlmostEqual(data["runs"][label]["train"]["max_mem_gb"], 19.259, places = 3)
+
 
 class CheckpointKeyTest(unittest.TestCase):
     """运行写法中的步数：<运行>@<步数> 评测这一步的检查点，<运行>@last 为现有的最后一个完整检查点，标签为 <运行>@<步数>。"""

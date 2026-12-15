@@ -475,8 +475,11 @@ def parse_args(argv = None):
     parser.add_argument("--runs-root", default = os.environ.get("C71_RUNS_ROOT"), help = "运行目录的上级，默认环境变量 C71_RUNS_ROOT")
     parser.add_argument(
         "--runs",
-        default = ",".join(key for key in c_runs.ALL_RUNS if key not in c_runs.FULL_EPOCH_RUNS),
-        help = "逗号分隔的运行，默认 c_runs.ALL_RUNS 中 3 万步的全部；<运行>@<步数> 或 <运行>@last 评测这个检查点（一整轮的运行"
+        default = ",".join(
+            key for key in c_runs.ALL_RUNS
+            if key not in c_runs.FULL_EPOCH_RUNS and key not in c_runs.OPD_RUNS
+        ),
+        help = "逗号分隔的运行，默认 c_runs.ALL_RUNS 中 3 万步的全部；<运行>@<步数> 或 <运行>@last 评测这个检查点（一整轮与 OPD 运行"
         "必须这样写，见 c71_local 开头「检查点的选择」）；空字符串时只做参考模型",
     )
     parser.add_argument("--no-ref", action = "store_true", help = "不评测参考模型")

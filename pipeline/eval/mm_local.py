@@ -1047,11 +1047,19 @@ KNOWN_RUNS = {
         "从 #80 起点出发放开语言模型，混入 c-frmix 回放（KL损失（top-32，replay）加尾部项），语言模型峰值学习率 1e-6，"
         "在 v2b 训练清单上训练一整轮（317,483 步）",
     ),
+    "opd84-cjk-av-rkl32-dpo-800": (
+        "#84（全模态纯 OPD + 三路抗重复 DPO，800 步）",
+        "从 #80 最后一步（checkpoint-0317483）出发，在 3,200 题多模态自回放池（含中日韩 av 音画联合与因果时间段听音题）"
+        "上进行全模态在线蒸馏（rkl32 加尾部项）与三路抗重复 DPO，语言模型峰值学习率 1e-6，共 800 步",
+    ),
 }
 
 
 # 已知运行在时间段提问对比表中的简称：运行名 → 简称
-KNOWN_RUN_SHORT = {"c-frmix-kl32tail-lr1e-6-full": "#80"}
+KNOWN_RUN_SHORT = {
+    "c-frmix-kl32tail-lr1e-6-full": "#80",
+    "opd84-cjk-av-rkl32-dpo-800": "#84",
+}
 
 
 def short_name(label: str, group: str) -> str:
