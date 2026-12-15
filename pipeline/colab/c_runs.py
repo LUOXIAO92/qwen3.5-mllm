@@ -193,7 +193,14 @@ FULL_KEEP_LM_EVERY = int(ENV.get("C71_FULL_KEEP_LM_EVERY", "25000"))
 FULL_STATE_SYNC_STEPS = int(ENV.get("C71_FULL_STATE_SYNC_STEPS", "25000"))
 # 一整轮中每一步的 ASR 损失 token 数（topup.py asr-tokens 的输出），用来在开始前核对回放样本不重复
 ASR_TOKENS = Path(ENV.get("C71_ASR_TOKENS", str(DRIVE / "upload" / "replay-topup-inputs" / "asr_tokens-v2b-e0.npy")))
-ALL_RUNS = {**RUNS, **KL_RUNS}
+# #84（用户 2026-12-14）：全模态纯 OPD（rkl32 加尾部项）+ 三路抗重复 DPO，800 步（每 100 步保存，每 200 步保留语言模型权重），
+# 在本机训练（pipeline/opd/run_t84.py），没有第 30,000 步的检查点；登记在这里是为了让本机评测（c71_local、bench_local、sysprompt_local）能点名。
+OPD_RUNS = {
+    "opd84-cjk-av-rkl32-dpo-800": None,
+}
+KL_TAIL_RUNS.add("opd84-cjk-av-rkl32-dpo-800")
+LM_LR["opd84-cjk-av-rkl32-dpo-800"] = "1e-6"
+ALL_RUNS = {**RUNS, **KL_RUNS, **OPD_RUNS}
 SELECTED = [key for key in ENV.get("C71_RUNS", ",".join(RUNS)).split(",") if key]
 UNKNOWN = [key for key in SELECTED if key not in ALL_RUNS]
 if UNKNOWN:
@@ -651,25 +658,30 @@ def run_training(name, extra, stop_check = None, keep_lm_every = 0, state_sync_s
 
 
 def train_stats(out, until_step = None):
-    """训练日志的要点：最后的 dev 损失、平均速度、峰值显存、回放的实际比例。
+    """训练日志的要点：最后的 dev 损失、平均速度、峰值显存、回放的实际比例（兼容 OPD 训练日志）。
 
     until_step 给出时只看到这一步为止的日志（本机评测在中间的检查点上评测时，取这个检查点时的 dev 损失等）。
     """
     rows = train_log(out = out)
     if until_step is not None:
-        rows = [row for row in rows if row["step"] <= until_step]
+        rows = [row for row in rows if row.get("step", 0) <= until_step]
     if not rows:
         return {}
     speeds = [row["it_per_s"] for row in rows if row.get("it_per_s")]
+    mems = [
+        row["mem_gb"] if row.get("mem_gb") is not None else (row.get("max_memory_allocated_gib") or 0)
+        for row in rows
+    ]
+    last = rows[-1]
     stats = {
-        "last_step": rows[-1]["step"],
+        "last_step": last.get("step"),
         "it_per_s": round(number = sum(speeds) / len(speeds), ndigits = 3) if speeds else None,
-        "max_mem_gb": max(row.get("mem_gb", 0) for row in rows),
-        "train_loss": rows[-1].get("loss"),
+        "max_mem_gb": max(mems),
+        "train_loss": last.get("loss") if "loss" in last else last.get("opd_loss"),
     }
-    for key in ("replay_loss", "replay_ratio_total", "replay_grad_share"):
-        if key in rows[-1]:
-            stats[key] = rows[-1][key]
+    for key in ("replay_loss", "replay_ratio_total", "replay_grad_share", "opd_loss", "opd_nll", "dpo_loss"):
+        if key in last:
+            stats[key] = last[key]
     eval_path = Path(out) / "eval_log.jsonl"
     if eval_path.exists():
         lines = [json.loads(s = line) for line in eval_path.read_text(encoding = "utf-8").splitlines() if line.strip()]
@@ -1083,7 +1095,10 @@ def summary_tables(labels, eval_root, runs):
         run = runs.get(label, {})
         gap = load_json(path = eval_root / label / "replay_gap" / "summary.json") or {}
         groups = gap.get("groups", {})
-        cells = [f"{groups[g]['gap']:.4f}" if g in groups else "" for g in REPLAY_GROUPS]
+        cells = [
+            f"{groups[g]['gap']:.4f}" if isinstance((groups.get(g) or {}).get("gap"), (int, float)) else ""
+            for g in REPLAY_GROUPS
+        ]
         lines.append(
             f"| {label} | {run.get('dev_loss', '')} | {run.get('replay_ratio_total', '')} | {run.get('replay_grad_share', '')} | "
             + " | ".join(cells) + f" | {gap.get('mean_gap', '')} |"

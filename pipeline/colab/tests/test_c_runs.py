@@ -67,8 +67,8 @@ class SysRunsTest(unittest.TestCase):
         self.assertEqual(c_runs.ALL_RUNS["c-cont_raw-kl32tail-lr5e-6"], "cont_raw=1")
         self.assertEqual(c_runs.LORA_RANK["c-cont_raw-kl32tail-lora90"], 90)
         self.assertEqual(c_runs.LM_LR["c-cont_raw-kl32tail-lr5e-6"], "5e-6")
-        # 加上第六轮的两个 free_raw 运行、改名的 -8bit 运行、第七轮的混合运行、第八轮的两个一整轮运行和 #80 的 1e-6 整轮
-        self.assertEqual(len(c_runs.ALL_RUNS), 22)
+        # 加上第六轮的两个 free_raw 运行、改名的 -8bit 运行、第七轮的混合运行、第八轮的两个一整轮运行、#80 的 1e-6 整轮和 #84 OPD 运行
+        self.assertEqual(len(c_runs.ALL_RUNS), 23)
 
     def test_run_names(self):
         self.assertEqual(c_runs.run_name(key = "c-sys-kl32tail-lora90"), "v2b-2b-cpt77-c-sys-kl32tail-lora90" + c_runs.TAG)
@@ -296,4 +296,47 @@ class FullEpochTest(unittest.TestCase):
             with mock.patch.object(c_runs, "WORK", work), mock.patch.object(c_runs, "DRIVE", Path(tmp) / "drive"):
                 self.assertEqual(c_runs.total_steps(name = "x"), 317483)
                 self.assertEqual(c_runs.total_steps(name = "y"), c_runs.FULL_STEPS)
+
+
+class OpdRunsTest(unittest.TestCase):
+    """#84 OPD 运行登记与日志解析兼容性测试。"""
+
+    KEY = "opd84-cjk-av-rkl32-dpo-800"
+
+    def test_opd_run_registered_and_accepted_with_step(self):
+        self.assertIn(self.KEY, c_runs.OPD_RUNS)
+        self.assertIn(self.KEY, c_runs.ALL_RUNS)
+        self.assertIn(self.KEY, c_runs.KL_TAIL_RUNS)
+        self.assertEqual(c_runs.LM_LR[self.KEY], "1e-6")
+        self.assertEqual(c_runs.run_name(key = self.KEY), "v2b-2b-cpt77-opd84-cjk-av-rkl32-dpo-800")
+        with_step = f"{self.KEY}@800"
+        self.assertEqual(c71_local.parse_args(argv = ["--dataset", "data", "--runs", with_step]).keys, [with_step])
+        self.assertEqual(bench_local.parse_args(argv = ["--dataset", "data", "--runs", with_step]).keys, [with_step])
+        self.assertEqual(sysprompt_local.parse_args(argv = ["--runs-root", "runs", "--runs", with_step, "--dry-run"]).keys, [with_step])
+        # 不带步数时应报错（没有第 30,000 步检查点）
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(new_target = io.StringIO()):
+            c71_local.parse_args(argv = ["--dataset", "data", "--runs", self.KEY])
+        # sysprompt_local 默认不包含 OPD 运行
+        default_sys = sysprompt_local.parse_args(argv = ["--runs-root", "runs", "--dry-run"])
+        self.assertNotIn(self.KEY, default_sys.keys)
+
+    def test_train_stats_handles_opd_log(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            rows = [
+                {"step": 1, "opd_loss": 0.051, "opd_nll": 0.62, "dpo_loss": 0.138, "max_memory_allocated_gib": 15.38},
+                {"step": 800, "opd_loss": 0.024, "opd_nll": 0.82, "dpo_loss": 0.138, "max_memory_allocated_gib": 19.26},
+            ]
+            (out / "train_log.jsonl").write_text(
+                data = "".join(json.dumps(obj = row) + "\n" for row in rows),
+                encoding = "utf-8",
+            )
+            stats = c_runs.train_stats(out = out, until_step = 800)
+        self.assertEqual(stats["last_step"], 800)
+        self.assertIsNone(stats["it_per_s"])
+        self.assertAlmostEqual(stats["max_mem_gb"], 19.26, places = 3)
+        self.assertAlmostEqual(stats["train_loss"], 0.024, places = 4)
+        self.assertAlmostEqual(stats["opd_loss"], 0.024, places = 4)
+        self.assertAlmostEqual(stats["dpo_loss"], 0.138, places = 4)
+        self.assertNotIn("dev_loss", stats)
 

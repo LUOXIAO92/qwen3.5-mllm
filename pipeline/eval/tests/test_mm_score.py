@@ -529,5 +529,30 @@ class MMMUFinalTest(unittest.TestCase):
         self.assertEqual(summary["final_differs"], int(record["pred"] != "B"))
 
 
+class Opd84ModelLabelTest(unittest.TestCase):
+    def test_opd84_registered_in_mm_local(self):
+        args = SimpleNamespace(
+            tmp_root = Path("/t"),
+            ref_projector = Path("/p.safetensors"),
+            runs_root = Path("/runs"),
+            cpt_proj_root = Path("/T72/v2b-2b-cpt77-projector-only-full"),
+        )
+        label = "opd84-cjk-av-rkl32-dpo-800@800"
+        resolved = mm_local.resolve_model(label = label, args = args)
+        self.assertEqual(
+            resolved["language_model"],
+            Path("/runs/v2b-2b-cpt77-opd84-cjk-av-rkl32-dpo-800/checkpoint-0000800/language_model.safetensors"),
+        )
+        self.assertEqual(
+            resolved["projector"],
+            Path("/runs/v2b-2b-cpt77-opd84-cjk-av-rkl32-dpo-800/checkpoint-0000800/projector.safetensors"),
+        )
+        self.assertIn("opd84-cjk-av-rkl32-dpo-800", mm_local.KNOWN_RUNS)
+        self.assertEqual(mm_local.short_name(label = label, group = "audio"), "#84 第 800 步")
+        name, desc = mm_local.model_name(label = label, group = "audio")
+        self.assertIn("#84", name)
+        self.assertIn("800", desc)
+
+
 if __name__ == "__main__":
     unittest.main()

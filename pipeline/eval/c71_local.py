@@ -270,6 +270,12 @@ def check_keys(keys):
                 f"{base}{STEP_MARK}{LAST_STEP}"
             )
             continue
+        if not mark and base in c_runs.OPD_RUNS:
+            problems.append(
+                f"{base} 是 OPD 运行，没有第 {c_runs.FULL_STEPS:,} 步的最终模型，要写明检查点：{base}{STEP_MARK}<步数> 或 "
+                f"{base}{STEP_MARK}{LAST_STEP}"
+            )
+            continue
         if mark and step != LAST_STEP:
             if not re.fullmatch(pattern = r"[0-9]+", string = step) or int(step) == 0:
                 problems.append(f"{key} 的步数应为正整数或 {LAST_STEP}")
@@ -369,6 +375,8 @@ def discover_runs(runs_root, keys):
         optional = [relative for relative in optional_files if not (run_dir / relative).exists()]
         if base == BASE:
             optional = [relative for relative in optional if relative != "replay_log.jsonl"]
+        elif base in c_runs.OPD_RUNS:
+            optional = [relative for relative in optional if relative not in ("eval_log.jsonl", "replay_log.jsonl")]
         found[key] = {
             "name": name,
             "dir": run_dir,
