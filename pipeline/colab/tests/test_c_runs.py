@@ -67,8 +67,8 @@ class SysRunsTest(unittest.TestCase):
         self.assertEqual(c_runs.ALL_RUNS["c-cont_raw-kl32tail-lr5e-6"], "cont_raw=1")
         self.assertEqual(c_runs.LORA_RANK["c-cont_raw-kl32tail-lora90"], 90)
         self.assertEqual(c_runs.LM_LR["c-cont_raw-kl32tail-lr5e-6"], "5e-6")
-        # 加上第六轮的两个 free_raw 运行、改名的 -8bit 运行、第七轮的混合运行、第八轮的两个一整轮运行、#80 的 1e-6 整轮和 #84 OPD 运行
-        self.assertEqual(len(c_runs.ALL_RUNS), 23)
+        # 加上第六轮的两个 free_raw 运行、改名的 -8bit 运行、第七轮的混合运行、第八轮的两个一整轮运行、#80 的 1e-6 整轮、#84 OPD 运行和 #88 纯音频 CE 验证运行
+        self.assertEqual(len(c_runs.ALL_RUNS), 24)
 
     def test_run_names(self):
         self.assertEqual(c_runs.run_name(key = "c-sys-kl32tail-lora90"), "v2b-2b-cpt77-c-sys-kl32tail-lora90" + c_runs.TAG)
@@ -319,6 +319,13 @@ class OpdRunsTest(unittest.TestCase):
         # sysprompt_local 默认不包含 OPD 运行
         default_sys = sysprompt_local.parse_args(argv = ["--runs-root", "runs", "--dry-run"])
         self.assertNotIn(self.KEY, default_sys.keys)
+        # #88 纯音频 CE 验证运行同步登记
+        t88_key = "sft88-audio-ce-1s"
+        self.assertIn(t88_key, c_runs.OPD_RUNS)
+        self.assertIn(t88_key, c_runs.ALL_RUNS)
+        self.assertEqual(c_runs.run_name(key = t88_key), "v2b-2b-cpt77-sft88-audio-ce-1s")
+        self.assertEqual(c71_local.parse_args(argv = ["--dataset", "data", "--runs", f"{t88_key}@200"]).keys, [f"{t88_key}@200"])
+        self.assertNotIn(t88_key, default_sys.keys)
 
     def test_train_stats_handles_opd_log(self):
         with tempfile.TemporaryDirectory() as tmp:

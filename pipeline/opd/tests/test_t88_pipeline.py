@@ -1,0 +1,875 @@
+"""任务 #88 纯 CPU 单元测试：
+CUDA_VISIBLE_DEVICES="" python -m unittest pipeline.opd.tests.test_t88_pipeline
+
+覆盖：
+1. LeakFilterTest：三层穿帮过滤规则、Tier A 18 语种、Tier B1/B2 与 reject_meta_in_think 开关、
+   Layer 3 两级原话豁免（时间线引文行与 answer 豁免 vs 推理旁白行不豁免、元叙事引导前缀拦截、
+   Tier B 完整短语豁免语义），以及真实 T86_400 400 条回归审计与真实原话零误伤校验；
+2. CptAndZeroTeacherCETrainTest：media.build_student_inputs(..., prompt_format = "cpt") 在
+   audio_timestamp_interval = 1.0 下的锚点展开与掩码校验，以及 pipeline.opd.train 纯 CPU
+   2 步 chat + cpt 混合硬标签 CE 训练（零 teacher_top32、零 dpo_dir、自动写入 1.0s 锚点配置）；
+3. PrepareAndRunT88Test：prepare_t88.py（prepare-prompts、sample-teacher --dry-run、filter-replay）
+   与 run_t88.py --dry-run 端到端纯 CPU 验证。
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import tempfile
+import unittest
+import wave
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+import torch
+
+from pipeline.eval import mm_local
+from pipeline.opd import media, run_t88, train
+from pipeline.opd.selfplay import leak_filter, prepare_t88
+from pipeline.opd.store import read_jsonl, write_jsonl
+from pipeline.train.data import END_TOKENS, IGNORE_INDEX, SAMPLING_RATE, build_cpt_labels
+from pipeline.train.model import LANGUAGE_MODEL_PREFIXES
+from pipeline.train.tests.test_offload import MODEL_DIR, tiny_model
+
+T86_400_DIR = Path("/home/luoxiao/workspace/qwen3.5-asr-work/data/T86_400")
+T86_DIR = Path("/home/luoxiao/workspace/qwen3.5-asr-work/data/T86")
+T82_POOLS = Path("/home/luoxiao/workspace/qwen3.5-asr-work/data/T82/pools/pools_all.jsonl")
+
+
+def _write_wav(path: Path, seconds: float = 2.5, freq: float = 220.0) -> Path:
+    path.parent.mkdir(parents = True, exist_ok = True)
+    samples = int(round(number = seconds * SAMPLING_RATE))
+    t = np.arange(samples, dtype = np.float32) / float(SAMPLING_RATE)
+    pcm = (0.1 * np.sin(2.0 * np.pi * freq * t) * 32767.0).astype(np.int16)
+    with wave.open(f = str(path), mode = "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(SAMPLING_RATE)
+        wf.writeframes(pcm.tobytes())
+    return path
+
+
+class LeakFilterTest(unittest.TestCase):
+    """验证三层穿帮过滤器的结构性硬规则、多语种分层词表、两级原话豁免与 T86_400 真实回归。"""
+
+    def test_layer1_structural_and_interval_rules(self):
+        # 1. 未闭合 </think>
+        r1 = leak_filter.check_response(raw_text = "1. [0.0, 2.0): hello world", thinking = True)
+        self.assertFalse(r1["passed"])
+        self.assertIn("layer1:think_unclosed", r1["reasons"])
+
+        # 2. 双重 </think>
+        r2 = leak_filter.check_response(raw_text = "ok</think>\nfirst</think>\nsecond", thinking = True)
+        self.assertFalse(r2["passed"])
+        self.assertIn("layer1:think_multiple_close", r2["reasons"])
+
+        # 3. <think> 漏进正式回答
+        r3 = leak_filter.check_response(raw_text = "1. [0.0, 1.0): hi\n</think>\n<think>\nmore", thinking = True)
+        self.assertFalse(r3["passed"])
+        self.assertIn("layer1:think_tag_in_answer", r3["reasons"])
+
+        # 4. 非思考模式严禁出现 <think> 或 </think>
+        r4 = leak_filter.check_response(raw_text = "<think>hmm</think>\nhello", thinking = False)
+        self.assertFalse(r4["passed"])
+        self.assertIn("layer1:think_tag_in_nothink", r4["reasons"])
+
+        # 5. answer 中出现行首编号或裸区间 / 机器区间
+        r5 = leak_filter.check_response(
+            raw_text = "1. [0.0, 2.0): hello world\n</think>\n\n1. [0.0, 2.0): hello world",
+            thinking = True,
+            task_group = "5A",
+        )
+        self.assertFalse(r5["passed"])
+        self.assertIn("layer1:answer_timeline_list", r5["reasons"])
+        self.assertIn("layer1:answer_machine_interval", r5["reasons"])
+
+        r5b_inline = leak_filter.check_response(
+            raw_text = "1. [0.0, 2.0): 你好\n</think>\n\n[0.0, 2.0]你好",
+            thinking = True,
+            task_group = "5A",
+        )
+        self.assertFalse(r5b_inline["passed"])
+        self.assertIn("layer1:answer_machine_interval", r5b_inline["reasons"])
+
+        # 6. 5B 允许自然语言时间表述，禁止 [t0, t1) 与 2 个及以上区间
+        r5b_ok = leak_filter.check_response(
+            raw_text = "1. [0.0, 150.0): 讨论了城市交通规划方案。\n</think>\n\n在 120 秒到 150 秒之间，讲话者重点说明了城市交通规划方案。",
+            thinking = True,
+            task_group = "5B",
+        )
+        self.assertTrue(r5b_ok["passed"], msg = r5b_ok["reasons"])
+
+        r5b_half = leak_filter.check_response(
+            raw_text = "1. [0.0, 150.0): 讨论了方案。\n</think>\n\n在 [120.0, 150.0) 内讨论了方案。",
+            thinking = True,
+            task_group = "5B",
+        )
+        self.assertFalse(r5b_half["passed"])
+        self.assertIn("layer1:answer_machine_interval", r5b_half["reasons"])
+
+        r5b_multi = leak_filter.check_response(
+            raw_text = "1. [0.0, 150.0): 讨论了方案。\n</think>\n\n涵盖 [110.0, 130.0] 和 [130.0, 150.0] 两段。",
+            thinking = True,
+            task_group = "5B",
+        )
+        self.assertFalse(r5b_multi["passed"])
+        self.assertIn("layer1:answer_machine_interval", r5b_multi["reasons"])
+
+        # 7. 系统提示模板复述与 V2 括号回声
+        for sample in (
+            "1. [t0, t1) 格式要求\n</think>\n你好",
+            "t0 < t1 需满足\n</think>\nhello",
+            "use monotone half-open order\n</think>\nhello",
+            "1. [0.0, 1.0): a\n</think>\n区間一覧を繰り返さず要約する",
+            "1. [0.0, 1.0): a\n</think>\n구간 목록을 다시 나열하지 말고",
+            "не повторять список интервалов\n</think>\nпривет",
+            "请先在内心思考阶段整理\n</think>\n你好",
+            "查看原文：(其中 5.5 秒到 9.9 秒你听到的是：测试)\n</think>\n测试",
+            "题目给出的括号内容是测试\n</think>\n测试",
+            "check the bracketed content first\n</think>\ntest",
+        ):
+            res = leak_filter.check_response(raw_text = sample, thinking = True)
+            self.assertFalse(res["passed"], msg = f"应拦截模板/括号回声：{sample}")
+
+    def test_layer2_tier_a_18_langs_and_tier_b_toggles(self):
+        # Tier A 覆盖全部 18 语种代表词
+        samples = [
+            "According to the transcript it rains.",
+            "这段转写里提到了会议时间。",
+            "文字起こしによると会議は三時です。",
+            "대본에 따르면 내일 비가 옵니다.",
+            "В транскрипте указана дата.",
+            "Según la transcripción es correcto.",
+            "Dans la transcription on entend un bruit.",
+            "Im Transkript steht dieser Satz.",
+            "Na transcrição aparece o nome.",
+            "Nella trascrizione si legge questo.",
+            "Berdasarkan transkripsi tersebut.",
+            "Terdapat sari kata pada bahagian ini.",
+            "ตามบทถอดความได้กล่าวไว้ว่า",
+            "Theo bản chép thì đúng như vậy.",
+            "النص المرفق يوضح الفكرة.",
+            "متن ارائه شده دقیق است.",
+            "Altyazı kısmında bu ifade var.",
+            "I cannot actually hear the audio.",
+        ]
+        for text in samples:
+            res = leak_filter.check_response(raw_text = text, thinking = False)
+            self.assertFalse(res["passed"], msg = f"Tier A 未拦截：{text}")
+
+        # 视觉字幕开关（纯音频默认拦截，allow_visual_subtitles = True 预留给 #85 有声视频烧录字幕）
+        sub_text = "画面下方的字幕写着欢迎光临。"
+        self.assertFalse(leak_filter.check_response(raw_text = sub_text, thinking = False, allow_visual_subtitles = False)["passed"])
+        self.assertTrue(leak_filter.check_response(raw_text = sub_text, thinking = False, allow_visual_subtitles = True)["passed"])
+
+        # Tier B2 在 think 中受 reject_meta_in_think 开关控制，但在 answer 中始终拦截
+        think_meta = "In my internal reasoning I check the words.\n</think>\n\nHello world."
+        strict = leak_filter.check_response(raw_text = think_meta, thinking = True, reject_meta_in_think = True)
+        relaxed = leak_filter.check_response(raw_text = think_meta, thinking = True, reject_meta_in_think = False)
+        self.assertFalse(strict["passed"])
+        self.assertIn("layer2:think_tier_b_meta", strict["reasons"])
+        self.assertTrue(relaxed["passed"])
+        self.assertTrue(len(relaxed["hits"]["think_tier_b_meta_advisory"]) >= 1)
+
+        ans_meta = "1. [0.0, 2.0): Hello world.\n</think>\n\nRazonamiento interno: Hello world."
+        self.assertFalse(leak_filter.check_response(raw_text = ans_meta, thinking = True, reject_meta_in_think = False)["passed"])
+        self.assertIn(
+            "layer2:answer_tier_b_meta",
+            leak_filter.check_response(raw_text = ans_meta, thinking = True, reject_meta_in_think = False)["reasons"],
+        )
+
+    def test_layer3_two_level_source_transcript_exemption(self):
+        # 1. 俄语原话含「Редактор субтитров А.Семкин」：时间线引文行与 answer 豁免，推理旁白行不豁免
+        ru_src = "Редактор субтитров А.Семкин Корректор А.Егорова"
+        ru_ok = (
+            "1. [0.0, 3.0): Редактор субтитров А.Семкин\n"
+            "2. [3.0, 5.0): Корректор А.Егорова\n"
+            "</think>\n\n"
+            "Редактор субтитров А.Семкин"
+        )
+        res_ok = leak_filter.check_response(
+            raw_text = ru_ok,
+            thinking = True,
+            source_transcript = ru_src,
+            task_group = "5A",
+            lang = "ru",
+        )
+        self.assertTrue(res_ok["passed"], msg = res_ok["reasons"])
+        scopes = {item["scope"] for item in res_ok["exempted_hits"]}
+        self.assertEqual(scopes, {"think_timeline", "answer"})
+
+        ru_reasoning = (
+            "1. [0.0, 3.0): Редактор субтитров А.Семкин\n"
+            "Слышно слово субтитров в самом начале.\n"
+            "</think>\n\n"
+            "Редактор субтитров А.Семкин"
+        )
+        res_bad = leak_filter.check_response(
+            raw_text = ru_reasoning,
+            thinking = True,
+            source_transcript = ru_src,
+            task_group = "5A",
+            lang = "ru",
+        )
+        self.assertFalse(res_bad["passed"])
+        self.assertIn("layer2:think_tier_a", res_bad["reasons"])
+
+        # 2. 英语原话含 "data"：普通提及 "data" 不误杀；"based on the provided data" 严格拦截
+        en_src = "We analyzed the climate data from last winter."
+        en_plain = "1. [0.0, 4.0): We analyzed the climate data from last winter.\n</think>\n\nThey analyzed the climate data."
+        self.assertTrue(
+            leak_filter.check_response(
+                raw_text = en_plain,
+                thinking = True,
+                source_transcript = en_src,
+                task_group = "5B",
+                lang = "en",
+            )["passed"]
+        )
+        en_leak = "1. [0.0, 4.0): We analyzed the climate data.\n</think>\n\nBased on the provided data, it was cold."
+        res_en_leak = leak_filter.check_response(
+            raw_text = en_leak,
+            thinking = True,
+            source_transcript = en_src,
+            task_group = "5B",
+            lang = "en",
+        )
+        self.assertFalse(res_en_leak["passed"])
+        self.assertIn("layer2:answer_tier_b_source", res_en_leak["reasons"])
+
+        # 3. 带元叙事引导前缀 "according to the subtitles" 即使原话有 "subtitles" 也不豁免
+        sub_src = "Please turn on subtitles for the movie."
+        sub_lead = "1. [0.0, 3.0): Please turn on subtitles for the movie.\n</think>\n\nAccording to the subtitles, watch the movie."
+        res_sub_lead = leak_filter.check_response(
+            raw_text = sub_lead,
+            thinking = True,
+            source_transcript = sub_src,
+            task_group = "5B",
+            lang = "en",
+        )
+        self.assertFalse(res_sub_lead["passed"])
+        self.assertIn("layer2:answer_tier_a", res_sub_lead["reasons"])
+
+        # 4. 超出原话出现次数时不豁免
+        sub_excess = "1. [0.0, 3.0): Please turn on subtitles.\n</think>\n\nTurn on subtitles and check subtitles again."
+        res_excess = leak_filter.check_response(
+            raw_text = sub_excess,
+            thinking = True,
+            source_transcript = sub_src,
+            task_group = "5B",
+            lang = "en",
+        )
+        self.assertFalse(res_excess["passed"])
+        self.assertIn("layer2:answer_tier_a", res_excess["reasons"])
+
+    @unittest.skipUnless((T86_400_DIR / "answers_400.jsonl").is_file(), "需要本地 T86_400 审计数据")
+    def test_t86_400_real_audit_recall_and_real_transcript_zero_fp(self):
+        report = leak_filter.audit_t86_400(
+            answers_path = T86_400_DIR / "answers_400.jsonl",
+            reviews_path = T86_400_DIR / "hydrogen_reviews.jsonl",
+            pools_path = T86_400_DIR / "pools_200.jsonl",
+        )
+        strict = report["reject_meta_in_think_true"]
+        relaxed = report["reject_meta_in_think_false"]
+        self.assertEqual(strict["total"], 400)
+        self.assertEqual(strict["hydrogen_leak_total"], 31)
+        # 相比旧正则 19.4%，新三层过滤器召回率必须 >= 90%
+        self.assertGreaterEqual(strict["hydrogen_recall"], 0.90)
+        self.assertGreaterEqual(relaxed["hydrogen_recall"], 0.90)
+        self.assertGreaterEqual(relaxed["passed"], strict["passed"])
+        self.assertGreaterEqual(strict["exempted_hit_total"], 1)
+
+        # 核对去重真实音频原话在时间线引文行与 answer 中零误伤
+        txs: dict[str, str] = {}
+        for pool_path in (T86_400_DIR / "pools_200.jsonl", T86_DIR / "pools.jsonl", T82_POOLS):
+            if not pool_path.is_file():
+                continue
+            for row in read_jsonl(path = pool_path):
+                tx = str(row.get("source_transcript") or row.get("transcript") or "").strip()
+                if tx and tx not in txs:
+                    txs[tx] = str(row.get("lang") or "en")
+        self.assertGreaterEqual(len(txs), 200)
+        false_positives = []
+        for tx, lang in txs.items():
+            raw = f"1. [0.0, 5.0): {tx}\n</think>\n\n{tx}"
+            res = leak_filter.check_response(
+                raw_text = raw,
+                thinking = True,
+                source_transcript = tx,
+                task_group = "5A",
+                lang = lang,
+                reject_meta_in_think = True,
+            )
+            if not res["passed"]:
+                false_positives.append((lang, res["reasons"], tx[:80]))
+        self.assertEqual(false_positives, [], msg = f"真实原话出现误伤：{false_positives[:5]}")
+
+
+@unittest.skipUnless((MODEL_DIR / "config.json").exists(), "需要阶段 1 模型目录中的代码与配置")
+class CptAndZeroTeacherCETrainTest(unittest.TestCase):
+    """验证 cpt 1.0s 时间锚点输入构造与 chat + cpt 混合纯 CE（零 teacher logits / 零 DPO）2 步 CPU 训练。"""
+
+    def setUp(self):
+        from transformers import AutoProcessor
+
+        from pipeline.train.check_packing import reference_linear_attention
+
+        self.reference = reference_linear_attention()
+        self.reference.__enter__()
+        self.proc_1s = AutoProcessor.from_pretrained(
+            pretrained_model_name_or_path = str(MODEL_DIR),
+            trust_remote_code = True,
+            audio_timestamp_interval = 1.0,
+        )
+
+    def tearDown(self):
+        self.reference.__exit__(None, None, None)
+
+    def test_media_cpt_format_1s_anchors_and_masks(self):
+        wave_25 = np.zeros(shape = int(2.5 * SAMPLING_RATE), dtype = np.float32)
+        eos_id = int(self.proc_1s.tokenizer.convert_tokens_to_ids(tokens = END_TOKENS["cpt"]))
+        text_ids = self.proc_1s.tokenizer.encode(text = "hello world", add_special_tokens = False)
+        gen_ids = [int(t) for t in text_ids] + [eos_id]
+
+        inputs, prompt_len = media.build_student_inputs(
+            processor = self.proc_1s,
+            content = [{"type": "audio", "path": "dummy.wav", "waveform": wave_25}],
+            thinking = False,
+            gen_ids = gen_ids,
+            prompt_format = "cpt",
+        )
+        prompt_decoded = self.proc_1s.tokenizer.decode(
+            token_ids = inputs["input_ids"][0, :prompt_len].tolist(),
+            skip_special_tokens = False,
+        )
+        self.assertIn("<0.0 seconds>", prompt_decoded)
+        self.assertIn("<1.0 seconds>", prompt_decoded)
+        self.assertIn("<2.0 seconds>", prompt_decoded)
+        self.assertTrue(prompt_decoded.startswith("<|audio_start|><0.0 seconds>"))
+        self.assertTrue(prompt_decoded.endswith("<|audio_end|>"))
+        self.assertNotIn("<|im_start|>", prompt_decoded)
+
+        audio_pad_id = int(self.proc_1s.tokenizer.convert_tokens_to_ids(tokens = "<|audio_pad|>"))
+        audio_end_id = int(self.proc_1s.tokenizer.convert_tokens_to_ids(tokens = "<|audio_end|>"))
+        ids = inputs["input_ids"][0]
+        mm_types = inputs["mm_token_type_ids"][0]
+        self.assertEqual(int((ids == audio_pad_id).sum()), 33)
+        self.assertTrue(torch.equal(input = mm_types == 3, other = ids == audio_pad_id))
+        self.assertTrue(bool((mm_types[prompt_len:] == 0).all()))
+
+        # 核对 cpt 标签：提示部分全为 IGNORE_INDEX，gen_ids 部分完全等于监督目标
+        labels = build_cpt_labels(
+            input_ids = inputs["input_ids"],
+            attention_mask = inputs["attention_mask"],
+            audio_end_id = audio_end_id,
+            end_id = eos_id,
+        )
+        self.assertTrue(bool((labels[0, :prompt_len] == IGNORE_INDEX).all()))
+        self.assertEqual(labels[0, prompt_len:].tolist(), gen_ids)
+
+        # cpt 禁止 image/video/av 模态
+        for bad_part in (
+            {"type": "image", "path": "a.png"},
+            {"type": "video", "frames": "a.npy", "meta": {}},
+            {"type": "av", "path": "a.mp4"},
+        ):
+            with self.assertRaises(ValueError):
+                media.build_prompt_inputs(
+                    processor = self.proc_1s,
+                    content = [{"type": "audio", "path": "a.wav", "waveform": wave_25}, bad_part],
+                    thinking = False,
+                    prompt_format = "cpt",
+                )
+
+    def test_train_two_steps_mixed_chat_and_cpt_zero_teacher_cpu(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wav_chat = _write_wav(path = root / "audio" / "chat.wav", seconds = 2.1, freq = 240.0)
+            wav_cpt = _write_wav(path = root / "audio" / "cpt.wav", seconds = 1.6, freq = 330.0)
+
+            tok = self.proc_1s.tokenizer
+            im_end_id = int(tok.convert_tokens_to_ids(tokens = "<|im_end|>"))
+            eos_id = int(tok.convert_tokens_to_ids(tokens = END_TOKENS["cpt"]))
+            chat_gen = tok.encode(text = "1. [0.0, 2.1): hello\n</think>\n\nhello", add_special_tokens = False) + [im_end_id]
+            cpt_gen = tok.encode(text = "good morning", add_special_tokens = False) + [eos_id]
+
+            replay_dir = root / "replay"
+            # 仅写 rollout.jsonl，无 teacher/、无 raw/、无 dpo_pairs.jsonl、无 teacher_top32 字段
+            write_jsonl(
+                path = replay_dir / "rollout.jsonl",
+                rows = [
+                    {
+                        "sample_id": "t88-chat-0",
+                        "modality": "audio",
+                        "prompt_format": "chat",
+                        "thinking": True,
+                        "system": None,
+                        "student_content": [
+                            {"type": "audio", "path": str(wav_chat), "duration": 2.1},
+                            {"type": "text", "text": "What is said between 0.0 and 2.1 seconds?"},
+                        ],
+                        "gen_ids": [int(t) for t in chat_gen],
+                    },
+                    {
+                        "sample_id": "t88-cpt-0",
+                        "modality": "audio",
+                        "prompt_format": "cpt",
+                        "thinking": False,
+                        "system": None,
+                        "student_content": [
+                            {"type": "audio", "path": str(wav_cpt), "duration": 1.6},
+                        ],
+                        "gen_ids": [int(t) for t in cpt_gen],
+                    },
+                ],
+            )
+
+            model = tiny_model(device = "cpu", dtype = torch.bfloat16)
+            model.model.audio_projector.float()
+            for name, param in model.named_parameters():
+                trainable = name.startswith("model.audio_projector.") or name.startswith(LANGUAGE_MODEL_PREFIXES)
+                param.requires_grad_(requires_grad = trainable)
+
+            before_proj = {
+                name: param.detach().clone()
+                for name, param in model.named_parameters()
+                if name.startswith("model.audio_projector.")
+            }
+            out_dir = root / "out_run"
+
+            with mock.patch.object(train, "load_model", return_value = (model, self.proc_1s)) as mocked_load:
+                code = train.main(argv = [
+                    "--model-dir", str(MODEL_DIR),
+                    "--opd-dir", str(replay_dir),
+                    "--opd-loss", "ntp",
+                    "--opd-weight", "1.0",
+                    "--opd-batch-size", "2",
+                    "--dpo-per-step", "0",
+                    "--dpo-weight", "0.0",
+                    "--audio-timestamp-interval", "1.0",
+                    "--output-dir", str(out_dir),
+                    "--lr", "5e-3",
+                    "--language-model-lr", "1e-3",
+                    "--warmup-steps", "0",
+                    "--max-steps", "2",
+                    "--save-every", "2",
+                    "--loss-impl", "chunked",
+                    "--audio-attention", "sdpa",
+                    "--no-frozen-check",
+                    "--device", "cpu",
+                ])
+
+            self.assertEqual(code, 0)
+            self.assertEqual(mocked_load.call_args.kwargs["audio_timestamp_interval"], 1.0)
+
+            log_rows = read_jsonl(path = out_dir / "train_log.jsonl")
+            self.assertEqual([r["step"] for r in log_rows], [1, 2])
+            for row in log_rows:
+                self.assertIsNotNone(row["opd_loss"])
+                self.assertTrue(np.isfinite(row["opd_loss"]))
+                self.assertIsNone(row["dpo_loss"])
+
+            # 验证参数已实际更新
+            changed = any(
+                not torch.equal(input = param.detach(), other = before_proj[name])
+                for name, param in model.named_parameters()
+                if name in before_proj
+            )
+            self.assertTrue(changed, msg = "2 步硬标签 CE 后 projector 参数未更新")
+
+            # 验证 train_config.json 与 checkpoint-0000002/projector.json 自动记录 audio_timestamp_interval = 1.0
+            train_cfg = json.loads(s = (out_dir / "train_config.json").read_text(encoding = "utf-8"))
+            self.assertEqual(train_cfg["audio_timestamp_interval"], 1.0)
+            proj_info = json.loads(s = (out_dir / "checkpoint-0000002" / "projector.json").read_text(encoding = "utf-8"))
+            self.assertEqual(proj_info["config"]["audio_timestamp_interval"], 1.0)
+
+
+class PrepareAndRunT88Test(unittest.TestCase):
+    """验证 prepare_t88.py（prepare-prompts、sample-teacher --dry-run、filter-replay）与 run_t88.py --dry-run。"""
+
+    def _build_synthetic_t84_rounds(self, root: Path) -> tuple[Path, Path]:
+        rounds_dir = root / "t84_rounds"
+        r1 = rounds_dir / "round_01"
+        r1.mkdir(parents = True, exist_ok = True)
+        wav_p2 = _write_wav(path = root / "media" / "p2.wav", seconds = 2.0)
+        wav_5a = _write_wav(path = root / "media" / "5a.wav", seconds = 5.0)
+        wav_5b = _write_wav(path = root / "media" / "5b.wav", seconds = 10.0)
+        wav_cpt = _write_wav(path = root / "media" / "cpt.wav", seconds = 2.2)
+
+        q_5a = {
+            "first": 1,
+            "last": 3,
+            "start": 1.0,
+            "end": 3.5,
+            "proper": True,
+            "window_text": "quick brown fox",
+            "duration": 5.0,
+            "tokens": [
+                {"word": "The", "start": 0.1, "end": 0.6},
+                {"word": "quick", "start": 1.1, "end": 1.8},
+                {"word": "brown", "start": 1.9, "end": 2.6},
+                {"word": "fox", "start": 2.7, "end": 3.4},
+                {"word": "jumps", "start": 3.8, "end": 4.5},
+            ],
+        }
+
+        manifest_rows = [
+            # 非纯音频模态：必须被 prepare-prompts 严格剔除
+            {
+                "sample_id": "t84-p1-txt-0",
+                "pool": 1,
+                "modality": "text",
+                "lang": "en",
+                "thinking": False,
+                "student_content": [{"type": "text", "text": "What is 2 + 2?"}],
+                "teacher_content": [{"type": "text", "text": "What is 2 + 2?"}],
+            },
+            {
+                "sample_id": "t84-p3-img-0",
+                "pool": 3,
+                "modality": "image",
+                "lang": "en",
+                "thinking": True,
+                "student_content": [{"type": "image", "path": "/tmp/a.png"}, {"type": "text", "text": "Describe."}],
+                "teacher_content": [{"type": "image", "path": "/tmp/a.png"}, {"type": "text", "text": "Describe."}],
+            },
+            {
+                "sample_id": "t84-p4-av-0",
+                "pool": 4,
+                "task_group": "4",
+                "modality": "av",
+                "lang": "zh",
+                "thinking": True,
+                "student_content": [{"type": "av", "path": "/tmp/a.mp4"}, {"type": "text", "text": "看到什么？"}],
+                "teacher_content": [{"type": "text", "text": "看到什么？"}],
+            },
+            # Pool 2 纯音频（v2b_real）
+            {
+                "sample_id": "t84-p2-v2b-0",
+                "pool": 2,
+                "source_kind": "v2b_real",
+                "v2b_sample_id": "v2b-used-0",
+                "lang": "ru",
+                "modality": "audio",
+                "thinking": False,
+                "duration_s": 2.0,
+                "audio_path": str(wav_p2),
+                "transcript": "Редактор субтитров А.Семкин объясняет тему.",
+                "question": "Кто упоминается в записи?",
+                "student_content": [
+                    {"type": "audio", "path": str(wav_p2)},
+                    {"type": "text", "text": "Кто упоминается в записи?"},
+                ],
+                "teacher_content": [{"type": "text", "text": "Редактор субтитров А.Семкин объясняет тему.\n\nКто упоминается в записи?"}],
+            },
+            # 5A 纯音频（think）
+            {
+                "sample_id": "t84-5a-aud-0",
+                "pool": 5,
+                "task_group": "5A",
+                "modality": "audio",
+                "lang": "en",
+                "thinking": True,
+                "duration_s": 5.0,
+                "audio_path": str(wav_5a),
+                "source_transcript": "The quick brown fox jumps.",
+                "question": "Please repeat word for word what is spoken between 1.0 and 3.5 seconds.",
+                "tx": 1.0,
+                "ty": 3.5,
+                "window_text": "quick brown fox",
+                "raw_window_text": "quick brown fox",
+                "q": q_5a,
+                "causal_table_text": "1. [0.0, 0.8): The\n2. [1.0, 1.8): quick\n3. [1.8, 2.6): brown\n4. [2.6, 3.5): fox\n5. [3.5, 4.6): jumps.",
+                "student_content": [
+                    {"type": "audio", "path": str(wav_5a), "duration": 5.0},
+                    {"type": "text", "text": "Please repeat word for word what is spoken between 1.0 and 3.5 seconds."},
+                ],
+                "teacher_content": [{"type": "text", "text": "old v2"}],
+                "teacher_system": "old v2 internal reasoning",
+            },
+            # 5B 纯音频（think）
+            {
+                "sample_id": "t84-5b-aud-0",
+                "pool": 5,
+                "task_group": "5B",
+                "modality": "audio",
+                "lang": "en",
+                "thinking": True,
+                "duration_s": 10.0,
+                "audio_path": str(wav_5b),
+                "source_transcript": "First we check solar panels. Then batteries store energy safely for overnight home power.",
+                "question": "Please summarize what is mainly discussed during 3.0 to 9.0 seconds.",
+                "query_start": 3.0,
+                "query_end": 9.0,
+                "t_a": 2.5,
+                "t_b": 9.8,
+                "envelope_text": "Then batteries store energy safely for overnight home power.",
+                "causal_table_text": "1. [0.0, 2.5): First we check solar panels.\n2. [2.5, 9.8): Then batteries store energy safely for overnight home power.",
+                "student_content": [
+                    {"type": "audio", "path": str(wav_5b), "duration": 10.0},
+                    {"type": "text", "text": "Please summarize what is mainly discussed during 3.0 to 9.0 seconds."},
+                ],
+                "teacher_content": [{"type": "text", "text": "old v2 5b"}],
+                "teacher_system": "old v2 5b internal reasoning",
+            },
+        ]
+        write_jsonl(path = r1 / "manifest.jsonl", rows = manifest_rows)
+
+        # cpt 清单含 1 条已重合的 v2b-used-0（必须跳过）与 1 条未重合的新样本
+        cpt_manifest = root / "cpt_manifest.jsonl"
+        write_jsonl(
+            path = cpt_manifest,
+            rows = [
+                {
+                    "sample_id": "v2b-used-0",
+                    "lang": "ru",
+                    "duration_s": 2.0,
+                    "audio_path": str(wav_p2),
+                    "original": "overlap should be skipped",
+                },
+                {
+                    "sample_id": "v2b-fresh-1",
+                    "lang": "en",
+                    "duration_s": 2.2,
+                    "audio_path": str(wav_cpt),
+                    "original": "Fresh audio sentence for cpt.",
+                },
+            ],
+        )
+        return rounds_dir, cpt_manifest
+
+    @unittest.skipUnless((MODEL_DIR / "tokenizer_config.json").exists(), "需要阶段 1 模型分词器配置")
+    def test_prepare_prompts_sample_dry_run_and_filter_replay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rounds_dir, cpt_manifest = self._build_synthetic_t84_rounds(root = root)
+            prompts_dir = root / "prompts"
+
+            summary = prepare_t88.prepare_prompts(
+                reuse_t84_rounds = rounds_dir,
+                out_dir = prompts_dir,
+                teacher_prompt_style = "clean_v2",
+                add_5a_nothink = True,
+                seed_5ab_think = True,
+                cpt_manifest = cpt_manifest,
+                cpt_count = 5,
+                model_dir = MODEL_DIR,
+            )
+            # 3 条非纯音频被剔除；保留 Pool2(1) + 5A think(1) + 5A nothink(1) + 5B think(1) + cpt(1，已自动去重) = 5
+            self.assertEqual(summary["skipped_non_audio"], {"av": 1, "image": 1, "text": 1})
+            self.assertEqual(summary["chat_prompts"], 4)
+            self.assertEqual(summary["cpt_prompts"], 1)
+            self.assertEqual(summary["total_prompts"], 5)
+
+            prompt_rows = read_jsonl(path = prompts_dir / "prompts.jsonl")
+            by_sid = {r["sample_id"]: r for r in prompt_rows}
+            self.assertIn("t84-5a-aud-0__nothink", by_sid)
+            self.assertFalse(by_sid["t84-5a-aud-0__nothink"]["thinking"])
+            self.assertTrue(by_sid["t84-5a-aud-0"]["seed_think_prefix"])
+            self.assertTrue(by_sid["t84-5b-aud-0"]["seed_think_prefix"])
+            self.assertEqual(by_sid["t88-cpt-00000"]["v2b_sample_id"], "v2b-fresh-1")
+            self.assertEqual(by_sid["t88-cpt-00000"]["prompt_format"], "cpt")
+            self.assertTrue(len(by_sid["t88-cpt-00000"]["gen_ids"]) >= 2)
+
+            # 校验全部非 cpt 样本教师输入零音频，且 clean_v2 系统提示不含元提示回声词
+            for row in prompt_rows:
+                self.assertEqual(row["modality"], "audio")
+                if row["prompt_format"] == "chat":
+                    media.validate_teacher_content(content = row["teacher_content"])
+                    sys_text = str(row.get("teacher_system") or "").lower()
+                    self.assertNotIn("internal reasoning", sys_text)
+                    self.assertNotIn("final response", sys_text)
+
+            # 测试 sample-teacher --dry-run（K = 3 展开，跳过 cpt）
+            cand_dir = root / "cands"
+            samp_args = prepare_t88.parse_args(argv = [
+                "sample-teacher",
+                "--prompts", str(prompts_dir / "prompts.jsonl"),
+                "--out-dir", str(cand_dir),
+                "--model-dir", str(MODEL_DIR),
+                "--candidates-per-prompt", "3",
+                "--temperature", "1.0",
+                "--top-p", "0.95",
+                "--top-k", "20",
+                "--presence-penalty", "1.5",
+                "--max-tokens", "81920",
+                "--dry-run",
+            ])
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(new_target = buf):
+                samp_meta = prepare_t88.run_sample_teacher(args = samp_args)
+            self.assertEqual(samp_meta["chat_prompts"], 4)
+            self.assertEqual(samp_meta["cpt_prompts_skipped"], 1)
+            self.assertEqual(samp_meta["total_target_candidates"], 12)
+            self.assertTrue((cand_dir / "sample_teacher_meta.json").is_file())
+
+            # 合成多候选 teacher_candidates.jsonl：每道题前几条分别触发循环/穿帮/验证器失败，最后一条干净
+            synth_cands = [
+                # Pool 2 (ru): 候选 0 含原话豁免词「субтитров」，应通过并记录 exempted_hits
+                {
+                    "sample_id": "t84-p2-v2b-0",
+                    "candidate_index": 0,
+                    "gen_ids": [101, 102, 103, 248046],
+                    "raw_text": "Упоминается редактор субтитров А.Семкин.",
+                    "finish_reason": "stop",
+                    "loop_kind": None,
+                },
+                # 5A think: 候选 0 循环、候选 1 穿帮、候选 2 验证器答错、候选 3 干净过关
+                {
+                    "sample_id": "t84-5a-aud-0",
+                    "candidate_index": 0,
+                    "gen_ids": [1, 2, 3],
+                    "raw_text": "1. [0.0, 1.0): The\n</think>\nquick brown fox",
+                    "finish_reason": "loop",
+                    "loop_kind": "exact",
+                },
+                {
+                    "sample_id": "t84-5a-aud-0",
+                    "candidate_index": 1,
+                    "gen_ids": [10, 11, 12, 248046],
+                    "raw_text": "1. [0.0, 0.8): The\nAccording to the transcript it is quick.\n</think>\n\nquick brown fox",
+                    "finish_reason": "stop",
+                    "loop_kind": None,
+                },
+                {
+                    "sample_id": "t84-5a-aud-0",
+                    "candidate_index": 2,
+                    "gen_ids": [20, 21, 22, 248046],
+                    "raw_text": "1. [0.0, 0.8): The\n2. [1.0, 3.5): quick brown fox\n</think>\n\njumps",
+                    "finish_reason": "stop",
+                    "loop_kind": None,
+                },
+                {
+                    "sample_id": "t84-5a-aud-0",
+                    "candidate_index": 3,
+                    "gen_ids": [30, 31, 32, 33, 248046],
+                    "raw_text": "1. [0.0, 0.8): The\n2. [1.0, 1.8): quick\n3. [1.8, 2.6): brown\n4. [2.6, 3.5): fox\n</think>\n\nquick brown fox",
+                    "finish_reason": "stop",
+                    "loop_kind": None,
+                },
+                # 5A nothink: 候选 0 带机器区间被闸门 2 拦，候选 1 干净过关
+                {
+                    "sample_id": "t84-5a-aud-0__nothink",
+                    "candidate_index": 0,
+                    "gen_ids": [40, 41, 248046],
+                    "raw_text": "[1.0, 3.5): quick brown fox",
+                    "finish_reason": "stop",
+                    "loop_kind": None,
+                },
+                {
+                    "sample_id": "t84-5a-aud-0__nothink",
+                    "candidate_index": 1,
+                    "gen_ids": [50, 51, 52, 248046],
+                    "raw_text": "quick brown fox",
+                    "finish_reason": "stop",
+                    "loop_kind": None,
+                },
+                # 5B think: 候选 0 长度截断，候选 1 覆盖 2.5..9.8 且正文足够长，干净过关
+                {
+                    "sample_id": "t84-5b-aud-0",
+                    "candidate_index": 0,
+                    "gen_ids": [60, 61],
+                    "raw_text": "1. [0.0, 2.5): First we check solar panels.",
+                    "finish_reason": "length",
+                    "loop_kind": None,
+                },
+                {
+                    "sample_id": "t84-5b-aud-0",
+                    "candidate_index": 1,
+                    "gen_ids": [70, 71, 72, 73, 248046],
+                    "raw_text": (
+                        "1. [0.0, 2.5): Checking solar panels.\n"
+                        "2. [2.5, 9.8): Batteries store energy safely for overnight home power.\n"
+                        "</think>\n\n"
+                        "Between 2.5 and 9.8 seconds, the speaker explains that batteries store energy safely to provide overnight power for the home."
+                    ),
+                    "finish_reason": "stop",
+                    "loop_kind": None,
+                },
+            ]
+            cand_path = cand_dir / "teacher_candidates.jsonl"
+            write_jsonl(path = cand_path, rows = synth_cands)
+
+            replay_dir = root / "replay"
+            report = prepare_t88.filter_replay(
+                prompts_path = prompts_dir / "prompts.jsonl",
+                candidates_path = cand_path,
+                out_dir = replay_dir,
+                reject_meta_in_think = True,
+            )
+            self.assertEqual(report["chat_prompts"], 4)
+            self.assertEqual(report["chat_kept"], 4)
+            self.assertEqual(report["cpt_kept"], 1)
+            self.assertEqual(report["rollout_total"], 5)
+            self.assertEqual(report["gate_reject_counts"], {"gate1": 2, "gate2": 2, "gate3": 1})
+            self.assertGreaterEqual(report["total_exempted_hits"], 1)
+
+            rollout_rows = read_jsonl(path = replay_dir / "rollout.jsonl")
+            by_rollout = {r["sample_id"]: r for r in rollout_rows}
+            self.assertEqual(by_rollout["t84-5a-aud-0"]["candidate_index"], 3)
+            self.assertEqual(by_rollout["t84-5a-aud-0"]["gen_ids"], [30, 31, 32, 33, 248046])
+            self.assertEqual(by_rollout["t84-5a-aud-0__nothink"]["candidate_index"], 1)
+            self.assertEqual(by_rollout["t84-5b-aud-0"]["candidate_index"], 1)
+            self.assertEqual(by_rollout["t88-cpt-00000"]["prompt_format"], "cpt")
+
+            # 严禁任何 teacher_top32 字段写入 rollout.jsonl
+            forbidden_keys = {"teacher_top_ids", "teacher_top_logprobs", "teacher_lse", "teacher_ids", "teacher_lp", "teacher_content", "teacher_system"}
+            for row in rollout_rows:
+                self.assertEqual(set(row.keys()) & forbidden_keys, set())
+
+    def test_run_t88_dry_run_plan_and_mm_local_registration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = run_t88.parse_args(argv = [
+                "--run-name", "sft88-audio-ce-1s",
+                "--model-dir", str(root / "qwen3.5-2b-mllm"),
+                "--init-checkpoint", str(root / "init_ckpt"),
+                "--reuse-t84-rounds", str(root / "t84_rounds"),
+                "--work-dir", str(root / "work_t88"),
+                "--output-dir", str(root / "runs" / "v2b-2b-cpt77-sft88-audio-ce-1s"),
+                "--add-5a-nothink",
+                "--cpt-manifest", str(root / "v2b.jsonl"),
+                "--cpt-count", "200",
+                "--candidates-per-prompt", "3",
+                "--temperature", "1.0",
+                "--top-p", "0.95",
+                "--top-k", "20",
+                "--presence-penalty", "1.5",
+                "--max-tokens", "81920",
+                "--lr", "5e-6",
+                "--language-model-lr", "1e-6",
+                "--warmup-steps", "20",
+                "--max-steps", "300",
+                "--batch-size", "4",
+                "--save-every", "100",
+                "--audio-timestamp-interval", "1.0",
+                "--eval-optional", "mmau,airbench,sysprompt",
+                "--dry-run",
+            ])
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(new_target = buf):
+                plan = run_t88.run_pipeline(args = args)
+            parsed = json.loads(s = buf.getvalue())
+            self.assertTrue(parsed["dry_run"])
+            self.assertEqual(plan["eval_label"], "sft88-audio-ce-1s@300")
+            self.assertIn("--opd-loss", plan["stages"]["4_train_ce"])
+            self.assertIn("ntp", plan["stages"]["4_train_ce"])
+            self.assertIn("--dpo-per-step", plan["stages"]["4_train_ce"])
+            self.assertIn("--audio-timestamp-interval", plan["stages"]["4_train_ce"])
+            self.assertIn("makesense_ts", plan["stages"]["5_eval_commands"])
+            self.assertIn("fleurs_18", plan["stages"]["5_eval_commands"])
+            self.assertIn("speech_ifeval", plan["stages"]["5_eval_commands"])
+            self.assertIn("mmau", plan["stages"]["5_eval_commands"])
+            self.assertIn("airbench_audio_suites", plan["stages"]["5_eval_commands"])
+            self.assertIn("sysprompt", plan["stages"]["5_eval_commands"])
+
+            # 核对 mm_local.KNOWN_RUNS 与 resolve_model 登记
+            self.assertIn("sft88-audio-ce-1s", mm_local.KNOWN_RUNS)
+            self.assertEqual(mm_local.KNOWN_RUN_SHORT["sft88-audio-ce-1s"], "#88")
+
+
+if __name__ == "__main__":
+    unittest.main()

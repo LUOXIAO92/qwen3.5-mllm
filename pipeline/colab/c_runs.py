@@ -195,11 +195,15 @@ FULL_STATE_SYNC_STEPS = int(ENV.get("C71_FULL_STATE_SYNC_STEPS", "25000"))
 ASR_TOKENS = Path(ENV.get("C71_ASR_TOKENS", str(DRIVE / "upload" / "replay-topup-inputs" / "asr_tokens-v2b-e0.npy")))
 # #84（用户 2026-12-14）：全模态纯 OPD（rkl32 加尾部项）+ 三路抗重复 DPO，800 步（每 100 步保存，每 200 步保留语言模型权重），
 # 在本机训练（pipeline/opd/run_t84.py），没有第 30,000 步的检查点；登记在这里是为了让本机评测（c71_local、bench_local、sysprompt_local）能点名。
+# #88（用户 2026-12-15）：1.0 秒音频时间锚点下纯音频特权教师自回放 + 严格穿帮过滤 + 硬标签 CE 小规模验证（pipeline/opd/run_t88.py），
+# 同样没有第 30,000 步检查点，需以 <运行>@<步数> 点名评测。
 OPD_RUNS = {
     "opd84-cjk-av-rkl32-dpo-800": None,
+    "sft88-audio-ce-1s": None,
 }
 KL_TAIL_RUNS.add("opd84-cjk-av-rkl32-dpo-800")
 LM_LR["opd84-cjk-av-rkl32-dpo-800"] = "1e-6"
+LM_LR["sft88-audio-ce-1s"] = "1e-6"
 ALL_RUNS = {**RUNS, **KL_RUNS, **OPD_RUNS}
 SELECTED = [key for key in ENV.get("C71_RUNS", ",".join(RUNS)).split(",") if key]
 UNKNOWN = [key for key in SELECTED if key not in ALL_RUNS]

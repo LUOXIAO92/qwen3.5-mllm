@@ -170,14 +170,24 @@ class CursorSampler:
 
 
 class OPDDPODataset:
-    """按需从磁盘分片读取 OPD 轨迹（及教师 Top-32）和 DPO 偏好对。"""
+    """按需从磁盘分片或 JSONL 轨迹清单读取 OPD/CE 样本（及可选教师 Top-32）和 DPO 偏好对。"""
 
     def __init__(self, opd_dir: Path | None, dpo_dir: Path | None, opd_loss: str):
         self.opd_rows = []
         self.opd_reader = None
         if opd_dir is not None:
-            self.opd_dir = Path(opd_dir)
-            self.opd_rows = read_jsonl(path = self.opd_dir / "trajectories.jsonl")
+            opd_path = Path(opd_dir)
+            if opd_path.is_file():
+                self.opd_dir = opd_path.parent
+                self.opd_rows = read_jsonl(path = opd_path)
+            else:
+                self.opd_dir = opd_path
+                traj_path = self.opd_dir / "trajectories.jsonl"
+                rollout_path = self.opd_dir / "rollout.jsonl"
+                if traj_path.is_file():
+                    self.opd_rows = read_jsonl(path = traj_path)
+                else:
+                    self.opd_rows = read_jsonl(path = rollout_path)
             self.opd_reader = MemmapReader(root = self.opd_dir)
         self.dpo_rows = []
         self.dpo_reader = None
@@ -194,16 +204,20 @@ class OPDDPODataset:
 
     def get_opd(self, index: int) -> dict:
         row = self.opd_rows[index]
-        gen_ids = self.opd_reader.raw_ids(
-            shard = row["shard"],
-            offset = row["offset"],
-            length = row["length"],
-        )
+        if row.get("gen_ids") is not None:
+            gen_ids = [int(token) for token in row["gen_ids"]]
+        else:
+            gen_ids = self.opd_reader.raw_ids(
+                shard = row["shard"],
+                offset = row["offset"],
+                length = row["length"],
+            )
         item = {
             "sample_id": row["sample_id"],
             "thinking": bool(row.get("thinking", False)),
             "student_content": row["student_content"],
             "system": row.get("system"),
+            "prompt_format": str(row.get("prompt_format") or "chat"),
             "gen_ids": gen_ids,
         }
         if self.opd_loss in ("rkl32", "kl32"):
@@ -342,7 +356,7 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
         "--opd-dir",
         default = None,
         type = Path,
-        help = "OPD 轨迹目录（含 trajectories.jsonl、raw/、teacher/）",
+        help = "OPD/CE 轨迹目录或 JSONL 文件（含 trajectories.jsonl、raw/，或含内联 gen_ids 的 rollout.jsonl）",
     )
     parser.add_argument(
         "--dpo-dir",
@@ -480,7 +494,11 @@ def main(argv: list | None = None) -> int:
     args.audio_timestamp_interval = resolved_interval
     config = _config_dict(args = args)
 
-    dataset = OPDDPODataset(opd_dir = args.opd_dir, dpo_dir = args.dpo_dir, opd_loss = args.opd_loss)
+    dataset = OPDDPODataset(
+        opd_dir = args.opd_dir,
+        dpo_dir = args.dpo_dir if args.dpo_per_step > 0 else None,
+        opd_loss = args.opd_loss,
+    )
     if args.opd_batch_size > 0 and not dataset.opd_rows:
         raise SystemExit("OPD 轨迹列表为空。")
     if args.dpo_per_step > 0 and not dataset.dpo_rows:
@@ -700,6 +718,7 @@ def main(argv: list | None = None) -> int:
                 thinking = item["thinking"],
                 gen_ids = item["gen_ids"],
                 system = item["system"],
+                prompt_format = str(item.get("prompt_format") or "chat"),
             )
             moved = move_multimodal_inputs(inputs = inputs, device = device, float_dtype = torch.bfloat16)
             losses, nll, correct = compute_opd_item_loss(

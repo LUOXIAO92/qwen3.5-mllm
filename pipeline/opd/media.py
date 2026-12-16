@@ -13,7 +13,7 @@ import numpy as np
 import torch
 
 from pipeline.opd import SAMPLING_RATE, STUDENT_MODALITIES, TEACHER_MODALITIES
-from pipeline.train.data import IGNORE_INDEX, load_audio
+from pipeline.train.data import IGNORE_INDEX, PROMPT_FORMATS, load_audio
 
 
 def content_modalities(content: list) -> set:
@@ -121,8 +121,55 @@ def _concat_generated_tokens(inputs: dict, gen_ids: list) -> dict:
     return out
 
 
-def build_prompt_inputs(processor, content: list, thinking: bool, system: str | None = None) -> dict:
-    """构造仅包含提示部分的 transformers 模型输入（已完成图像/视频/音频占位符展开）。"""
+def build_prompt_inputs(
+    processor,
+    content: list,
+    thinking: bool,
+    system: str | None = None,
+    prompt_format: str = "chat",
+) -> dict:
+    """构造仅包含提示部分的 transformers 模型输入（已完成图像/视频/音频占位符展开）。
+
+    prompt_format 支持：
+    - "chat"（默认）：按对话模板 apply_chat_template 渲染；
+    - "cpt"：纯音频续写格式（不套对话模板，仅允许 audio 与可选 text 前后缀），按
+      audio_start_token + audio_token + audio_end_token 交由 processor 展开（自动插入 1.0s 时间锚点）。
+    """
+    if prompt_format not in PROMPT_FORMATS:
+        raise ValueError(f"未知的样本格式：{prompt_format}，可选 {PROMPT_FORMATS}")
+
+    if prompt_format == "cpt":
+        modalities = content_modalities(content = content)
+        forbidden = modalities - {"audio"}
+        if forbidden:
+            raise ValueError(f"cpt 续写格式仅支持 audio（可附带可选 text），不支持模态：{sorted(forbidden)}")
+        if "audio" not in modalities:
+            raise ValueError("cpt 续写格式必须包含至少一段 audio 内容")
+        audio_marker = processor.audio_start_token + processor.audio_token + processor.audio_end_token
+        prompt_pieces = []
+        waves = []
+        for part in content:
+            kind = part["type"]
+            if kind == "text":
+                prompt_pieces.append(str(part["text"]))
+            elif kind == "audio":
+                prompt_pieces.append(audio_marker)
+                if part.get("waveform") is not None:
+                    waves.append(np.asarray(a = part["waveform"], dtype = np.float32))
+                else:
+                    waves.append(load_audio(path = part["path"]))
+            else:
+                raise ValueError(f"cpt 续写格式不支持消息片段类型：{kind}")
+        prompt_text = "".join(prompt_pieces)
+        return dict(
+            processor(
+                text = [prompt_text],
+                audio = waves,
+                sampling_rate = SAMPLING_RATE,
+                return_tensors = "pt",
+            )
+        )
+
     prompt_text = render_messages(
         processor = processor,
         content = content,
@@ -184,6 +231,7 @@ def build_student_inputs(
     thinking: bool,
     gen_ids: list,
     system: str | None = None,
+    prompt_format: str = "chat",
 ) -> tuple:
     """构造学生前向的完整输入，直接拼接 gen_ids。返回 (inputs_dict, prompt_len)。"""
     validate_student_content(content = content)
@@ -192,6 +240,7 @@ def build_student_inputs(
         content = content,
         thinking = thinking,
         system = system,
+        prompt_format = prompt_format,
     )
     prompt_len = int(prompt_inputs["input_ids"].shape[1])
     full_inputs = _concat_generated_tokens(inputs = prompt_inputs, gen_ids = gen_ids)
