@@ -12,7 +12,9 @@ CUDA_VISIBLE_DEVICES="" python -m unittest pipeline.colab.tests.test_t88_bundle
    及 18 语种 FLEURS 测试集，测试 pack -> 删源 -> unpack -> mm_prepare.read_items 与 run_eval.read_manifest 读取，以及
    verify-local 全链路试跑；
 4. ChecksumSyncModelAndRunT88Test：测试 checksums.json 校验通过与篡改报错、--sync-model-dir 同步 #87 音频锚点代码且不污染
-   processor_config.json、tar 路径穿越防护、以及 run_t88 --prep-root / --eval-plan-out 透传。
+   processor_config.json、tar 路径穿越防护、以及 run_t88 --prep-root / --eval-plan-out 透传；
+5. SetupT88ScriptTest：验证 pipeline/colab/setup_t88.sh 存在、具备可执行权限、通过 bash -n 语法检查、缺失 DRIVE_DIR
+   立即报错退出、在 CPU 节点跳过 GPU 专用 packing wheels，且不引用 DATASET / noise-v2.tar / replay-noloop。
 """
 
 from __future__ import annotations
@@ -21,7 +23,10 @@ import contextlib
 import gzip
 import io
 import json
+import os
 import shutil
+import stat
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -1043,6 +1048,75 @@ class ChecksumSyncModelAndRunT88Test(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 parsed = json.loads(s = buf.getvalue())
                 self.assertIsInstance(parsed, dict)
+
+
+class SetupT88ScriptTest(unittest.TestCase):
+    """验证 pipeline/colab/setup_t88.sh 的权限、语法、CPU 节点跳过逻辑与轻量隔离边界。"""
+
+    def test_setup_t88_script_permissions_syntax_and_cpu_guards(self):
+        script_path = t88_bundle.REPO_ROOT / "pipeline" / "colab" / "setup_t88.sh"
+        self.assertTrue(script_path.is_file(), msg = f"缺少脚本：{script_path}")
+
+        mode = script_path.stat().st_mode
+        self.assertTrue(bool(mode & stat.S_IXUSR), msg = "setup_t88.sh 必须具备可执行权限")
+        self.assertTrue(os.access(path = script_path, mode = os.X_OK))
+
+        syntax = subprocess.run(
+            args = ["bash", "-n", str(script_path)],
+            capture_output = True,
+            text = True,
+            check = False,
+        )
+        self.assertEqual(syntax.returncode, 0, msg = f"bash -n 语法检查失败：{syntax.stderr}")
+
+        # 缺失必填环境变量 DRIVE_DIR 时应立即以非零退出并给出提示（不产生任何目录副作用）
+        clean_env = {k: v for k, v in os.environ.items() if k != "DRIVE_DIR"}
+        missing_drive = subprocess.run(
+            args = ["bash", str(script_path)],
+            env = clean_env,
+            capture_output = True,
+            text = True,
+            check = False,
+        )
+        self.assertNotEqual(missing_drive.returncode, 0)
+        self.assertIn("DRIVE_DIR", missing_drive.stderr)
+
+        content = script_path.read_text(encoding = "utf-8")
+
+        # 幂等标记、Python 3.13 轮子兼容、模型分词器与 #88 解包核验
+        for required_token in (
+            ".setup_t88",
+            "uv venv --seed --python 3.13",
+            "pipeline.tokenizer_fix",
+            "pipeline.colab.t88_bundle unpack",
+            "pipeline.colab.t88_bundle verify-local",
+            "ready_paths",
+        ):
+            self.assertIn(required_token, content)
+
+        # CPU 节点自动跳过 GPU 专用 packing wheels（位于实际安装与导入之前）
+        for gpu_guard_token in (
+            "SKIP_PACKING_WHEELS",
+            "nvidia-smi",
+            "packing",
+            "flash_attn_2_cuda",
+            "causal_conv1d_cuda",
+        ):
+            self.assertIn(gpu_guard_token, content)
+        self.assertLess(
+            content.index("! nvidia-smi"),
+            content.index("import torch, causal_conv1d_cuda, flash_attn_2_cuda"),
+        )
+
+        # 绝不依赖 DATASET，也不解包历史 v2b / noise / replay 大包
+        for forbidden_token in (
+            "DATASET",
+            "noise-v2.tar",
+            "replay-noloop",
+            "fleurs-dev.tar",
+            "manifest-v2b.jsonl",
+        ):
+            self.assertNotIn(forbidden_token, content)
 
 
 if __name__ == "__main__":

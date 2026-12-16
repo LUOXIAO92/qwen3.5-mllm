@@ -11,6 +11,7 @@
 | `pack_shards.py` | 本机：按训练计划生成索引、分批打包分片、核对、列出分片文件名 |
 | `bundle.py` | 本机：把背景声列表、dev 清单连同音频打成 tar，在 Colab 上解开后路径仍然有效 |
 | `setup.sh`、`requirements-train.txt` | Colab：建立训练环境，放回训练清单、背景声、dev 清单和模型，修正模型目录的分词器文件（#77） |
+| `setup_t88.sh` | Colab（CPU / GPU 节点通用）：为 #88 轻量建立 `mllm-train` 环境（CPU 节点自动跳过 GPU 专用 packing 轮子）、复制 2B 模型、修正分词器，并解包核验 `t88` 数据集，见第 8.2 节 |
 | `shard_window.py` | Colab：开始训练前复制常驻分片和起点附近的顺序分片，训练期间在后台维护窗口 |
 | `bench_storage.py` | Colab：比较 Drive、存储桶和本地磁盘的顺序复制与随机读取速度 |
 | `replay_topup.py`、`replay_parts.py`、`requirements-vllm.txt`、`requirements-langid.txt` | Colab：为一整轮的训练补充生成回放数据（#71），生成的同时分批压缩上传到 Drive，见第 7 节 |
@@ -710,7 +711,7 @@ CUDA_VISIBLE_DEVICES="" python -m pipeline.colab.t88_bundle pack \
 
 ### 8.2 Colab 单元格
 
-每个新的 Colab 会话依次运行以下单元格。本地目录 `/content/t88` 位于虚拟机本地盘，解包完成后所有训练与评测读取均走本地 SSD。
+每个新的 Colab 会话依次运行以下单元格，CPU 运行时与 GPU 运行时共用同一套初始化步骤。`setup_t88.sh` 按需安装 FFmpeg、从 `$DRIVE_DIR/wheels/` 恢复 Python 3.13 虚拟环境、复制 2B 融合模型并核对分词器，随后将 `$T88_DRIVE` 下的四份数据包解开到本地 SSD 目录 `/content/t88`，同步 #87 的音频锚点代码并执行 `verify-local` 核验。脚本在 CPU 节点会自动跳过 GPU 专用的 `packing` 轮子，全程不依赖 `DATASET`，也不解包历史训练大包。
 
 **单元格 1：挂载 Google Drive 并设置路径。**
 
@@ -725,7 +726,8 @@ os.environ["WORK_DIR"] = "/content/work"
 os.environ["REPO"] = "/content/qwen3.5-asr"
 os.environ["T88_DRIVE"] = os.environ["DRIVE_DIR"] + "/upload/t88"
 os.environ["T88_LOCAL"] = "/content/t88"
-os.environ["MODEL_DIR"] = os.environ["REPO"] + "/qwen3.5-2b-mllm"
+os.environ["MODEL_NAME"] = "qwen3.5-2b-mllm"
+os.environ["MODEL_DIR"] = os.environ["REPO"] + "/" + os.environ["MODEL_NAME"]
 os.environ["INIT_CKPT"] = (
     os.environ["DRIVE_DIR"]
     + "/runs/v2b-2b-cpt77-c-frmix-kl32tail-lr1e-6-full/checkpoint-0317483"
@@ -733,7 +735,7 @@ os.environ["INIT_CKPT"] = (
 os.environ["PY"] = os.environ["WORK_DIR"] + "/envs/mllm-train/bin/python"
 ```
 
-**单元格 2：克隆 `exp/v2` 分支、准备运行环境并复制 2B 融合模型。** 如果当前会话尚未建立虚拟环境，可先按第 2 节方式从 `$DRIVE_DIR/wheels/` 恢复 `mllm-train` 环境，再把 2B 融合模型复制到 `$MODEL_DIR` 并执行分词器检查。
+**单元格 2：拉取 `exp/v2` 分支并运行 `setup_t88.sh` 一键初始化。** 克隆或更新代码后直接调用 `setup_t88.sh` 完成环境准备、模型复制、分词器修正、数据解包与本地核验，每一步在 `$WORK_DIR/.setup_t88/` 下留有幂等标记，同一会话重复运行会跳过已完成的步骤，分词器校验每次都会执行。需要按需调整行为时，可以在调用前设置可选环境变量：`T88_ONLY=audio_pool,cpt_pool` 只解包指定数据包，`T88_VERIFY_CHECKSUM=0` 跳过校验和检查，`T88_RUN_VERIFY=0` 跳过 `verify-local`，`SKIP_PACKING_WHEELS=1` 强制跳过 GPU 的 `packing` 轮子。
 
 ```bash
 %%bash
@@ -743,48 +745,23 @@ if [ ! -d "$REPO/.git" ]; then
 else
   git -C "$REPO" pull --ff-only
 fi
-if [ ! -d "$MODEL_DIR" ]; then
-  cp -r "$DRIVE_DIR/upload/qwen3.5-2b-mllm" "$MODEL_DIR.tmp"
-  mv "$MODEL_DIR.tmp" "$MODEL_DIR"
-fi
-cd "$REPO"
-"$PY" -m pipeline.tokenizer_fix "$MODEL_DIR" --verify
+bash "$REPO/pipeline/colab/setup_t88.sh"
 ```
 
-**单元格 3：一键解包、改写路径、同步 #87 音频锚点代码并核验。** `--sync-model-dir` 会将仓库 `qwen3.5-0.8b-mllm/` 中最新的 `audio_video_utils.py` 与 `processing_qwen3_5_mllm.py` 复制到 `$MODEL_DIR`，同时检查基础 `processor_config.json` 未被改动；`--verify-checksum` 在解包前按 `checksums.json` 校验每个 tar 的大小与 MD5，跳过校验时去掉该标志即可。紧接着运行 `verify-local` 在临时目录试跑一次 `prepare_t88.prepare_prompts` 与评测集读取，确认全部本地路径就绪。
+**单元格 3：Colab CPU 节点一行端到端自检。** 初始化完成后，可以直接在 Colab CPU 节点上粘贴下面这一行命令，顺序执行纯音频提示清单构建（`prepare_t88 prepare-prompts`）、五步编排计划校验（`run_t88 --dry-run`）以及全套打包解包单元测试（`unittest pipeline.colab.tests.test_t88_bundle`）。命令中的 `--dry-run` 只检查参数解析与路径装配并写出计划 JSON，不启动采样或训练，其中填入的采样与优化数值仅供连通性自检使用，正式开训前所有实验参数仍须单独确认。若本次打包跳过了 `cpt_pool`，删去命令里的 `--cpt-manifest` 与 `--cpt-count 512` 即可。
 
 ```bash
 %%bash
-set -euo pipefail
-cd "$REPO"
-CUDA_VISIBLE_DEVICES="" "$PY" -m pipeline.colab.t88_bundle unpack \
-    --src-dir "$T88_DRIVE" \
-    --dest "$T88_LOCAL" \
-    --verify-checksum \
-    --sync-model-dir "$MODEL_DIR" \
-    --verify-decode-samples 8
-
-CUDA_VISIBLE_DEVICES="" "$PY" -m pipeline.colab.t88_bundle verify-local \
-    --dest "$T88_LOCAL" \
-    --model-dir "$MODEL_DIR" \
-    --verify-decode-samples 8
+cd "$REPO" && CUDA_VISIBLE_DEVICES="" "$PY" -m pipeline.opd.selfplay.prepare_t88 prepare-prompts --reuse-t84-rounds "$T88_LOCAL/audio_pool/rounds" --out-dir "$WORK_DIR/t88/prompts" --add-5a-nothink --cpt-manifest "$T88_LOCAL/cpt_pool/manifest.jsonl" --cpt-count 512 --model-dir "$MODEL_DIR" && CUDA_VISIBLE_DEVICES="" "$PY" -m pipeline.opd.run_t88 --run-name sft88-audio-ce-1s --model-dir "$MODEL_DIR" --init-checkpoint "$INIT_CKPT" --reuse-t84-rounds "$T88_LOCAL/audio_pool/rounds" --work-dir "$WORK_DIR/t88" --output-dir "$DRIVE_DIR/runs/v2b-2b-cpt77-sft88-audio-ce-1s" --add-5a-nothink --cpt-manifest "$T88_LOCAL/cpt_pool/manifest.jsonl" --cpt-count 512 --prep-root "$T88_LOCAL/eval/prep" --eval-plan-out "$WORK_DIR/t88/eval/mm_plan_t88.json" --fleurs-dir "$T88_LOCAL/eval/fleurs" --candidates-per-prompt 1 --temperature 1.0 --top-p 0.95 --top-k 20 --presence-penalty 0.0 --max-tokens 81920 --lr 5e-6 --language-model-lr 1e-6 --warmup-steps 10 --max-steps 100 --batch-size 4 --save-every 50 --audio-timestamp-interval 1.0 --dry-run > "$WORK_DIR/t88/dry_run_plan.json" && CUDA_VISIBLE_DEVICES="" "$PY" -m unittest pipeline.colab.tests.test_t88_bundle && echo "CPU_E2E_OK"
 ```
 
-**单元格 4：检查解包汇总路径并调用 `prepare_t88` / `run_t88`。** 解包完成后，`$T88_LOCAL/unpack_summary.json` 中的 `ready_paths` 记录了直接传给 `prepare_t88` 与 `run_t88` 的全部路径。下面的命令先用纯 CPU 构造提示清单，并用 `--dry-run` 检查完整五步执行计划（确认实际参数后再去掉 `--dry-run` 启动采样与训练）：
+**单元格 4：查看解包汇总并按正式参数核对 `run_t88` 计划。** 解包完成后，`$T88_LOCAL/unpack_summary.json` 中的 `ready_paths` 列出全部本地就绪路径。切换到 GPU 节点准备正式采样与训练前，将下方占位符替换为确认后的实验参数并带 `--dry-run` 核对完整五步命令，确认无误后再去掉 `--dry-run` 启动执行：
 
 ```bash
 %%bash
 set -euo pipefail
 cd "$REPO"
 cat "$T88_LOCAL/unpack_summary.json"
-
-CUDA_VISIBLE_DEVICES="" "$PY" -m pipeline.opd.selfplay.prepare_t88 prepare-prompts \
-    --reuse-t84-rounds "$T88_LOCAL/audio_pool/rounds" \
-    --out-dir "$WORK_DIR/t88/prompts" \
-    --add-5a-nothink \
-    --cpt-manifest "$T88_LOCAL/cpt_pool/manifest.jsonl" \
-    --cpt-count 512 \
-    --model-dir "$MODEL_DIR"
 
 CUDA_VISIBLE_DEVICES="" "$PY" -m pipeline.opd.run_t88 \
     --run-name sft88-audio-ce-1s \
