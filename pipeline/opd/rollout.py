@@ -21,6 +21,11 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from pipeline.audio_anchor import (
+    estimate_av_tokens,
+    has_av_timing_metadata,
+    resolve_audio_timestamp_interval,
+)
 from pipeline.eval import mm_bench, mm_local, mm_media, mm_vllm
 from pipeline.eval.vllm_generate import RAW_POLICY_SAMPLING
 from pipeline.eval.vllm_host import stop_ids_of
@@ -407,67 +412,49 @@ def build_base_prompts(items: list, prompter: mm_local.Prompter) -> dict:
     return base_prompts
 
 
-def _estimate_av_tokens(prompter: mm_local.Prompter, part: dict) -> int:
-    """当 av 片段缺少顶层 tokens 时，优先读 prep.meta.av_tokens，否则按时间网格与帧网格兜底估算。"""
+def _prompter_label_tokens(prompter: mm_local.Prompter, label: str) -> int:
+    if hasattr(prompter, "label_tokens"):
+        return int(prompter.label_tokens(label = label))
+    cache = getattr(prompter, "stamp_cache", None)
+    if cache is None:
+        return len(prompter.tokenizer.encode(text = label, add_special_tokens = False))
+    if label not in cache:
+        cache[label] = len(prompter.tokenizer.encode(text = label, add_special_tokens = False))
+    return int(cache[label])
+
+
+def _estimate_av_tokens(
+    prompter: mm_local.Prompter,
+    part: dict,
+    audio_timestamp_interval: float | None = None,
+) -> int:
+    """估算 av 片段展开后的 token 数；优先复用同锚点配置的 prep.meta.av_tokens，否则按时间轴精确重算。"""
+    processor = getattr(prompter, "processor", None)
+    interval = (
+        audio_timestamp_interval
+        if audio_timestamp_interval is not None
+        else getattr(processor, "audio_timestamp_interval", None)
+    )
     prep = part.get("prep") or {}
     meta = prep.get("meta") if isinstance(prep, dict) else {}
     if isinstance(meta, (str, Path)):
         meta = json.loads(s = Path(meta).read_text(encoding = "utf-8"))
     meta = meta or {}
     if meta.get("av_tokens") is not None:
-        return int(meta["av_tokens"])
+        if interval is None or meta.get("audio_timestamp_interval") == interval or not has_av_timing_metadata(meta = meta):
+            return int(meta["av_tokens"])
 
-    from pipeline.asr import causal_timestamps
     from pipeline.opd import SAMPLING_RATE
 
-    audio_samples = int(meta.get("audio_samples") or 0)
-    if audio_samples <= 0 and prep.get("audio") and Path(prep["audio"]).exists():
-        audio_samples = int(np.load(file = prep["audio"], mmap_mode = "r").shape[0])
-    if audio_samples <= 0:
-        audio_samples = max(1, int(round(float(meta.get("duration") or 1.0) * SAMPLING_RATE)))
-    origin_shift = float(meta.get("audio_start_seconds") or 0.0)
-    audio_times = [g["tau"] for g in causal_timestamps.audio_token_grid(num_samples = audio_samples, origin_shift_s = origin_shift)]
-
-    v_ts = meta.get("video_timestamps")
-    if v_ts:
-        video_times = mm_media.frame_timestamps(indices = list(v_ts), fps = 1.0)
-    else:
-        video_times = mm_media.frame_timestamps(
-            indices = list(meta.get("frames_indices") or []),
-            fps = float(meta.get("fps") or 2.0),
-        )
-
-    per_frame = (int(meta.get("height") or 32) // mm_media.PATCH_FACTOR) * (int(meta.get("width") or 32) // mm_media.PATCH_FACTOR)
-    # 归并两路时间以统计相邻不同 .1f 时间标签个数（参考 audio_video_utils.merge_audio_video_order）
-    vi, ai = 0, 0
-    prev_label = None
-    total = 2  # <|audio_start|> + <|audio_end|>
-    while vi < len(video_times) and ai < len(audio_times):
-        if video_times[vi] <= audio_times[ai]:
-            t = video_times[vi]
-            total += 2 + per_frame
-            vi += 1
-        else:
-            t = audio_times[ai]
-            total += 1
-            ai += 1
-        lbl = f"{t:.1f}"
-        if lbl != prev_label:
-            total += prompter.stamp_tokens(seconds = t)
-            prev_label = lbl
-    for t in video_times[vi:]:
-        lbl = f"{t:.1f}"
-        if lbl != prev_label:
-            total += prompter.stamp_tokens(seconds = t)
-            prev_label = lbl
-        total += 2 + per_frame
-    for t in audio_times[ai:]:
-        lbl = f"{t:.1f}"
-        if lbl != prev_label:
-            total += prompter.stamp_tokens(seconds = t)
-            prev_label = lbl
-        total += 1
-    return total
+    return estimate_av_tokens(
+        meta = meta,
+        stamp_tokens_fn = lambda label: _prompter_label_tokens(prompter = prompter, label = label),
+        audio_path = prep.get("audio") if isinstance(prep, dict) else None,
+        n_window = int(getattr(processor, "audio_n_window", 50)),
+        sampling_rate = SAMPLING_RATE,
+        audio_timestamp_interval = interval,
+        processor = processor,
+    )
 
 
 def _estimate_image_tokens(part: dict) -> int:
@@ -482,11 +469,22 @@ def _estimate_image_tokens(part: dict) -> int:
     return mm_media.image_tokens(height = target_h, width = target_w)
 
 
-def expected_prompt_len(prompter: mm_local.Prompter, ids: list, content: list) -> int:
-    """估算展开多模态占位符后的提示长度；缺少 duration / tokens 时自动补齐。"""
+def expected_prompt_len(
+    prompter: mm_local.Prompter,
+    ids: list,
+    content: list,
+    audio_timestamp_interval: float | None = None,
+) -> int:
+    """估算展开多模态占位符后的提示长度；缺少 duration / tokens 或切换音频时间锚点时自动重算。"""
     from pipeline.opd import SAMPLING_RATE
     from pipeline.train.data import load_audio
 
+    processor = getattr(prompter, "processor", None)
+    interval = (
+        audio_timestamp_interval
+        if audio_timestamp_interval is not None
+        else getattr(processor, "audio_timestamp_interval", None)
+    )
     normalized = []
     for part in content:
         kind = part["type"]
@@ -494,12 +492,25 @@ def expected_prompt_len(prompter: mm_local.Prompter, ids: list, content: list) -
             wave = load_audio(path = part["path"])
             normalized.append({**part, "duration": len(wave) / SAMPLING_RATE})
         elif kind == "av" and "tokens" not in part:
-            normalized.append({**part, "tokens": _estimate_av_tokens(prompter = prompter, part = part)})
+            normalized.append({
+                **part,
+                "tokens": _estimate_av_tokens(
+                    prompter = prompter,
+                    part = part,
+                    audio_timestamp_interval = interval,
+                ),
+            })
         elif kind == "image" and "tokens" not in part:
             normalized.append({**part, "tokens": _estimate_image_tokens(part = part)})
         else:
             normalized.append(part)
-    return prompter.expected_len(ids = ids, content = normalized)
+    if audio_timestamp_interval is None:
+        return prompter.expected_len(ids = ids, content = normalized)
+    return prompter.expected_len(
+        ids = ids,
+        content = normalized,
+        audio_timestamp_interval = audio_timestamp_interval,
+    )
 
 
 def score_dpo_ref_lp(
@@ -512,6 +523,7 @@ def score_dpo_ref_lp(
     chunk_size: int = 1024,
     device: str = "cuda",
     dtype: torch.dtype = torch.bfloat16,
+    audio_timestamp_interval: float | None = None,
 ) -> list:
     """用学生起点/当前检查点计算 DPO (y^+, y^-) 计损失位置上的参考对数概率，写出 .ids.i32 与 .lp.f32。"""
     out_dir = Path(out_dir)
@@ -520,12 +532,19 @@ def score_dpo_ref_lp(
         write_jsonl(path = out_dir / "dpo_pairs.jsonl", rows = [])
         return []
 
+    resolved_interval = resolve_audio_timestamp_interval(
+        explicit = audio_timestamp_interval,
+        model_dir = model_dir,
+        language_model = language_model,
+        projector = projector,
+    )
     model, processor = load_model(
         model_dir = model_dir,
         device = device,
         dtype = dtype,
         attn_implementation = "sdpa",
         train_language_model = False,
+        audio_timestamp_interval = resolved_interval,
     )
     if projector is not None:
         load_projector(model = model, state = read_projector(path = projector))
@@ -768,6 +787,12 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
     parser.add_argument("--image", default = "vllm/vllm-openai:nightly-x86_64", help = "vLLM Docker 镜像")
     parser.add_argument("--keep-export", action = "store_true", help = "完成后保留导出目录")
     parser.add_argument("--keep-job", action = "store_true", help = "完成后保留任务目录")
+    parser.add_argument(
+        "--audio-timestamp-interval",
+        default = None,
+        type = float,
+        help = "显式覆盖音频时间锚点间隔（秒）；不给时自动从检查点 / train_config.json / model_dir 读取",
+    )
 
     # 采样与三路重采样参数
     parser.add_argument(
@@ -858,7 +883,19 @@ def run_rollout(args: argparse.Namespace, log = print) -> dict:
         raise SystemExit("rollout 输入清单为空。")
     items_by_id = {item["sample_id"]: item for item in items}
     sampling = resolve_rollout_sampling(args = args)
-    prompter = mm_local.Prompter(model_dir = args.model_dir)
+    interval = resolve_audio_timestamp_interval(
+        explicit = getattr(args, "audio_timestamp_interval", None),
+        model_dir = args.model_dir,
+        language_model = args.language_model,
+        projector = args.projector,
+    )
+    if interval is None:
+        prompter = mm_local.Prompter(model_dir = args.model_dir)
+    else:
+        prompter = mm_local.Prompter(
+            model_dir = args.model_dir,
+            audio_timestamp_interval = interval,
+        )
     base_prompts = build_base_prompts(items = items, prompter = prompter)
     seed_prefixes = build_seed_prefixes(items = items, prompter = prompter)
 
@@ -894,6 +931,7 @@ def run_rollout(args: argparse.Namespace, log = print) -> dict:
         language_model = args.language_model,
         projector = args.projector,
         log = log,
+        audio_timestamp_interval = interval,
     )
     limits = rollout_mm_limits(items = items)
     mounts = collect_mounts(items = items)
@@ -924,6 +962,7 @@ def run_rollout(args: argparse.Namespace, log = print) -> dict:
                     prompter = prompter,
                     ids = req["prompt_token_ids"],
                     content = items_by_id[req["sample_id"]]["student_content"],
+                    audio_timestamp_interval = interval,
                 )
                 for req in requests
             )
@@ -996,6 +1035,7 @@ def run_rollout(args: argparse.Namespace, log = print) -> dict:
             projector = ref_projector,
             out_dir = args.out_dir,
             chunk_size = args.loss_chunk_size,
+            audio_timestamp_interval = interval,
         )
     else:
         dpo_records = []

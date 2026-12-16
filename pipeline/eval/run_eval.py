@@ -71,6 +71,7 @@ import sys
 import time
 from pathlib import Path
 
+from pipeline.audio_anchor import apply_audio_timestamp_interval, resolve_audio_timestamp_interval
 from pipeline.eval.scoring import LANGS, METRIC_BY_LANG, NONSPEECH_LANG, false_output_summary, score_corpus
 from pipeline.tokenizer_fix import check_tokenizer
 
@@ -223,18 +224,29 @@ def load_model(
     language_model_path: Path | None = None,
     device: str = "cuda",
     attn_implementation: str | dict | None = None,
+    audio_timestamp_interval: float | None = None,
 ):
     """载入融合模型（可选换上 projector 与全量微调的语言模型）。attn_implementation 不给时用 transformers 的默认（sdpa）；
     也可以是按子配置给出的字典，例如思考检查的 think_check.FLASH_ATTENTION。"""
     import torch
     from transformers import AutoModelForImageTextToText, AutoProcessor
 
+    resolved_interval = resolve_audio_timestamp_interval(
+        explicit = audio_timestamp_interval,
+        model_dir = model_dir,
+        language_model = language_model_path,
+        projector = projector_path,
+    )
     processor = AutoProcessor.from_pretrained(
         pretrained_model_name_or_path = str(model_dir),
         trust_remote_code = True,
     )
     # 分词规则必须与原始 Qwen3.5 相同（#77），提示中的文字（例如级联参照中的转写）才按语言模型预训练时的切法分词
     check_tokenizer(tokenizer = processor, source = model_dir)
+    apply_audio_timestamp_interval(
+        processor = processor,
+        audio_timestamp_interval = resolved_interval,
+    )
     processor.tokenizer.padding_side = "left"
     extra = {} if attn_implementation is None else {"attn_implementation": attn_implementation}
     model = AutoModelForImageTextToText.from_pretrained(
@@ -414,6 +426,12 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
         help = "提示格式：chat 聊天格式（音频 + 固定指令），cpt 只有音频标记（纯续写格式训练的模型），与训练时相同",
     )
     parser.add_argument("--first-logits", default = 0, type = int, help = "记下第一步 logits 最大的这么多个 token（核对两种引擎用）")
+    parser.add_argument(
+        "--audio-timestamp-interval",
+        default = None,
+        type = float,
+        help = "显式覆盖音频时间锚点间隔（秒）；不给时自动从检查点 / train_config.json / model_dir 读取",
+    )
     from pipeline.eval import vllm_host
 
     vllm_host.add_arguments(parser = parser)
@@ -427,12 +445,16 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
     return args
 
 
-def load_processor(model_dir: Path):
+def load_processor(model_dir: Path, audio_timestamp_interval: float | None = None):
     """只载入 processor（检查 #77 的分词规则），vLLM 引擎时构造提示和解码用。"""
     from transformers import AutoProcessor
 
     processor = AutoProcessor.from_pretrained(pretrained_model_name_or_path = str(model_dir), trust_remote_code = True)
     check_tokenizer(tokenizer = processor, source = model_dir)
+    apply_audio_timestamp_interval(
+        processor = processor,
+        audio_timestamp_interval = audio_timestamp_interval,
+    )
     processor.tokenizer.padding_side = "left"
     return processor
 
@@ -457,12 +479,19 @@ def vllm_generate_batches(args, batches: list, processor, log, kind: str) -> tup
             budgets[index] = int(max_new_tokens)
 
     def prepare(job_dir):
+        interval = resolve_audio_timestamp_interval(
+            explicit = getattr(args, "audio_timestamp_interval", None),
+            model_dir = args.model_dir,
+            language_model = args.language_model,
+            projector = args.projector,
+        )
         encoded = run_encoder(
             model_dir = args.model_dir,
             projector = args.projector,
             items = items,
             job_dir = job_dir,
             log = log,
+            audio_timestamp_interval = interval,
         )
         requests = []
         for item in items:
@@ -517,7 +546,16 @@ def transcribe_vllm(args, audio_root: Path, log) -> tuple:
     返回 (results, perf)，results 的各行与 transformers 版相同。"""
     import soundfile as sf
 
-    processor = load_processor(model_dir = args.model_dir)
+    interval = resolve_audio_timestamp_interval(
+        explicit = getattr(args, "audio_timestamp_interval", None),
+        model_dir = args.model_dir,
+        language_model = args.language_model,
+        projector = args.projector,
+    )
+    processor = load_processor(
+        model_dir = args.model_dir,
+        audio_timestamp_interval = interval,
+    )
     token_cfg = {"tokens_per_second": args.tokens_per_second, "extra": args.extra_tokens}
     batches = []
     batch_rows = []
@@ -592,6 +630,7 @@ def transcribe_hf(args, audio_root: Path) -> tuple:
         model_dir = args.model_dir,
         projector_path = args.projector,
         language_model_path = args.language_model,
+        audio_timestamp_interval = getattr(args, "audio_timestamp_interval", None),
     )
     token_cfg = {"tokens_per_second": args.tokens_per_second, "extra": args.extra_tokens}
 

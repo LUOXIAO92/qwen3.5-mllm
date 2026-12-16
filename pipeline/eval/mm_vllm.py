@@ -24,6 +24,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
+from pipeline.audio_anchor import resolve_audio_timestamp_interval, write_processor_config_interval
 from pipeline.eval import gpqa_vllm
 from pipeline.eval.gpqa_vllm import EXPORT_MARKER, IMAGE, JOB_FILE, Stop
 from pipeline.eval.text_bench import write_atomic
@@ -39,7 +40,13 @@ PLUGIN_NAME = "t72_qwen3_5_mllm"
 # ---------------------------------------------------------------- 导出
 
 
-def export_full(model_dir: Path, out_dir: Path, language_model: Path | None = None, projector: Path | None = None) -> dict:
+def export_full(
+    model_dir: Path,
+    out_dir: Path,
+    language_model: Path | None = None,
+    projector: Path | None = None,
+    audio_timestamp_interval: float | None = None,
+) -> dict:
     """导出 vLLM 载入的完整融合模型目录，返回 {"tensors", "replaced", "projector"}。"""
     from safetensors import safe_open
     from safetensors.torch import save_file
@@ -72,14 +79,31 @@ def export_full(model_dir: Path, out_dir: Path, language_model: Path | None = No
     for source in sorted(Path(model_dir).iterdir()):
         if source.is_file() and source.suffix in COPY_SUFFIXES and source.name not in SKIP_FILES:
             shutil.copy2(src = source, dst = out_dir / source.name)
+    write_processor_config_interval(
+        out_dir = out_dir,
+        audio_timestamp_interval = audio_timestamp_interval,
+    )
     fix_model_dir(model_dir = out_dir)
     generation_config = {"eos_token_id": [248044, 248046]}
     (out_dir / "generation_config.json").write_text(data = json.dumps(obj = generation_config, indent = 2) + "\n", encoding = "utf-8")
     return {"tensors": len(tensors), "replaced": replaced, "projector": projector_count}
 
 
-def prepare_export(model_dir: Path, export_dir: Path, language_model: Path | None, projector: Path | None, log) -> Path:
+def prepare_export(
+    model_dir: Path,
+    export_dir: Path,
+    language_model: Path | None,
+    projector: Path | None,
+    log,
+    audio_timestamp_interval: float | None = None,
+) -> Path:
     """导出到 export_dir（来源相同、已经导出完的目录直接用），返回目录。export.json 记下来源，规则与 gpqa_vllm 相同。"""
+    effective_interval = resolve_audio_timestamp_interval(
+        explicit = audio_timestamp_interval,
+        model_dir = model_dir,
+        language_model = language_model,
+        projector = projector,
+    )
     source = gpqa_vllm.export_source(args = SimpleNamespace(
         model_dir = model_dir,
         config_dir = model_dir,
@@ -92,6 +116,8 @@ def prepare_export(model_dir: Path, export_dir: Path, language_model: Path | Non
         source["projector"] = str(Path(projector).resolve())
         source["projector_bytes"] = stat.st_size
         source["projector_mtime"] = int(stat.st_mtime)
+    if effective_interval is not None:
+        source["audio_timestamp_interval"] = effective_interval
     export_dir = Path(export_dir)
     marker = export_dir / EXPORT_MARKER
     if marker.exists():
@@ -111,6 +137,7 @@ def prepare_export(model_dir: Path, export_dir: Path, language_model: Path | Non
         out_dir = export_dir,
         language_model = language_model,
         projector = projector,
+        audio_timestamp_interval = effective_interval,
     )
     seconds = round(number = time.perf_counter() - start, ndigits = 1)
     gpqa_vllm.write_marker(
@@ -119,9 +146,10 @@ def prepare_export(model_dir: Path, export_dir: Path, language_model: Path | Non
         complete = True,
         extra = {**counts, "seconds": seconds},
     )
+    anchor_note = f"，音频时间锚点 {effective_interval}s" if effective_interval is not None else ""
     log(
         f"导出 {export_dir}：{counts['tensors']} 个张量（语言模型换成检查点的 {counts['replaced']} 个，projector "
-        f"{counts['projector']} 个），{seconds} 秒"
+        f"{counts['projector']} 个{anchor_note}），{seconds} 秒"
     )
     return export_dir
 

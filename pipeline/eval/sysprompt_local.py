@@ -52,6 +52,7 @@ import sys
 import time
 from pathlib import Path
 
+from pipeline.audio_anchor import resolve_audio_timestamp_interval
 from pipeline.colab import c_runs
 from pipeline.eval import c71_local
 from pipeline.eval.sysprompt_bench import CONDITIONS, INSTRUCTION_TYPES, ITEMS_PATH, outcome_table, paired_difference, read_jsonl
@@ -92,6 +93,14 @@ def label_entries(label, run, paths, rerun_user = False):
     checkpoint = None if run is None else c71_local.checkpoint_of(run = run)
     lm_args = [] if checkpoint is None else ["--language-model", str(checkpoint / "language_model.safetensors")]
     projector = paths["ref_projector"] if checkpoint is None else checkpoint / "projector.safetensors"
+    interval = resolve_audio_timestamp_interval(
+        explicit = paths.get("audio_timestamp_interval"),
+        model_dir = paths["model_dir"],
+        checkpoint_dir = checkpoint,
+        run_dir = None if run is None else run.get("dir"),
+        projector = projector,
+    )
+    anchor_args = [] if interval is None else ["--audio-timestamp-interval", str(interval)]
 
     def vllm(item):
         return c71_local.vllm_arguments(paths = paths, label = label, run = run, item = item)
@@ -113,7 +122,7 @@ def label_entries(label, run, paths, rerun_user = False):
             "command": [
                 str(paths["python_audio"]), "-m", "pipeline.eval.instruct_probe", "--model-dir", str(paths["model_dir"]),
                 "--projector", str(projector), *lm_args, "--manifest-dir", str(paths["fleurs"]), "--output-dir", str(out / item),
-                *PROBE_ARGS, "--instruction-placement", placement, *vllm(item = item),
+                *PROBE_ARGS, "--instruction-placement", placement, *anchor_args, *vllm(item = item),
             ],
             "marker": out / item / "summary.json",
             "minutes": AUDIO_MINUTES,
@@ -465,6 +474,7 @@ def resolve_paths(args):
         "vllm_job_root": Path(args.vllm_job_root) if args.vllm_job_root else work / "tmp" / "T71e-sysprompt" / "vllm-job",
         "vllm_home": Path(args.vllm_home) if args.vllm_home else work / "tmp" / "T71c" / "vllm-home",
         "gpu_memory_utilization": args.gpu_memory_utilization,
+        "audio_timestamp_interval": args.audio_timestamp_interval,
     }
 
 
@@ -472,6 +482,12 @@ def parse_args(argv = None):
     parser = argparse.ArgumentParser(description = __doc__, formatter_class = argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--work-dir", default = os.environ.get("WORK_DIR", str(REPO.parent / "qwen3.5-asr-work")), help = "工作目录，默认环境变量 WORK_DIR")
     parser.add_argument("--model-dir", default = os.environ.get("MODEL_DIR", str(REPO / "qwen3.5-2b-mllm")), help = "2B 融合模型目录")
+    parser.add_argument(
+        "--audio-timestamp-interval",
+        default = None,
+        type = float,
+        help = "显式覆盖音频时间锚点间隔（秒）；不给时自动从检查点 / train_config.json / model_dir 读取",
+    )
     parser.add_argument("--runs-root", default = os.environ.get("C71_RUNS_ROOT"), help = "运行目录的上级，默认环境变量 C71_RUNS_ROOT")
     parser.add_argument(
         "--runs",

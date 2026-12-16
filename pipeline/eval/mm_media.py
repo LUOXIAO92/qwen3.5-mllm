@@ -285,6 +285,9 @@ def prepare_av(video_path: Path, out_stem: Path, model_dir: Path) -> dict:
     decoded = load_av(prepared = {"frames": str(frames_path), "audio": str(audio_path), "meta": meta})
     ids = fused_av_inputs(processor = processor, decoded = decoded, text = "<|vision_start|><|video_pad|><|vision_end|>")["input_ids"][0]
     meta["av_tokens"] = int(ids.shape[0])
+    interval = getattr(processor, "audio_timestamp_interval", None)
+    if interval is not None:
+        meta["audio_timestamp_interval"] = float(interval)
     write_json(path = out_stem.with_suffix(".json"), data = meta)
     return meta
 

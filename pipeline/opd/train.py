@@ -25,6 +25,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from pipeline.audio_anchor import resolve_audio_timestamp_interval
 from pipeline.opd import OPD_LOSSES
 from pipeline.opd.dpo import build_dpo_labels, dpo_dual_microbatch_step, pair_mask_prefixes, validate_fork_pair
 from pipeline.opd.media import (
@@ -90,6 +91,7 @@ RESUME_KEYS = (
     "weight_decay",
     "max_grad_norm",
     "seed",
+    "audio_timestamp_interval",
     *precision.KEYS,
     *muon.KEYS,
 )
@@ -413,6 +415,12 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
         default = None,
         help = "是否保留视觉塔在显存（默认按数据集自动判断）",
     )
+    parser.add_argument(
+        "--audio-timestamp-interval",
+        default = None,
+        type = float,
+        help = "显式启用音频时间锚点间隔（秒）；不给时自动从起点检查点 / model_dir 读取，历史配置默认 None",
+    )
 
     precision.add_arguments(parser = parser)
     muon.add_arguments(parser = parser)
@@ -461,6 +469,15 @@ def main(argv: list | None = None) -> int:
     device = args.device
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents = True, exist_ok = True)
+    resolved_interval = resolve_audio_timestamp_interval(
+        explicit = args.audio_timestamp_interval,
+        model_dir = args.model_dir,
+        checkpoint_dir = args.init_checkpoint,
+        run_dir = output_dir if args.resume else None,
+        language_model = args.init_language_model,
+        projector = args.init_projector,
+    )
+    args.audio_timestamp_interval = resolved_interval
     config = _config_dict(args = args)
 
     dataset = OPDDPODataset(opd_dir = args.opd_dir, dpo_dir = args.dpo_dir, opd_loss = args.opd_loss)
@@ -505,6 +522,7 @@ def main(argv: list | None = None) -> int:
         device = device,
         attn_implementation = attn_impl,
         train_language_model = True,
+        audio_timestamp_interval = resolved_interval,
     )
 
     if trainer_state is None:

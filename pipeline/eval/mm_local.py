@@ -80,6 +80,12 @@ import traceback
 import zlib
 from pathlib import Path
 
+from pipeline.audio_anchor import (
+    estimate_audio_tokens,
+    estimate_av_tokens,
+    has_av_timing_metadata,
+    resolve_audio_timestamp_interval,
+)
 from pipeline.eval import mm_bench, mm_media, mm_prepare, mm_score
 from pipeline.eval.gpqa_vllm import Stop
 from pipeline.eval.mm_bench import BENCHES, CARD, MODES, SAMPLING, SEED
@@ -183,22 +189,36 @@ def request_seed(rid: str) -> int:
 
 
 def resolve_model(label: str, args) -> dict:
-    """模型标签对应的 projector、language_model（语言模型为原版时为 None）与导出目录。"""
+    """模型标签对应的 projector、language_model（语言模型为原版时为 None）、audio_timestamp_interval 与导出目录。"""
     export = Path(args.tmp_root) / "vllm-full" / label.replace("@", "-")
+    explicit_interval = getattr(args, "audio_timestamp_interval", None)
+    model_dir = getattr(args, "model_dir", None)
     if label == "ref":
-        return {"label": label, "projector": Path(args.ref_projector), "language_model": None, "export": export}
-    run, _, step = label.partition("@")
-    if not step:
-        raise ValueError(f"模型标签 {label} 不是 ref、{CPT_PROJ_PREFIX}<步数> 或 <运行>@<步数>")
-    if label.startswith(CPT_PROJ_PREFIX):
-        projector = Path(args.cpt_proj_root) / f"checkpoint-{int(step):07d}" / "projector.safetensors"
-        return {"label": label, "projector": projector, "language_model": None, "export": export}
-    checkpoint = Path(args.runs_root) / f"v2b-2b-cpt77-{run}" / f"checkpoint-{int(step):07d}"
+        projector = Path(args.ref_projector)
+        language_model = None
+    else:
+        run, _, step = label.partition("@")
+        if not step:
+            raise ValueError(f"模型标签 {label} 不是 ref、{CPT_PROJ_PREFIX}<步数> 或 <运行>@<步数>")
+        if label.startswith(CPT_PROJ_PREFIX):
+            projector = Path(args.cpt_proj_root) / f"checkpoint-{int(step):07d}" / "projector.safetensors"
+            language_model = None
+        else:
+            checkpoint = Path(args.runs_root) / f"v2b-2b-cpt77-{run}" / f"checkpoint-{int(step):07d}"
+            projector = checkpoint / "projector.safetensors"
+            language_model = checkpoint / "language_model.safetensors"
+    interval = resolve_audio_timestamp_interval(
+        explicit = explicit_interval,
+        model_dir = model_dir,
+        language_model = language_model,
+        projector = projector,
+    )
     return {
         "label": label,
-        "projector": checkpoint / "projector.safetensors",
-        "language_model": checkpoint / "language_model.safetensors",
+        "projector": projector,
+        "language_model": language_model,
         "export": export,
+        "audio_timestamp_interval": interval,
     }
 
 
@@ -208,10 +228,13 @@ def resolve_model(label: str, args) -> dict:
 class Prompter:
     """用融合模型目录的 processor 展开 chat template、分词（与 transformers 版相同的提示）。"""
 
-    def __init__(self, model_dir: Path):
+    def __init__(self, model_dir: Path, audio_timestamp_interval: float | None = None):
         from pipeline.eval.run_eval import load_processor
 
-        self.processor = load_processor(model_dir = model_dir)
+        self.processor = load_processor(
+            model_dir = model_dir,
+            audio_timestamp_interval = audio_timestamp_interval,
+        )
         self.tokenizer = self.processor.tokenizer
         self.stamp_cache = {}
 
@@ -246,16 +269,30 @@ class Prompter:
     def ids(self, text: str) -> list:
         return list(self.tokenizer(text = text, add_special_tokens = False)["input_ids"])
 
-    def stamp_tokens(self, seconds: float) -> int:
-        label = f"<{seconds:.1f} seconds>"
+    def label_tokens(self, label: str) -> int:
         if label not in self.stamp_cache:
             self.stamp_cache[label] = len(self.tokenizer.encode(text = label, add_special_tokens = False))
         return self.stamp_cache[label]
 
-    def expected_len(self, ids: list, content: list) -> int:
+    def stamp_tokens(self, seconds: float) -> int:
+        return self.label_tokens(label = f"<{seconds:.1f} seconds>")
+
+    def expected_len(
+        self,
+        ids: list,
+        content: list,
+        audio_timestamp_interval: float | None = None,
+    ) -> int:
         """vLLM 展开占位符后的提示长度（按准备好的尺寸、时长算），用来核对 vLLM 的预处理与准备时一致。"""
         from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import _get_feat_extract_output_lengths
 
+        processor = getattr(self, "processor", None)
+        interval = (
+            audio_timestamp_interval
+            if audio_timestamp_interval is not None
+            else getattr(processor, "audio_timestamp_interval", None)
+        )
+        n_window = int(getattr(processor, "audio_n_window", 50))
         length = len(ids)
         for part in content:
             if part["type"] == "image":
@@ -267,11 +304,36 @@ class Prompter:
                 length += sum(self.stamp_tokens(seconds = stamp) + 2 + per_frame for stamp in groups) - 1
             elif part["type"] == "audio":
                 samples = round(float(part["duration"]) * mm_media.SAMPLING_RATE)
-                tokens = int(_get_feat_extract_output_lengths(input_lengths = samples // 160, n_window = 50))
+                if interval is None:
+                    tokens = int(_get_feat_extract_output_lengths(input_lengths = samples // 160, n_window = n_window))
+                else:
+                    tokens = estimate_audio_tokens(
+                        feature_length = samples // 160,
+                        stamp_tokens_fn = self.label_tokens,
+                        n_window = n_window,
+                        audio_timestamp_interval = interval,
+                        processor = processor,
+                    )
                 length += tokens - 1
             elif part["type"] == "av":
+                av_tokens = part.get("tokens")
+                if interval is not None:
+                    prep = part.get("prep") if isinstance(part.get("prep"), dict) else {}
+                    meta = prep.get("meta")
+                    if isinstance(meta, (str, Path)) and Path(meta).is_file():
+                        meta = json.loads(s = Path(meta).read_text(encoding = "utf-8"))
+                    if isinstance(meta, dict):
+                        if meta.get("audio_timestamp_interval") != interval and has_av_timing_metadata(meta = meta):
+                            av_tokens = estimate_av_tokens(
+                                meta = meta,
+                                stamp_tokens_fn = self.label_tokens,
+                                audio_path = prep.get("audio"),
+                                n_window = n_window,
+                                audio_timestamp_interval = interval,
+                                processor = processor,
+                            )
                 # prepare_av 记下的长度含外层 <|vision_start|>、<|vision_end|>，提示中已有这两个与一个 <|video_pad|>
-                length += part["tokens"] - 3
+                length += int(av_tokens) - 3
         return length
 
 
@@ -340,7 +402,15 @@ def mm_limits(bench) -> dict:
     return limits
 
 
-def worker_request(request: dict, index: int, prompter: Prompter, bench, max_tokens: int, check: bool) -> tuple:
+def worker_request(
+    request: dict,
+    index: int,
+    prompter: Prompter,
+    bench,
+    max_tokens: int,
+    check: bool,
+    audio_timestamp_interval: float | None = None,
+) -> tuple:
     """一条请求交给容器的写法（提示 token、媒体文件）与预期的展开长度。"""
     text = prompter.render(content = request["content"], thinking = bench.thinking, system = request.get("system"))
     ids = prompter.ids(text = text)
@@ -365,7 +435,15 @@ def worker_request(request: dict, index: int, prompter: Prompter, bench, max_tok
         row["av"] = dict(avs[0])
     if check:
         row["logprobs"] = 5
-    return row, prompter.expected_len(ids = ids, content = content)
+    if audio_timestamp_interval is None:
+        expected = prompter.expected_len(ids = ids, content = content)
+    else:
+        expected = prompter.expected_len(
+            ids = ids,
+            content = content,
+            audio_timestamp_interval = audio_timestamp_interval,
+        )
+    return row, expected
 
 
 def run_vllm(args, model: dict, bench, requests: list, prompter: Prompter, job_dir: Path, log, check: bool = False) -> tuple:
@@ -373,12 +451,21 @@ def run_vllm(args, model: dict, bench, requests: list, prompter: Prompter, job_d
     from pipeline.eval import mm_vllm
     from pipeline.eval.vllm_host import stop_ids_of
 
+    interval = model.get("audio_timestamp_interval")
+    if interval is None and "audio_timestamp_interval" not in model:
+        interval = resolve_audio_timestamp_interval(
+            explicit = getattr(args, "audio_timestamp_interval", None),
+            model_dir = args.model_dir,
+            language_model = model.get("language_model"),
+            projector = model.get("projector"),
+        )
     export = mm_vllm.prepare_export(
         model_dir = args.model_dir,
         export_dir = model["export"],
         language_model = model["language_model"],
         projector = model["projector"],
         log = log,
+        audio_timestamp_interval = interval,
     )
     sampling = SAMPLING["greedy"] if check else SAMPLING[bench.sampling]
     max_tokens = min(bench.max_tokens, args.check_max_tokens) if check else bench.max_tokens
@@ -392,6 +479,7 @@ def run_vllm(args, model: dict, bench, requests: list, prompter: Prompter, job_d
             bench = bench,
             max_tokens = max_tokens,
             check = check,
+            audio_timestamp_interval = interval,
         )
         job_requests.append(row)
     profiled = bench.kind in ("image", "video")
@@ -502,6 +590,16 @@ def run_hf(args, model: dict, bench, requests: list, prompter: Prompter, work_di
     ]
     if model["language_model"] is not None:
         command += ["--language-model", str(model["language_model"])]
+    interval = model.get("audio_timestamp_interval")
+    if interval is None and "audio_timestamp_interval" not in model:
+        interval = resolve_audio_timestamp_interval(
+            explicit = getattr(args, "audio_timestamp_interval", None),
+            model_dir = args.model_dir,
+            language_model = model.get("language_model"),
+            projector = model.get("projector"),
+        )
+    if interval is not None:
+        command += ["--audio-timestamp-interval", str(interval)]
     if check:
         command.append("--keep-prompt-ids")
     log(f"transformers：{len(rows)} 条（{python}）")
@@ -1528,6 +1626,12 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
     parser.add_argument("--benches", default = "", help = "只做计划中的这些评测集（逗号分隔，默认全部）：" + ",".join(BENCHES))
     parser.add_argument("--modes", default = "", help = "只做计划中的这些模式（逗号分隔，默认全部）：" + ",".join(MODES))
     parser.add_argument("--model-dir", default = REPO / "qwen3.5-2b-mllm", type = Path, help = "融合模型目录")
+    parser.add_argument(
+        "--audio-timestamp-interval",
+        default = None,
+        type = float,
+        help = "显式覆盖音频时间锚点间隔（秒）；不给时自动从检查点 processor_config.json / train_config.json / model_dir 读取",
+    )
     parser.add_argument("--runs-root", default = Path("/mnt/f/models/qwen3.5-asr/c71-runs"), type = Path)
     parser.add_argument(
         "--cpt-proj-root",

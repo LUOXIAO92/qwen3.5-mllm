@@ -87,7 +87,14 @@ def encode_batch(model, processor, items: list) -> list:
     return out
 
 
-def encode(model_dir: Path, projector: Path | None, items: list, out_dir: Path, log = print) -> list:
+def encode(
+    model_dir: Path,
+    projector: Path | None,
+    items: list,
+    out_dir: Path,
+    log = print,
+    audio_timestamp_interval: float | None = None,
+) -> list:
     """按 batch 分批算出全部请求的音频向量，写 safetensors 文件，返回 audio_items.out.jsonl 的各行（按 index 排列）。"""
     import torch
     from safetensors.torch import save_file
@@ -95,7 +102,11 @@ def encode(model_dir: Path, projector: Path | None, items: list, out_dir: Path, 
     from pipeline.eval.run_eval import load_model
 
     start = time.perf_counter()
-    model, processor = load_model(model_dir = model_dir, projector_path = projector)
+    model, processor = load_model(
+        model_dir = model_dir,
+        projector_path = projector,
+        audio_timestamp_interval = audio_timestamp_interval,
+    )
     log(f"载入融合模型 {time.perf_counter() - start:.0f} 秒")
     batches = {}
     for item in items:
@@ -145,7 +156,14 @@ def encode(model_dir: Path, projector: Path | None, items: list, out_dir: Path, 
     return rows
 
 
-def run_encoder(model_dir: Path, projector: Path | None, items: list, job_dir: Path, log) -> dict:
+def run_encoder(
+    model_dir: Path,
+    projector: Path | None,
+    items: list,
+    job_dir: Path,
+    log,
+    audio_timestamp_interval: float | None = None,
+) -> dict:
     """在单独的进程中运行 encode（算完退出，显存全部释放），返回 {index: audio_items.out.jsonl 的一行}。"""
     import subprocess
 
@@ -160,6 +178,8 @@ def run_encoder(model_dir: Path, projector: Path | None, items: list, job_dir: P
     ]
     if projector is not None:
         command += ["--projector", str(projector)]
+    if audio_timestamp_interval is not None:
+        command += ["--audio-timestamp-interval", str(audio_timestamp_interval)]
     log(f"算音频向量：{len(items)} 条")
     code = subprocess.run(args = command, cwd = REPO, stdin = subprocess.DEVNULL, check = False).returncode
     if code != 0 or not (job_dir / OUTPUT).exists():
@@ -173,6 +193,12 @@ def main(argv: list | None = None) -> int:
     parser.add_argument("--projector", default = None, type = Path, help = "projector 检查点（safetensors，可选）")
     parser.add_argument("--items", required = True, type = Path, help = "请求列表（JSONL）")
     parser.add_argument("--out-dir", required = True, type = Path, help = "输出目录（任务目录）")
+    parser.add_argument(
+        "--audio-timestamp-interval",
+        default = None,
+        type = float,
+        help = "显式覆盖音频时间锚点间隔（秒）；不给时自动从检查点 / train_config.json / model_dir 读取",
+    )
     args = parser.parse_args(args = argv)
 
     def log(message):
@@ -184,6 +210,7 @@ def main(argv: list | None = None) -> int:
         items = read_items(path = args.items),
         out_dir = args.out_dir,
         log = log,
+        audio_timestamp_interval = args.audio_timestamp_interval,
     )
     return 0
 

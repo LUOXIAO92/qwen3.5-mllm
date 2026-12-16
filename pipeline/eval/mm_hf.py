@@ -18,7 +18,13 @@ from pathlib import Path
 from pipeline.eval.run_eval import STOP_TOKENS, clean_output
 
 
-def load(model_dir: Path, projector: Path | None, language_model: Path | None, log = print):
+def load(
+    model_dir: Path,
+    projector: Path | None,
+    language_model: Path | None,
+    log = print,
+    audio_timestamp_interval: float | None = None,
+):
     from pipeline.eval.run_eval import load_model
 
     start = time.perf_counter()
@@ -26,6 +32,7 @@ def load(model_dir: Path, projector: Path | None, language_model: Path | None, l
         model_dir = model_dir,
         projector_path = projector,
         language_model_path = language_model,
+        audio_timestamp_interval = audio_timestamp_interval,
     )
     log(f"载入融合模型 {time.perf_counter() - start:.0f} 秒（projector {projector}，语言模型 {language_model or '融合模型自带'}）")
     return model, processor
@@ -169,6 +176,7 @@ def run(args, log) -> int:
         projector = args.projector,
         language_model = args.language_model,
         log = log,
+        audio_timestamp_interval = getattr(args, "audio_timestamp_interval", None),
     )
 
     def prepare(request):
@@ -231,6 +239,12 @@ def main(argv: list | None = None) -> int:
     parser.add_argument("--model-dir", required = True, type = Path)
     parser.add_argument("--projector", default = None, type = Path)
     parser.add_argument("--language-model", default = None, type = Path)
+    parser.add_argument(
+        "--audio-timestamp-interval",
+        default = None,
+        type = float,
+        help = "显式覆盖音频时间锚点间隔（秒）；不给时自动从检查点 / train_config.json / model_dir 读取",
+    )
     parser.add_argument("--requests", required = True, type = Path)
     parser.add_argument("--out", required = True, type = Path)
     parser.add_argument("--prefetch", default = 3, type = int, help = "后台预处理的线程数（提前准备两倍于此的条数）")

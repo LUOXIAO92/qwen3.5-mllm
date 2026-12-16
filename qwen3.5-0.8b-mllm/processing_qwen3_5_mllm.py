@@ -7,7 +7,12 @@ from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import (
     _get_feat_extract_output_lengths,
 )
 
-from .audio_video_utils import get_audio_token_timestamps, merge_audio_video_order
+from .audio_video_utils import (
+    build_audio_placeholder_sequence,
+    build_av_placeholder_sequence,
+    get_audio_token_timestamps,
+    validate_audio_timestamp_interval,
+)
 from .media_io import load_audio_video
 
 
@@ -36,35 +41,19 @@ class _Qwen3_5AudioVideoProcessor(Qwen3VLProcessor):
             merge_size = self.video_processor.temporal_patch_size,
         )
 
-        # 第二步：复用 Omni 的归并循环，按时间从早到晚排列。
-        order = merge_audio_video_order(
+        # 第二步：按时间归并两路并生成时间锚点与占位序列。
+        return build_av_placeholder_sequence(
             audio_times = audio_times,
             video_times = video_times,
+            frame_length = frame_length,
+            audio_start_token = self.tokenizer.audio_bos_token,
+            audio_end_token = self.tokenizer.audio_eos_token,
+            audio_token = self.tokenizer.audio_token,
+            vision_start_token = self.vision_start_token,
+            vision_end_token = self.vision_end_token,
+            video_token = self.video_token,
+            audio_timestamp_interval = getattr(self, "audio_timestamp_interval", None),
         )
-
-        # 第三步：按 Qwen3.5 格式写入时间文本，相邻同标签共用。
-        timestamps = {"video": video_times, "audio": audio_times}
-        time_labels = [
-            f"<{timestamps[modality][index]:.1f} seconds>"
-            for modality, index in order
-        ]
-
-        parts = [self.tokenizer.audio_bos_token]
-        previous_label = None
-        for (modality, index), label in zip(order, time_labels):
-            if label != previous_label:
-                parts.append(label)
-                previous_label = label
-            if modality == "video":
-                parts.append(
-                    self.vision_start_token
-                    + self.video_token * frame_length
-                    + self.vision_end_token,
-                )
-            else:
-                parts.append(self.tokenizer.audio_token)
-        parts.append(self.tokenizer.audio_eos_token)
-        return "".join(parts)
 
 
 class Qwen3_5MLLMProcessor(ProcessorMixin):
@@ -78,6 +67,7 @@ class Qwen3_5MLLMProcessor(ProcessorMixin):
         feature_extractor,
         chat_template = None,
         audio_n_window = 50,
+        audio_timestamp_interval = None,
     ):
         super().__init__(
             image_processor = image_processor,
@@ -87,6 +77,9 @@ class Qwen3_5MLLMProcessor(ProcessorMixin):
             chat_template = chat_template,
         )
         self.audio_n_window = audio_n_window
+        self.audio_timestamp_interval = validate_audio_timestamp_interval(
+            audio_timestamp_interval = audio_timestamp_interval,
+        )
         self.audio_token = tokenizer.audio_token
         self.audio_start_token = tokenizer.audio_bos_token
         self.audio_end_token = tokenizer.audio_eos_token
@@ -178,11 +171,14 @@ class Qwen3_5MLLMProcessor(ProcessorMixin):
                 text = [text]
             if len(text) != len(audio_lengths):
                 raise ValueError("当前每条文本输入对应一段音频。")
+            interval = validate_audio_timestamp_interval(
+                audio_timestamp_interval = self.audio_timestamp_interval,
+            )
             audio_marker = (
                 self.audio_start_token + self.audio_token + self.audio_end_token
             )
             expanded_text = []
-            for prompt, audio_length in zip(text, audio_lengths):
+            for prompt, feature_len, audio_length in zip(text, feature_lens, audio_lengths):
                 if use_audio_in_video:
                     if prompt.count("<|video_pad|>") != 1 or prompt.count(self.audio_token) > 1:
                         raise ValueError("每条联合输入需要一个视频标记和至多一个音频标记。")
@@ -193,9 +189,21 @@ class Qwen3_5MLLMProcessor(ProcessorMixin):
                     prompt = audio_marker + prompt
                 if prompt.count(self.audio_token) != 1:
                     raise ValueError("每条文本请保留一个 <|audio_pad|> 音频标记。")
-                expanded_text.append(
-                    prompt.replace(self.audio_token, self.audio_token * audio_length),
-                )
+                if interval is None:
+                    replacement = self.audio_token * audio_length
+                else:
+                    audio_times = get_audio_token_timestamps(
+                        feature_length = int(feature_len),
+                        n_window = self.audio_n_window,
+                        hop_length = hop_length,
+                        sampling_rate = self.feature_extractor.sampling_rate,
+                    )
+                    replacement = build_audio_placeholder_sequence(
+                        audio_times = audio_times,
+                        audio_token = self.audio_token,
+                        audio_timestamp_interval = interval,
+                    )
+                expanded_text.append(prompt.replace(self.audio_token, replacement))
             text = expanded_text
 
         inputs = BatchFeature(data = {})
@@ -207,6 +215,9 @@ class Qwen3_5MLLMProcessor(ProcessorMixin):
                 tokenizer = self.tokenizer,
                 video_processor = self.video_processor,
                 chat_template = self.chat_template,
+            )
+            vision_processor.audio_timestamp_interval = validate_audio_timestamp_interval(
+                audio_timestamp_interval = self.audio_timestamp_interval,
             )
             vision_processor.audio_timestamps = []
             for length, item in zip(feature_lens, decoded_media):

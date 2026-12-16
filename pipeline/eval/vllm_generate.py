@@ -225,6 +225,7 @@ class EmbedsReader:
 def mixed_prompt(token_ids: list, rows, token_id: int) -> dict:
     """混合输入：token_ids 中等于 token_id（音频占位符）的位置依次换成 rows 的各行，其余位置用 token id。
 
+    支持音频占位符被时间锚点（如 <k.0 seconds>）隔开的分散位置：按逐位布尔掩码把 rows 顺序填入对应位置，
     prompt_embeds 与提示等长（token 位置的行不用，置零），prompt_is_token_ids 为真处按 token id 查词嵌入。
     """
     import torch

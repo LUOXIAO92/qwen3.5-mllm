@@ -15,6 +15,7 @@ import inspect
 import torch
 import torch.nn.functional as F
 
+from pipeline.audio_anchor import apply_audio_timestamp_interval
 from pipeline.tokenizer_fix import check_tokenizer
 from pipeline.train.data import IGNORE_INDEX
 
@@ -66,6 +67,7 @@ def load_model(
     dtype = torch.bfloat16,
     attn_implementation = "sdpa",
     train_language_model = False,
+    audio_timestamp_interval = None,
 ):
     """加载阶段 1 完整模型，让 model.audio_projector 参与训练；train_language_model 为真时语言模型也参与训练。
 
@@ -83,6 +85,10 @@ def load_model(
     )
     # 分词规则必须与原始 Qwen3.5 相同（#77），否则泰语、阿拉伯语等的训练目标会按另一种切法分词
     check_tokenizer(tokenizer = processor, source = model_dir)
+    apply_audio_timestamp_interval(
+        processor = processor,
+        audio_timestamp_interval = audio_timestamp_interval,
+    )
     model = AutoModelForImageTextToText.from_pretrained(
         pretrained_model_name_or_path = str(model_dir),
         trust_remote_code = True,

@@ -40,6 +40,7 @@ from pathlib import Path
 
 import torch
 
+from pipeline.audio_anchor import resolve_audio_timestamp_interval, write_processor_config_interval
 from pipeline.train.model import PROJECTOR_PREFIX, projector_state_dict
 
 PROJECTOR_FILE = "projector.safetensors"
@@ -222,7 +223,7 @@ def _weight_files(model_dir):
     return ["model.safetensors"]
 
 
-def export_full_model(model_dir, projector_path, output_dir):
+def export_full_model(model_dir, projector_path, output_dir, audio_timestamp_interval = None):
     """把 projector 权重合入阶段 1 模型，导出一个可以直接加载的完整模型目录。
 
     除权重文件以外的文件（配置、remote code、processor、chat template）原样复制；
@@ -236,6 +237,11 @@ def export_full_model(model_dir, projector_path, output_dir):
     output_dir = Path(output_dir)
     if output_dir.resolve() == model_dir.resolve():
         raise ValueError("导出目录不能是阶段 1 模型目录本身。")
+    effective_interval = resolve_audio_timestamp_interval(
+        explicit = audio_timestamp_interval,
+        model_dir = model_dir,
+        projector = projector_path,
+    )
     projector = read_projector(path = projector_path)
     output_dir.mkdir(parents = True, exist_ok = True)
 
@@ -243,6 +249,10 @@ def export_full_model(model_dir, projector_path, output_dir):
     for path in model_dir.iterdir():
         if path.is_file() and path.name not in weight_files:
             shutil.copy2(src = path, dst = output_dir / path.name)
+    write_processor_config_interval(
+        out_dir = output_dir,
+        audio_timestamp_interval = effective_interval,
+    )
 
     replaced = set()
     for file_name in weight_files:

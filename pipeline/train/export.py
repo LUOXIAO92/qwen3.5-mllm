@@ -20,12 +20,19 @@ def main(argv = None):
     parser.add_argument("--model-dir", required = True)
     parser.add_argument("--projector", required = True)
     parser.add_argument("--output-dir", required = True)
+    parser.add_argument(
+        "--audio-timestamp-interval",
+        default = None,
+        type = float,
+        help = "显式覆盖音频时间锚点间隔（秒）；不给时自动从检查点 / train_config.json / model_dir 读取",
+    )
     args = parser.parse_args(args = argv)
 
     result = export_full_model(
         model_dir = args.model_dir,
         projector_path = args.projector,
         output_dir = args.output_dir,
+        audio_timestamp_interval = args.audio_timestamp_interval,
     )
     print(json.dumps(obj = result, ensure_ascii = False))
     if result["other_changed"] or result["projector_mismatch"]:

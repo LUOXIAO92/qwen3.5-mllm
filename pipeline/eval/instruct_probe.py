@@ -71,6 +71,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
+from pipeline.audio_anchor import resolve_audio_timestamp_interval
 from pipeline.eval.scoring import LANGS, METRIC_BY_LANG, align, normalize_basic, score_corpus, tokenize
 
 TASKS = ("transcribe", "what_heard", "translate", "timestamps")
@@ -650,6 +651,12 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
     parser.add_argument("--tokens-per-second", default = 12.0, type = float, help = "max_new_tokens 估算：每秒音频的 token 上限")
     parser.add_argument("--extra-tokens", default = 64, type = int, help = "max_new_tokens 估算：额外余量")
     parser.add_argument("--device", default = "cuda", help = "推理设备，默认 cuda（cpu 只用来核对流程）")
+    parser.add_argument(
+        "--audio-timestamp-interval",
+        default = None,
+        type = float,
+        help = "显式覆盖音频时间锚点间隔（秒）；不给时自动从检查点 / train_config.json / model_dir 读取",
+    )
     from pipeline.eval import vllm_host
 
     vllm_host.add_arguments(parser = parser)
@@ -677,7 +684,16 @@ def generate_vllm(args, pending: list, audio_root: Path) -> tuple:
     def log(message):
         print(f"{time.strftime('%H:%M:%S')} {message}", flush = True)
 
-    processor = load_processor(model_dir = args.model_dir)
+    interval = resolve_audio_timestamp_interval(
+        explicit = getattr(args, "audio_timestamp_interval", None),
+        model_dir = args.model_dir,
+        language_model = args.language_model,
+        projector = args.projector,
+    )
+    processor = load_processor(
+        model_dir = args.model_dir,
+        audio_timestamp_interval = interval,
+    )
     batches = []
     for start in range(0, len(pending), args.batch_size):
         batch = pending[start:start + args.batch_size]
@@ -741,6 +757,12 @@ def main(argv: list | None = None) -> int:
         max_total_s = args.concat_max_seconds,
     )
     generations_path = args.output_dir / "generations.jsonl"
+    resolved_interval = resolve_audio_timestamp_interval(
+        explicit = getattr(args, "audio_timestamp_interval", None),
+        model_dir = args.model_dir,
+        language_model = args.language_model,
+        projector = args.projector,
+    )
     identity = {
         "model_dir": str(args.model_dir),
         "projector": None if args.projector is None else str(args.projector),
@@ -751,6 +773,8 @@ def main(argv: list | None = None) -> int:
         identity["engine"] = "vllm"
     if args.instruction_placement != "user":
         identity["instruction_placement"] = args.instruction_placement
+    if resolved_interval is not None:
+        identity["audio_timestamp_interval"] = resolved_interval
     identity_path = args.output_dir / "probe_config.json"
     if identity_path.exists():
         saved = json.loads(s = identity_path.read_text(encoding = "utf-8"))
@@ -781,6 +805,7 @@ def main(argv: list | None = None) -> int:
             projector_path = args.projector,
             language_model_path = args.language_model,
             device = args.device,
+            audio_timestamp_interval = resolved_interval,
         )
         # 按时长排序，同一批的音频长度接近，填充少
         pending.sort(key = lambda request: (request["duration_s"], request_key(request = request)))

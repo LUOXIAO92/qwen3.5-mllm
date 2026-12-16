@@ -16,7 +16,9 @@ transformers 的 compute_default_singular_positional_embedding 重算（与融�
 输入（多模态处理器）：
 - image、video：vLLM 原生的 Qwen3-VL 处理（预处理用融合模型 processor 中的 Qwen3VLProcessor，即 processor.vision_processor）；
 - audio：一段 16 kHz 单声道波形（float32 数组）。用融合模型的 processor（processing_qwen3_5_mllm.py，trust_remote_code
-  载入）算 log-mel 特征与音频 token 数，提示中的 <|audio_pad|> 换成同样多个；
+  载入）算 log-mel 特征并展开音频占位序列（audio_timestamp_interval 为 None 时是纯 <|audio_pad|>，启用如 1.0 秒锚点时
+  夹有 <k.0 seconds> 文字标签），剥离首尾 <|audio_start|> / <|audio_end|> 后用 PromptUpdateDetails.select_token_id 替换提示中
+  的 <|audio_pad|>：仅在 <|audio_pad|> 位置填入音频向量，时间标签仍按 token id 查词嵌入，与 transformers 完全一致；
 - av（音视频混合，新加的模态）：{"frames", "audio", "meta"} 三个文件（pipeline/eval/mm_media.prepare_av 由融合模型的
   解码规则写出）。用融合模型 processor 的 use_audio_in_video 模式处理（只把读文件那一步换成读这三个文件，见
   mm_media.fused_av_inputs），得到按时间交错的序列：<|audio_start|>、时间标签、每组帧的
@@ -179,22 +181,43 @@ class MLLMMultiModalProcessor(Qwen3VLMultiModalProcessor):
         return int(self.info.get_hf_config().audio_token_id)
 
     def _process_audio(self, waves: list) -> dict:
-        """每段波形单独交给融合 processor（与 transformers 中一次一条相同），取有效帧的特征与音频 token 数。"""
+        """每段波形单独交给融合 processor（与 transformers 中一次一条相同），取有效帧的特征与剥离起止符后的内部 token 序列。"""
         fused = self.info.get_fused_processor()
+        config = self.info.get_hf_config()
         audio_id = self._audio_token_id()
+        start_id = getattr(config, "audio_start_token_id", None)
+        if start_id is None:
+            start_id = fused.tokenizer.convert_tokens_to_ids(tokens = fused.audio_start_token)
+        end_id = getattr(config, "audio_end_token_id", None)
+        if end_id is None:
+            end_id = fused.tokenizer.convert_tokens_to_ids(tokens = fused.audio_end_token)
+        start_id = int(start_id)
+        end_id = int(end_id)
         features = []
         lengths = []
         counts = []
+        sequences = []
         for wave in waves:
-            out = fused(text = [AUDIO_MARKER], audio = [np.asarray(a = wave, dtype = np.float32)], sampling_rate = SAMPLING_RATE, return_tensors = "pt")
+            out = fused(
+                text = [AUDIO_MARKER],
+                audio = [np.asarray(a = wave, dtype = np.float32)],
+                sampling_rate = SAMPLING_RATE,
+                return_tensors = "pt",
+            )
+            ids = out["input_ids"][0]
+            if ids.numel() < 2 or int(ids[0]) != start_id or int(ids[-1]) != end_id:
+                raise ValueError("融合 processor 的音频序列没有以 <|audio_start|> 开头、<|audio_end|> 结尾")
+            inner = ids[1:-1].clone()
             mask = out["feature_attention_mask"][0].bool()
             features.append(out["input_features"][0][:, mask])
             lengths.append(int(mask.sum()))
-            counts.append(int((out["input_ids"][0] == audio_id).sum()))
+            counts.append(int((inner == audio_id).sum()))
+            sequences.append(inner)
         return {
             "audio_input_features": torch.cat(tensors = features, dim = 1),
             "audio_feature_lens": torch.tensor(data = lengths, dtype = torch.long),
             "audio_token_counts": torch.tensor(data = counts, dtype = torch.long),
+            "audio_token_ids": sequences,
         }
 
     def _process_av(self, items: list, video_kwargs: dict) -> dict:
@@ -234,6 +257,7 @@ class MLLMMultiModalProcessor(Qwen3VLMultiModalProcessor):
             audio_input_features = MultiModalFieldConfig.flat_from_sizes("audio", hf_inputs.get("audio_feature_lens", empty), dim = 1),
             audio_feature_lens = MultiModalFieldConfig.batched("audio", keep_on_cpu = True),
             audio_token_counts = MultiModalFieldConfig.batched("audio", keep_on_cpu = True),
+            audio_token_ids = MultiModalFieldConfig.batched("audio", keep_on_cpu = True),
             av_pixel_values = MultiModalFieldConfig.flat_from_sizes("av", av_grid.prod(-1)),
             av_grid_thw = MultiModalFieldConfig.batched("av", keep_on_cpu = True),
             av_input_features = MultiModalFieldConfig.flat_from_sizes("av", hf_inputs.get("av_feature_lens", empty), dim = 1),
@@ -249,8 +273,8 @@ class MLLMMultiModalProcessor(Qwen3VLMultiModalProcessor):
         video_id = int(config.video_token_id)
 
         def audio_replacement(item_idx: int):
-            count = int(out_mm_kwargs["audio"][item_idx]["audio_token_counts"].data)
-            return PromptUpdateDetails.select_token_id([audio_id] * count, audio_id)
+            ids = out_mm_kwargs["audio"][item_idx]["audio_token_ids"].data
+            return PromptUpdateDetails.select_token_id([int(token) for token in ids], audio_id)
 
         def av_replacement(item_idx: int):
             ids = out_mm_kwargs["av"][item_idx]["av_token_ids"].data

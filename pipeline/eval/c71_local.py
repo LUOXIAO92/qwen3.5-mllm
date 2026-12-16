@@ -105,6 +105,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
+from pipeline.audio_anchor import resolve_audio_timestamp_interval
 from pipeline.colab import c_runs
 from pipeline.eval.lm_ppl import LANGS as FLEURS_LANGS
 from pipeline.tokenizer_fix import TOKENIZER_CLASS
@@ -547,7 +548,15 @@ def label_items(label, run, paths):
     if engine == "vllm" and run is not None and exported:
         # 运行的语言模型在第一项用 vLLM 的评测时导出，后面的项目共用
         exported[0]["minutes"] += VLLM_EXPORT_MINUTES + LM_LOAD_MINUTES
+    interval = resolve_audio_timestamp_interval(
+        explicit = paths.get("audio_timestamp_interval"),
+        model_dir = paths["model_dir"],
+        checkpoint_dir = None if run is None else checkpoint_of(run = run),
+        run_dir = None if run is None else run.get("dir"),
+    )
     for entry in localized:
+        if interval is not None and PYTHON_OF_ITEM.get(entry["item"]) == "audio":
+            entry["command"] = [*entry["command"], "--audio-timestamp-interval", str(interval)]
         entry["label"] = label
         entry["log"] = out / f"{entry['item']}.log"
     return localized
@@ -1333,6 +1342,7 @@ def resolve_paths(args):
         "vllm_job_root": Path(args.vllm_job_root) if args.vllm_job_root else work / "tmp" / "T71c" / "vllm-job",
         "vllm_home": Path(args.vllm_home) if args.vllm_home else work / "tmp" / "T71c" / "vllm-home",
         "gpu_memory_utilization": args.gpu_memory_utilization,
+        "audio_timestamp_interval": args.audio_timestamp_interval,
     }
 
 
@@ -1341,6 +1351,12 @@ def parse_args(argv = None):
     parser.add_argument("--work-dir", default = os.environ.get("WORK_DIR", str(REPO.parent / "qwen3.5-asr-work")), help = "工作目录，默认环境变量 WORK_DIR")
     parser.add_argument("--dataset", default = os.environ.get("DATASET"), help = "数据集目录，默认环境变量 DATASET（回放数据在其下）")
     parser.add_argument("--model-dir", default = os.environ.get("MODEL_DIR", str(REPO / "qwen3.5-2b-mllm")), help = "2B 融合模型目录（分词器已按 #77 修正）")
+    parser.add_argument(
+        "--audio-timestamp-interval",
+        default = None,
+        type = float,
+        help = "显式覆盖音频时间锚点间隔（秒）；不给时自动从检查点 / train_config.json / model_dir 读取",
+    )
     parser.add_argument(
         "--runs-root",
         default = os.environ.get("C71_RUNS_ROOT"),
