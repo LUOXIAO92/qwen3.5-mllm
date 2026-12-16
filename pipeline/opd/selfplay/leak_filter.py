@@ -8,7 +8,10 @@
   - Tier B1（文本来源/题干暴露多词搭配短语 `tier_b_source`，不单独拉黑 `text`/`data`/`текст` 等高频通用词）；
   - Tier B2（思考/回答元提示回声短语 `tier_b_meta`，支持 `reject_meta_in_think` 开关对比实测指标）；
 - Layer 3：两级作用域真实音频原话豁免：
-  - `<think>` 中非时间线推理旁白行严禁豁免 Tier A（Tier B 仅在完整多词短语原样出现在 `source_transcript` 时豁免）；
+  - `<think>` 中非时间线推理旁白行对 Tier A 仅允许连续多词原话引用豁免（前 40 字符不含元叙事引导前缀、
+    命中词与其紧邻左侧或右侧至少 1 个词拼成的连续多词短语原样出现在 `source_transcript` 中，且命中次数
+    不超过原话次数；单独出现或带元叙事引导语一律拦截）；Tier B 仅在完整多词短语原样出现在
+    `source_transcript` 时豁免；
   - `<think>` 时间线引文行与 `answer` 正文中的 Tier A 命中词，仅在原话确实出现、前 40 字符不含元叙事引导前缀、
     且该作用域内出现次数不超过原话次数时豁免并写入 `exempted_hits` 供审计。
 """
@@ -208,8 +211,7 @@ _TIER_B_SOURCE_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
             pattern = (
                 r"\b(?:texte|donn[eé]es|segments?|intervalles?)\s+(?:fournis?|donn[eé]e?s?)\b|"
                 r"\bdans\s+l['’][eé]nonc[eé]\b|"
-                r"\bpar\s+l['’]utilisateur\b|"
-                r"\bplage\s+demand[eé]e\b"
+                r"\bpar\s+l['’]utilisateur\b"
             ),
             flags = re.IGNORECASE,
         ),
@@ -309,6 +311,10 @@ _META_LEADIN_RE = re.compile(
     flags = re.IGNORECASE,
 )
 _WORD_EDGE_RE = re.compile(pattern = r"^[A-Za-zÀ-ÖØ-öø-ÿ\u0400-\u04ff\u0100-\u024f\u1e00-\u1eff]")
+_LEFT_WORD_RE = re.compile(pattern = r"([^\W\d_]+(?:['’.-][^\W\d_]+)*)[ \t]+$")
+_RIGHT_WORD_RE = re.compile(pattern = r"^[ \t]+([^\W\d_]+(?:['’.-][^\W\d_]+)*)")
+_LEFT_CJK_RE = re.compile(pattern = r"([\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\u0e00-\u0e7f]{2,})$")
+_RIGHT_CJK_RE = re.compile(pattern = r"^([\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\u0e00-\u0e7f]{2,})")
 
 
 def _norm_text(text: str) -> str:
@@ -326,6 +332,54 @@ def _count_occurrences_in_source(term: str, norm_source: str) -> int:
         pattern = re.compile(pattern = r"\b" + re.escape(needle) + r"\b")
         return len(pattern.findall(string = norm_source))
     return norm_source.count(needle)
+
+
+def _has_contiguous_multiword_quote(
+    text: str,
+    start: int,
+    end: int,
+    raw: str,
+    norm_source: str,
+) -> bool:
+    """检查命中词 raw 与同一行紧邻左侧或右侧至少 1 个词拼成的连续多词短语是否原样出现在原话中。"""
+    if not norm_source:
+        return False
+    line_start = text.rfind("\n", 0, start) + 1
+    line_end = text.find("\n", end)
+    if line_end == -1:
+        line_end = len(text)
+    left_seg = text[line_start: start]
+    right_seg = text[end: line_end]
+
+    candidates: list[str] = []
+    left_match = _LEFT_WORD_RE.search(string = left_seg)
+    if left_match is not None:
+        left_tok = left_match.group(1)
+        candidates.append(f"{left_tok} {raw}")
+        simple_left = re.search(pattern = r"[^\W\d_]+$", string = left_tok)
+        if simple_left is not None and simple_left.group(0) != left_tok:
+            candidates.append(f"{simple_left.group(0)} {raw}")
+
+    right_match = _RIGHT_WORD_RE.search(string = right_seg)
+    if right_match is not None:
+        right_tok = right_match.group(1)
+        candidates.append(f"{raw} {right_tok}")
+        simple_right = re.match(pattern = r"[^\W\d_]+", string = right_tok)
+        if simple_right is not None and simple_right.group(0) != right_tok:
+            candidates.append(f"{raw} {simple_right.group(0)}")
+
+    if not candidates and _WORD_EDGE_RE.match(string = _norm_text(text = raw)) is None:
+        left_cjk = _LEFT_CJK_RE.search(string = left_seg)
+        if left_cjk is not None:
+            candidates.append(left_cjk.group(1)[-2:] + raw)
+        right_cjk = _RIGHT_CJK_RE.search(string = right_seg)
+        if right_cjk is not None:
+            candidates.append(raw + right_cjk.group(1)[:2])
+
+    for phrase in candidates:
+        if _count_occurrences_in_source(term = phrase, norm_source = norm_source) > 0:
+            return True
+    return False
 
 
 def _split_think_scopes(think_body: str) -> tuple[list[str], list[str]]:
@@ -347,7 +401,7 @@ def _scan_patterns(
     tier: str,
     scope: str,
     norm_source: str,
-    allow_tier_a_exemption: bool,
+    tier_a_exemption_mode: str,
     scope_term_counts: Counter,
     exempted_hits: list[dict],
 ) -> list[dict]:
@@ -367,19 +421,36 @@ def _scan_patterns(
 
             source_count = _count_occurrences_in_source(term = raw, norm_source = norm_source)
             exempt = False
+            exemption_kind = None
             if source_count > 0:
                 if tier == "tier_a":
-                    if allow_tier_a_exemption and _META_LEADIN_RE.search(string = prefix_window) is None:
+                    no_meta_leadin = _META_LEADIN_RE.search(string = prefix_window) is None
+                    if tier_a_exemption_mode == "single_or_phrase" and no_meta_leadin:
                         next_count = scope_term_counts[(scope, tier, norm_term)] + 1
                         if next_count <= source_count:
                             scope_term_counts[(scope, tier, norm_term)] = next_count
                             exempt = True
+                            exemption_kind = "scope_transcript_match"
+                    elif tier_a_exemption_mode == "contiguous_quote" and no_meta_leadin:
+                        if _has_contiguous_multiword_quote(
+                            text = text,
+                            start = start,
+                            end = end,
+                            raw = raw,
+                            norm_source = norm_source,
+                        ):
+                            next_count = scope_term_counts[(scope, tier, norm_term)] + 1
+                            if next_count <= source_count:
+                                scope_term_counts[(scope, tier, norm_term)] = next_count
+                                exempt = True
+                                exemption_kind = "contiguous_quote"
                 else:
                     # Tier B1/B2：仅当完整多词短语原样出现在 source_transcript 中才豁免
                     next_count = scope_term_counts[(scope, tier, norm_term)] + 1
                     if next_count <= source_count:
                         scope_term_counts[(scope, tier, norm_term)] = next_count
                         exempt = True
+                        exemption_kind = "exact_phrase_match"
 
             record = {
                 "scope": scope,
@@ -391,6 +462,7 @@ def _scan_patterns(
             if exempt:
                 record["source_count"] = source_count
                 record["scope_count"] = scope_term_counts[(scope, tier, norm_term)]
+                record["exemption_kind"] = exemption_kind
                 exempted_hits.append(record)
             else:
                 hits.append(record)
@@ -516,7 +588,7 @@ def check_response(
             tier = "layer1_template_echo",
             scope = scope_name,
             norm_source = norm_source,
-            allow_tier_a_exemption = False,
+            tier_a_exemption_mode = "none",
             scope_term_counts = scope_counts,
             exempted_hits = exempted_hits,
         )
@@ -530,7 +602,7 @@ def check_response(
             tier = "layer1_v2_bracket",
             scope = scope_name,
             norm_source = norm_source,
-            allow_tier_a_exemption = False,
+            tier_a_exemption_mode = "none",
             scope_term_counts = scope_counts,
             exempted_hits = exempted_hits,
         )
@@ -550,7 +622,7 @@ def check_response(
         timeline_text = "\n".join(timeline_lines)
         reasoning_text = "\n".join(reasoning_lines)
 
-        # 非时间线推理行：Tier A 不豁免，Tier B1/B2 仅完整短语原话豁免
+        # 非时间线推理行：Tier A 仅允许连续多词原话引用豁免，Tier B1/B2 仅完整短语原话豁免
         if reasoning_text:
             r_a = _scan_patterns(
                 text = reasoning_text,
@@ -558,7 +630,7 @@ def check_response(
                 tier = "tier_a",
                 scope = "think_reasoning",
                 norm_source = norm_source,
-                allow_tier_a_exemption = False,
+                tier_a_exemption_mode = "contiguous_quote",
                 scope_term_counts = scope_counts,
                 exempted_hits = exempted_hits,
             )
@@ -572,7 +644,7 @@ def check_response(
                 tier = "tier_b_source",
                 scope = "think_reasoning",
                 norm_source = norm_source,
-                allow_tier_a_exemption = False,
+                tier_a_exemption_mode = "none",
                 scope_term_counts = scope_counts,
                 exempted_hits = exempted_hits,
             )
@@ -586,7 +658,7 @@ def check_response(
                 tier = "tier_b_meta",
                 scope = "think_reasoning",
                 norm_source = norm_source,
-                allow_tier_a_exemption = False,
+                tier_a_exemption_mode = "none",
                 scope_term_counts = scope_counts,
                 exempted_hits = exempted_hits,
             )
@@ -605,7 +677,7 @@ def check_response(
                 tier = "tier_a",
                 scope = "think_timeline",
                 norm_source = norm_source,
-                allow_tier_a_exemption = True,
+                tier_a_exemption_mode = "single_or_phrase",
                 scope_term_counts = scope_counts,
                 exempted_hits = exempted_hits,
             )
@@ -619,7 +691,7 @@ def check_response(
                 tier = "tier_b_source",
                 scope = "think_timeline",
                 norm_source = norm_source,
-                allow_tier_a_exemption = False,
+                tier_a_exemption_mode = "none",
                 scope_term_counts = scope_counts,
                 exempted_hits = exempted_hits,
             )
@@ -633,7 +705,7 @@ def check_response(
                 tier = "tier_b_meta",
                 scope = "think_timeline",
                 norm_source = norm_source,
-                allow_tier_a_exemption = False,
+                tier_a_exemption_mode = "none",
                 scope_term_counts = scope_counts,
                 exempted_hits = exempted_hits,
             )
@@ -652,7 +724,7 @@ def check_response(
             tier = "tier_a",
             scope = "answer",
             norm_source = norm_source,
-            allow_tier_a_exemption = True,
+            tier_a_exemption_mode = "single_or_phrase",
             scope_term_counts = scope_counts,
             exempted_hits = exempted_hits,
         )
@@ -666,7 +738,7 @@ def check_response(
             tier = "tier_b_source",
             scope = "answer",
             norm_source = norm_source,
-            allow_tier_a_exemption = False,
+            tier_a_exemption_mode = "none",
             scope_term_counts = scope_counts,
             exempted_hits = exempted_hits,
         )
@@ -680,7 +752,7 @@ def check_response(
             tier = "tier_b_meta",
             scope = "answer",
             norm_source = norm_source,
-            allow_tier_a_exemption = False,
+            tier_a_exemption_mode = "none",
             scope_term_counts = scope_counts,
             exempted_hits = exempted_hits,
         )

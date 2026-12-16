@@ -189,8 +189,8 @@ _CLEAN_V2_SYS_5B_THINK = {
 }
 
 _CLEAN_V2_SYS_POOL2_V2B = {
-    "zh": "请像刚听完这段声音一样直接自然地回答问题，不要提及文本、文字稿、转写或提示。",
-    "en": "Respond naturally and directly as someone who just listened to the clip, without mentioning any text, written input, or prompt.",
+    "zh": "请根据刚才听到的声音直接自然地回答问题。",
+    "en": "Answer the question directly and naturally based on what you just heard.",
 }
 
 _GIBBERISH_REPEAT_CHAR_RE = re.compile(pattern = r"(.)\1{15,}")

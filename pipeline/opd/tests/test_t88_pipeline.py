@@ -174,6 +174,16 @@ class LeakFilterTest(unittest.TestCase):
         self.assertTrue(relaxed["passed"])
         self.assertTrue(len(relaxed["hits"]["think_tier_b_meta_advisory"]) >= 1)
 
+        # 法语正常表述 "plage demandée"（所问时间段）不误杀
+        fr_ok = leak_filter.check_response(
+            raw_text = "1. [0.0, 3.0): Bonjour à tous.\nLa plage demandée couvre le début.\n</think>\n\nBonjour à tous.",
+            thinking = True,
+            source_transcript = "Bonjour à tous.",
+            task_group = "5A",
+            lang = "fr",
+        )
+        self.assertTrue(fr_ok["passed"], msg = fr_ok["reasons"])
+
         ans_meta = "1. [0.0, 2.0): Hello world.\n</think>\n\nRazonamiento interno: Hello world."
         self.assertFalse(leak_filter.check_response(raw_text = ans_meta, thinking = True, reject_meta_in_think = False)["passed"])
         self.assertIn(
@@ -216,6 +226,58 @@ class LeakFilterTest(unittest.TestCase):
         )
         self.assertFalse(res_bad["passed"])
         self.assertIn("layer2:think_tier_a", res_bad["reasons"])
+
+        # 1b. 俄语原话在推理旁白行中：连续多词直接引用「Редактор субтитров А.Семкин」豁免；
+        #     单独出现或带元叙事引导语（如「субтитров в тексте」/「from the subtitles」）依然严格拦截
+        ru_reasoning_quote = (
+            "1. [0.0, 3.0): Редактор субтитров А.Семкин\n"
+            "В конце звучит «Редактор субтитров А.Семкин», это относится к титрам.\n"
+            "</think>\n\n"
+            "Редактор субтитров А.Семкин"
+        )
+        res_quote_ok = leak_filter.check_response(
+            raw_text = ru_reasoning_quote,
+            thinking = True,
+            source_transcript = ru_src,
+            task_group = "5A",
+            lang = "ru",
+        )
+        self.assertTrue(res_quote_ok["passed"], msg = res_quote_ok["reasons"])
+        reasoning_exempt = [item for item in res_quote_ok["exempted_hits"] if item["scope"] == "think_reasoning"]
+        self.assertEqual(len(reasoning_exempt), 1)
+        self.assertEqual(reasoning_exempt[0]["exemption_kind"], "contiguous_quote")
+
+        ru_reasoning_bad_meta = (
+            "1. [0.0, 3.0): Редактор субтитров А.Семкин\n"
+            "Из субтитров в тексте видно имя Семкин.\n"
+            "</think>\n\n"
+            "Редактор субтитров А.Семкин"
+        )
+        res_bad_meta = leak_filter.check_response(
+            raw_text = ru_reasoning_bad_meta,
+            thinking = True,
+            source_transcript = ru_src,
+            task_group = "5A",
+            lang = "ru",
+        )
+        self.assertFalse(res_bad_meta["passed"])
+        self.assertIn("layer2:think_tier_a", res_bad_meta["reasons"])
+
+        en_reasoning_leadin = (
+            "1. [0.0, 3.0): Please turn on the subtitles now.\n"
+            "From the subtitles we can copy the exact line.\n"
+            "</think>\n\n"
+            "Please turn on the subtitles now."
+        )
+        res_en_leadin = leak_filter.check_response(
+            raw_text = en_reasoning_leadin,
+            thinking = True,
+            source_transcript = "Please turn on the subtitles now.",
+            task_group = "5A",
+            lang = "en",
+        )
+        self.assertFalse(res_en_leadin["passed"])
+        self.assertIn("layer2:think_tier_a", res_en_leadin["reasons"])
 
         # 2. 英语原话含 "data"：普通提及 "data" 不误杀；"based on the provided data" 严格拦截
         en_src = "We analyzed the climate data from last winter."
@@ -682,6 +744,8 @@ class PrepareAndRunT88Test(unittest.TestCase):
                     sys_text = str(row.get("teacher_system") or "").lower()
                     self.assertNotIn("internal reasoning", sys_text)
                     self.assertNotIn("final response", sys_text)
+                    self.assertNotIn("without mentioning", sys_text)
+                    self.assertNotIn("不要提及", sys_text)
 
             # 测试 sample-teacher --dry-run（K = 3 展开，跳过 cpt）
             cand_dir = root / "cands"
