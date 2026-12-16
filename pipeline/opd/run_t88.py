@@ -213,7 +213,7 @@ def build_t88_plan(args: argparse.Namespace) -> dict:
         train_cmd.extend(["--audio-attention", "sdpa"])
 
     # 5. eval commands (makesense_ts 双模式、FLEURS 18 语种、Speech-IFEval 双模式、可选 MMAU / AIR-Bench / sysprompt)
-    eval_plan_path = eval_out_root / "mm_plan_t88.json"
+    eval_plan_path = Path(args.eval_plan_out) if args.eval_plan_out is not None else (eval_out_root / "mm_plan_t88.json")
     mm_benches = ["makesense_ts", "speech_ifeval"]
     optional_suites = _parse_optional_suites(spec = args.eval_optional)
     if "mmau" in optional_suites:
@@ -224,9 +224,14 @@ def build_t88_plan(args: argparse.Namespace) -> dict:
                 mm_benches.append(bench)
 
     mm_plan_obj = {eval_label: {bench: ["nothink", "think"] for bench in mm_benches}}
+    use_skip_prepare = (
+        bool(args.eval_skip_prepare)
+        if args.eval_skip_prepare is not None
+        else (args.prep_root is not None)
+    )
 
     def _mm_cmd(benches: list[str], out_subdir: str) -> list[str]:
-        return [
+        cmd = [
             py_eval, "-m", "pipeline.eval.mm_local",
             "--plan", str(eval_plan_path),
             "--models", eval_label,
@@ -237,6 +242,11 @@ def build_t88_plan(args: argparse.Namespace) -> dict:
             "--out-root", str(eval_out_root / out_subdir),
             "--audio-timestamp-interval", str(args.audio_timestamp_interval),
         ]
+        if args.prep_root is not None:
+            cmd.extend(["--prep-root", str(args.prep_root)])
+        if use_skip_prepare:
+            cmd.append("--skip-prepare")
+        return cmd
 
     eval_commands: dict[str, list[str]] = {
         "makesense_ts": _mm_cmd(benches = ["makesense_ts"], out_subdir = "mm"),
@@ -282,6 +292,7 @@ def build_t88_plan(args: argparse.Namespace) -> dict:
             "output_dir": str(output_dir),
             "eval_out_root": str(eval_out_root),
             "eval_plan_path": str(eval_plan_path),
+            "prep_root": str(args.prep_root) if args.prep_root is not None else None,
         },
         "parameters": {
             "model_dir": str(args.model_dir),
@@ -380,6 +391,7 @@ def run_pipeline(args: argparse.Namespace) -> dict:
 
     # 5. 写出评测计划与评测命令清单（可选立即执行）
     eval_plan_path = Path(paths["eval_plan_path"])
+    eval_plan_path.parent.mkdir(parents = True, exist_ok = True)
     eval_plan_path.write_text(
         data = json.dumps(obj = plan["eval_plan"], ensure_ascii = False, indent = 2) + "\n",
         encoding = "utf-8",
@@ -538,6 +550,24 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
     parser.add_argument("--eval-step", type = int, default = None)
     parser.add_argument("--eval-runs-root", default = None, type = Path)
     parser.add_argument("--eval-out-root", default = None, type = Path)
+    parser.add_argument(
+        "--eval-plan-out",
+        default = None,
+        type = Path,
+        help = "可选评测计划 JSON 输出路径（默认 <eval-out-root>/mm_plan_t88.json）",
+    )
+    parser.add_argument(
+        "--prep-root",
+        default = None,
+        type = Path,
+        help = "可选多模态评测准备目录（传入时自动透传给 mm_local --prep-root）",
+    )
+    parser.add_argument(
+        "--eval-skip-prepare",
+        action = argparse.BooleanOptionalAction,
+        default = None,
+        help = "是否向 mm_local 透传 --skip-prepare（默认：传入 --prep-root 时自动开启）",
+    )
     parser.add_argument("--fleurs-dir", default = DEFAULT_FLEURS_DIR, type = Path)
     parser.add_argument("--eval-optional", default = "", help = "可选逗号分隔附加评测项：mmau,airbench,sysprompt")
     parser.add_argument("--run-eval", action = "store_true", help = "在训练完成后直接依次执行生成的评测命令")

@@ -36,7 +36,7 @@ from pipeline.eval.vllm_host import stop_ids_of
 from pipeline.opd import THINK_SEED_PREFIXES, run_t84, selfplay
 from pipeline.opd.media import content_modalities, render_messages, validate_teacher_content
 from pipeline.opd.rollout import build_seed_prefixes
-from pipeline.opd.selfplay import causal_qc, generate_questions, leak_filter
+from pipeline.opd.selfplay import causal_qc, generate_questions, leak_filter, prepare_pools
 from pipeline.opd.store import read_jsonl, write_jsonl
 from pipeline.replay.degeneration import loop_onset
 from pipeline.tokenizer_fix import check_tokenizer
@@ -374,6 +374,10 @@ def _load_cpt_audio_rows(
             if not line.strip():
                 continue
             row = json.loads(s = line)
+            if row.get("holdout"):
+                continue
+            if str(row.get("mode") or "") == "nonspeech":
+                continue
             sid = str(row.get("sample_id") or "")
             if sid and sid in excluded_ids:
                 continue
@@ -382,16 +386,42 @@ def _load_cpt_audio_rows(
     rng = random.Random(x = seed + 8801)
     rng.shuffle(x = candidates)
 
-    shard_reader = None
-    if v2b_shard_dir is not None and Path(v2b_shard_dir).exists():
-        from pipeline.train.shards import ShardReader
-
-        shard_reader = ShardReader(shard_dir = Path(v2b_shard_dir))
+    shard_dir_path = Path(v2b_shard_dir) if v2b_shard_dir is not None else None
+    has_shards = (
+        shard_dir_path is not None
+        and (shard_dir_path / "index.tsv.gz").is_file()
+        and (shard_dir_path / "index.json").is_file()
+    )
+    shard_names: list[str] = prepare_pools._load_shard_names(shard_dir = shard_dir_path) if has_shards else []
 
     cpt_rows: list[dict] = []
     cpt_audio_dir = Path(out_dir) / "cpt_audio"
-    try:
-        for row in candidates:
+    chunk_size = max(int(cpt_count) * 4, int(cpt_count) + 32)
+
+    for chunk_start in range(0, len(candidates), chunk_size):
+        if len(cpt_rows) >= cpt_count:
+            break
+        chunk = candidates[chunk_start : chunk_start + chunk_size]
+
+        shard_entries: dict[str, tuple[int, int, int]] = {}
+        if has_shards and shard_dir_path is not None:
+            needed_paths: set[str] = set()
+            for row in chunk:
+                raw_ap = row.get("audio_path")
+                if not raw_ap:
+                    continue
+                cand_path = Path(str(raw_ap))
+                if not cand_path.is_absolute():
+                    cand_path = root / cand_path
+                if not cand_path.is_file():
+                    needed_paths.add(str(raw_ap))
+            if needed_paths:
+                shard_entries = prepare_pools._lookup_shard_entries(
+                    needed_paths = needed_paths,
+                    shard_dir = shard_dir_path,
+                )
+
+        for row in chunk:
             if len(cpt_rows) >= cpt_count:
                 break
             sid = str(row.get("sample_id") or f"cpt-src-{len(cpt_rows):05d}")
@@ -399,20 +429,49 @@ def _load_cpt_audio_rows(
                 continue
 
             raw_audio_path = row.get("audio_path")
-            resolved_path: Path | None = None
+            loose_path: Path | None = None
             if raw_audio_path:
                 cand_path = Path(str(raw_audio_path))
                 if not cand_path.is_absolute():
                     cand_path = root / cand_path
                 if cand_path.is_file():
-                    resolved_path = cand_path
-            if resolved_path is None and shard_reader is not None and row.get("audio_shard") is not None:
+                    loose_path = cand_path.resolve()
+
+            resolved_path: Path | None = None
+            dur = float(row.get("duration_s") or 0.0)
+            if loose_path is not None and row.get("offset_s") is None:
+                resolved_path = loose_path
+            elif loose_path is not None and row.get("offset_s") is not None:
                 cpt_audio_dir.mkdir(parents = True, exist_ok = True)
-                audio_bytes = shard_reader.read(shard = row["audio_shard"])
-                ext = Path(str(raw_audio_path or "audio.flac")).suffix or ".flac"
-                out_audio = cpt_audio_dir / f"t88-cpt-{len(cpt_rows):05d}{ext}"
-                out_audio.write_bytes(data = audio_bytes)
-                resolved_path = out_audio
+                out_audio = cpt_audio_dir / f"t88-cpt-{len(cpt_rows):05d}.flac"
+                actual_dur = prepare_pools._unpack_v2b_to_flac(
+                    row = {**row, "audio_path": str(loose_path)},
+                    out_path = out_audio,
+                    shard_entries = {},
+                    shard_names = [],
+                    shard_dir = Path(),
+                )
+                if actual_dur is not None:
+                    resolved_path = out_audio.resolve()
+                    dur = actual_dur
+                else:
+                    out_audio.unlink(missing_ok = True)
+            elif has_shards and shard_dir_path is not None and raw_audio_path and str(raw_audio_path) in shard_entries:
+                cpt_audio_dir.mkdir(parents = True, exist_ok = True)
+                out_audio = cpt_audio_dir / f"t88-cpt-{len(cpt_rows):05d}.flac"
+                actual_dur = prepare_pools._unpack_v2b_to_flac(
+                    row = row,
+                    out_path = out_audio,
+                    shard_entries = shard_entries,
+                    shard_names = shard_names,
+                    shard_dir = shard_dir_path,
+                )
+                if actual_dur is not None:
+                    resolved_path = out_audio.resolve()
+                    dur = actual_dur
+                else:
+                    out_audio.unlink(missing_ok = True)
+
             if resolved_path is None:
                 continue
 
@@ -428,7 +487,6 @@ def _load_cpt_audio_rows(
                 ).strip()
             text_ids = tokenizer.encode(text = transcript, add_special_tokens = False) if transcript else []
             gen_ids = [int(t) for t in text_ids] + [eos_id]
-            dur = float(row.get("duration_s") or 0.0)
             audio_part: dict = {"type": "audio", "path": str(resolved_path)}
             if dur > 0.0:
                 audio_part["duration"] = dur
@@ -450,9 +508,6 @@ def _load_cpt_audio_rows(
                 "gen_ids": gen_ids,
                 "gen_tokens": len(gen_ids),
             })
-    finally:
-        if shard_reader is not None and hasattr(shard_reader, "close"):
-            shard_reader.close()
 
     return cpt_rows
 

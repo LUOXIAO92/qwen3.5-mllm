@@ -14,6 +14,7 @@
 | `shard_window.py` | Colab：开始训练前复制常驻分片和起点附近的顺序分片，训练期间在后台维护窗口 |
 | `bench_storage.py` | Colab：比较 Drive、存储桶和本地磁盘的顺序复制与随机读取速度 |
 | `replay_topup.py`、`replay_parts.py`、`requirements-vllm.txt`、`requirements-langid.txt` | Colab：为一整轮的训练补充生成回放数据（#71），生成的同时分批压缩上传到 Drive，见第 7 节 |
+| `t88_bundle.py` | 本机与 Colab：打包 #88 纯音频训练题池、v2b cpt 锚点池与核心音频评测集，在 Colab 一键解包重写路径并核验，见第 8 节 |
 
 下文的 `<工作目录>` 是本机的工作目录（环境变量 `WORK_DIR`），`$DATASET` 是本机的数据集目录。命令都在仓库根目录运行，本机用 `<工作目录>/envs/mllm-train/bin/python`。
 
@@ -673,3 +674,143 @@ print("nvidia-smi 中没有进程后运行单元格 5")
 ```
 
 只想先看估计时，单元格 5 中的两个命令前分别加 `TOPUP_ESTIMATE_ONLY=1`、`C71_ESTIMATE_ONLY=1`。驱动程序停在 `blocked` 或 `error` 时，原因写在对应 `status.json` 的 error 中，修好后重新运行同一个单元格即可。
+
+## 8. #88 纯音频自回放 CE 数据集打包与 Colab 加载
+
+`t88_bundle.py` 把 #88 所需的全部纯音频训练题池、可选 v2b 续写（`cpt`）锚点音频池以及核心音频评测集整理成 4 份独立的标准 `.tar` 文件，每个包内的清单全部使用相对路径，零本机绝对路径残留。上传到 Google Drive 后，Colab 只需运行一条 `unpack` 命令即可解包到本机 SSD、自动将清单路径重写为当前虚拟机的绝对路径、同步 #87 的 1.0 秒音频时间锚点代码，并逐条核查音频文件存在且可正常解码为 16 kHz 波形。
+
+### 8.1 Drive 目录布局与本机打包
+
+#88 直接复用 Drive 上原有的 2B 融合模型目录与 #80 最后一步学生检查点，只需新增 `$DRIVE_DIR/upload/t88/` 目录存放 4 份数据包和 `checksums.json`：
+
+| 位置 | 内容 |
+| --- | --- |
+| `$DRIVE_DIR/upload/t88/t88-audio-pool.tar` | #84 八小轮中的全部纯音频条目与去重原始音频文件（原样打包，不重编码） |
+| `$DRIVE_DIR/upload/t88/t88-cpt-pool-512.tar` | 按 18 种目标语言均衡抽取的零重合 v2b 纯音频（16 kHz 单声道 FLAC）及 `cpt_pool/manifest.jsonl` |
+| `$DRIVE_DIR/upload/t88/t88-eval-mm.tar` | `makesense_ts`、`speech_ifeval`、`mmau`、`ifeval` 的准备清单、音频与轻量元数据 |
+| `$DRIVE_DIR/upload/t88/t88-eval-fleurs-test.tar` | 18 种目标语言的 FLEURS `test.jsonl` 与全部测试 FLAC |
+| `$DRIVE_DIR/upload/t88/checksums.json` | 上述 tar 文件的大小、MD5、SHA-256 与成员数，供上传核对和 Colab 校验使用 |
+| `$DRIVE_DIR/upload/qwen3.5-2b-mllm/` | 复用已有的 2B 融合模型目录，Colab 复制到本地后由 `--sync-model-dir` 同步 #87 音频锚点代码 |
+| `$DRIVE_DIR/runs/v2b-2b-cpt77-c-frmix-kl32tail-lr1e-6-full/checkpoint-0317483/` | 复用已有的 #80 最后一步学生起点检查点 |
+
+在本机纯 CPU 打包并生成 `checksums.json`（跳过 `cpt` 包时传 `--cpt-count 0` 或 `--v2b-manifest ""`），上传至 `$DRIVE_DIR/upload/t88/` 后可用 `rclone md5sum` 与 `checksums.json` 对照：
+
+```bash
+CUDA_VISIBLE_DEVICES="" python -m pipeline.colab.t88_bundle pack \
+    --out-dir /mnt/virtualDisk/tmp/t88_bundles \
+    --t84-rounds /mnt/virtualDisk/data/T84/rounds \
+    --v2b-manifest /mnt/virtualDisk/dataset/audio/qwen3.5-asr/v2/train/manifest-v2b.jsonl \
+    --v2b-shard-dir /mnt/f/models/qwen3.5-asr/shards/v2b-e0 \
+    --cpt-count 512 \
+    --eval-prep-root /mnt/virtualDisk/tmp/T72/prep \
+    --eval-benches makesense_ts,speech_ifeval,mmau,ifeval \
+    --fleurs-dir /mnt/virtualDisk/dataset/audio/qwen3.5-asr/fleurs \
+    --seed 88
+```
+
+### 8.2 Colab 单元格
+
+每个新的 Colab 会话依次运行以下单元格。本地目录 `/content/t88` 位于虚拟机本地盘，解包完成后所有训练与评测读取均走本地 SSD。
+
+**单元格 1：挂载 Google Drive 并设置路径。**
+
+```python
+import os
+from google.colab import drive
+
+drive.mount(mountpoint = "/content/drive")
+
+os.environ["DRIVE_DIR"] = "/content/drive/MyDrive/qwen3.5-asr"
+os.environ["WORK_DIR"] = "/content/work"
+os.environ["REPO"] = "/content/qwen3.5-asr"
+os.environ["T88_DRIVE"] = os.environ["DRIVE_DIR"] + "/upload/t88"
+os.environ["T88_LOCAL"] = "/content/t88"
+os.environ["MODEL_DIR"] = os.environ["REPO"] + "/qwen3.5-2b-mllm"
+os.environ["INIT_CKPT"] = (
+    os.environ["DRIVE_DIR"]
+    + "/runs/v2b-2b-cpt77-c-frmix-kl32tail-lr1e-6-full/checkpoint-0317483"
+)
+os.environ["PY"] = os.environ["WORK_DIR"] + "/envs/mllm-train/bin/python"
+```
+
+**单元格 2：克隆 `exp/v2` 分支、准备运行环境并复制 2B 融合模型。** 如果当前会话尚未建立虚拟环境，可先按第 2 节方式从 `$DRIVE_DIR/wheels/` 恢复 `mllm-train` 环境，再把 2B 融合模型复制到 `$MODEL_DIR` 并执行分词器检查。
+
+```bash
+%%bash
+set -euo pipefail
+if [ ! -d "$REPO/.git" ]; then
+  git clone -b exp/v2 https://github.com/LUOXIAO92/qwen3.5-mllm "$REPO"
+else
+  git -C "$REPO" pull --ff-only
+fi
+if [ ! -d "$MODEL_DIR" ]; then
+  cp -r "$DRIVE_DIR/upload/qwen3.5-2b-mllm" "$MODEL_DIR.tmp"
+  mv "$MODEL_DIR.tmp" "$MODEL_DIR"
+fi
+cd "$REPO"
+"$PY" -m pipeline.tokenizer_fix "$MODEL_DIR" --verify
+```
+
+**单元格 3：一键解包、改写路径、同步 #87 音频锚点代码并核验。** `--sync-model-dir` 会将仓库 `qwen3.5-0.8b-mllm/` 中最新的 `audio_video_utils.py` 与 `processing_qwen3_5_mllm.py` 复制到 `$MODEL_DIR`，同时检查基础 `processor_config.json` 未被改动；`--verify-checksum` 在解包前按 `checksums.json` 校验每个 tar 的大小与 MD5，跳过校验时去掉该标志即可。紧接着运行 `verify-local` 在临时目录试跑一次 `prepare_t88.prepare_prompts` 与评测集读取，确认全部本地路径就绪。
+
+```bash
+%%bash
+set -euo pipefail
+cd "$REPO"
+CUDA_VISIBLE_DEVICES="" "$PY" -m pipeline.colab.t88_bundle unpack \
+    --src-dir "$T88_DRIVE" \
+    --dest "$T88_LOCAL" \
+    --verify-checksum \
+    --sync-model-dir "$MODEL_DIR" \
+    --verify-decode-samples 8
+
+CUDA_VISIBLE_DEVICES="" "$PY" -m pipeline.colab.t88_bundle verify-local \
+    --dest "$T88_LOCAL" \
+    --model-dir "$MODEL_DIR" \
+    --verify-decode-samples 8
+```
+
+**单元格 4：检查解包汇总路径并调用 `prepare_t88` / `run_t88`。** 解包完成后，`$T88_LOCAL/unpack_summary.json` 中的 `ready_paths` 记录了直接传给 `prepare_t88` 与 `run_t88` 的全部路径。下面的命令先用纯 CPU 构造提示清单，并用 `--dry-run` 检查完整五步执行计划（确认实际参数后再去掉 `--dry-run` 启动采样与训练）：
+
+```bash
+%%bash
+set -euo pipefail
+cd "$REPO"
+cat "$T88_LOCAL/unpack_summary.json"
+
+CUDA_VISIBLE_DEVICES="" "$PY" -m pipeline.opd.selfplay.prepare_t88 prepare-prompts \
+    --reuse-t84-rounds "$T88_LOCAL/audio_pool/rounds" \
+    --out-dir "$WORK_DIR/t88/prompts" \
+    --add-5a-nothink \
+    --cpt-manifest "$T88_LOCAL/cpt_pool/manifest.jsonl" \
+    --cpt-count 512 \
+    --model-dir "$MODEL_DIR"
+
+CUDA_VISIBLE_DEVICES="" "$PY" -m pipeline.opd.run_t88 \
+    --run-name sft88-audio-ce-1s \
+    --model-dir "$MODEL_DIR" \
+    --init-checkpoint "$INIT_CKPT" \
+    --reuse-t84-rounds "$T88_LOCAL/audio_pool/rounds" \
+    --work-dir "$WORK_DIR/t88" \
+    --output-dir "$DRIVE_DIR/runs/v2b-2b-cpt77-sft88-audio-ce-1s" \
+    --add-5a-nothink \
+    --cpt-manifest "$T88_LOCAL/cpt_pool/manifest.jsonl" \
+    --cpt-count 512 \
+    --prep-root "$T88_LOCAL/eval/prep" \
+    --eval-plan-out "$WORK_DIR/t88/eval/mm_plan_t88.json" \
+    --fleurs-dir "$T88_LOCAL/eval/fleurs" \
+    --candidates-per-prompt <K> \
+    --temperature <T> \
+    --top-p <TOP_P> \
+    --top-k <TOP_K> \
+    --presence-penalty <PRESENCE_PENALTY> \
+    --max-tokens 81920 \
+    --lr <PROJECTOR_LR> \
+    --language-model-lr <LM_LR> \
+    --warmup-steps <WARMUP_STEPS> \
+    --max-steps <MAX_STEPS> \
+    --batch-size <BATCH_SIZE> \
+    --save-every <SAVE_EVERY> \
+    --audio-timestamp-interval 1.0 \
+    --dry-run
+```

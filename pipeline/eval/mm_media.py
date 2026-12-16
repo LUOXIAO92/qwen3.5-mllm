@@ -355,10 +355,30 @@ def vllm_video_metadata(meta: dict) -> dict:
     }
 
 
+def _probe_audio_duration(path: Path) -> float:
+    """获取音频时长（秒）：优先 soundfile，缺失时回退 ffprobe。"""
+    try:
+        import soundfile as sf
+
+        return float(sf.info(file = str(path)).duration)
+    except ModuleNotFoundError:
+        result = subprocess.run(
+            args = [
+                "ffprobe", "-v", "error",
+                "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1",
+                str(path),
+            ],
+            capture_output = True,
+            check = False,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(f"ffprobe 读取时长失败：{result.stderr.decode(errors = 'replace')[:300]}")
+        return float(result.stdout.decode(encoding = "utf-8").strip())
+
+
 def convert_audio(source, out_path: Path) -> float:
     """用 ffmpeg 把音频（文件路径或字节）转成 16 kHz 单声道 FLAC，返回时长（秒）。"""
-    import soundfile as sf
-
     out_path = Path(out_path)
     out_path.parent.mkdir(parents = True, exist_ok = True)
     temporary = out_path.with_name(out_path.name + ".tmp.flac")
@@ -374,7 +394,7 @@ def convert_audio(source, out_path: Path) -> float:
     if result.returncode != 0:
         raise RuntimeError(f"ffmpeg 转换失败：{result.stderr.decode(errors = 'replace')[:300]}")
     temporary.replace(target = out_path)
-    return float(sf.info(file = str(out_path)).duration)
+    return _probe_audio_duration(path = out_path)
 
 
 def resample(wave, sample_rate: int):
@@ -396,13 +416,36 @@ def resample(wave, sample_rate: int):
 
 
 def write_waveform(wave, sample_rate: int, out_path: Path) -> float:
-    """浮点波形写成 16 kHz 单声道 FLAC（采样率不同时先写临时 WAV 再用 ffmpeg 转换），返回时长（秒）。"""
+    """浮点波形写成 16 kHz 单声道 FLAC（优先 soundfile，未安装时回退 ffmpeg 管道），返回时长（秒）。"""
     import numpy as np
-    import soundfile as sf
 
     out_path = Path(out_path)
     out_path.parent.mkdir(parents = True, exist_ok = True)
-    wave = np.asarray(a = wave, dtype = np.float32)
+    wave = np.ascontiguousarray(a = wave, dtype = np.float32)
+    if wave.ndim > 1:
+        wave = np.ascontiguousarray(a = wave.mean(axis = 1), dtype = np.float32)
+
+    try:
+        import soundfile as sf
+    except ModuleNotFoundError:
+        temporary = out_path.with_name(out_path.name + ".tmp.flac")
+        command = [
+            "ffmpeg", "-nostdin", "-v", "error", "-y",
+            "-f", "f32le", "-ar", str(int(sample_rate)), "-ac", "1", "-i", "pipe:0",
+            "-ac", "1", "-ar", str(SAMPLING_RATE), "-c:a", "flac", "-f", "flac", str(temporary),
+        ]
+        result = subprocess.run(
+            args = command,
+            input = wave.tobytes(),
+            capture_output = True,
+            check = False,
+        )
+        if result.returncode != 0:
+            temporary.unlink(missing_ok = True)
+            raise RuntimeError(f"ffmpeg 写 FLAC 失败：{result.stderr.decode(errors = 'replace')[:300]}")
+        temporary.replace(target = out_path)
+        return float(len(wave)) / float(int(sample_rate))
+
     if int(sample_rate) == SAMPLING_RATE:
         temporary = out_path.with_name(out_path.name + ".tmp.flac")
         sf.write(file = str(temporary), data = wave, samplerate = SAMPLING_RATE, format = "FLAC")
