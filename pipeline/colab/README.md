@@ -733,9 +733,10 @@ os.environ["INIT_CKPT"] = (
     + "/runs/v2b-2b-cpt77-c-frmix-kl32tail-lr1e-6-full/checkpoint-0317483"
 )
 os.environ["PY"] = os.environ["WORK_DIR"] + "/envs/mllm-train/bin/python"
+os.environ["VLLM_PY"] = os.environ["WORK_DIR"] + "/envs/mllm-vllm/bin/python"
 ```
 
-**单元格 2：拉取 `exp/v2` 分支并运行 `setup_t88.sh` 一键初始化。** 克隆或更新代码后直接调用 `setup_t88.sh` 完成环境准备、模型复制、分词器修正、数据解包与本地核验，每一步在 `$WORK_DIR/.setup_t88/` 下留有幂等标记，同一会话重复运行会跳过已完成的步骤，分词器校验每次都会执行。需要按需调整行为时，可以在调用前设置可选环境变量：`T88_ONLY=audio_pool,cpt_pool` 只解包指定数据包，`T88_VERIFY_CHECKSUM=0` 跳过校验和检查，`T88_RUN_VERIFY=0` 跳过 `verify-local`，`SKIP_PACKING_WHEELS=1` 强制跳过 GPU 的 `packing` 轮子。
+**单元格 2：拉取 `exp/v2` 分支并运行 `setup_t88.sh` 一键初始化。** 克隆或更新代码后直接调用 `setup_t88.sh` 完成环境准备、模型复制、分词器修正、数据解包与本地核验，每一步在 `$WORK_DIR/.setup_t88/` 下留有幂等标记，同一会话重复运行会跳过已完成的步骤，分词器校验每次都会执行。脚本默认开启 `INSTALL_EVAL_DEPS=1`，在 `$WORK_DIR/envs/mllm-train` 中补齐 Speech-IFEval / IFEval 规则打分所需的 `langdetect`、`nltk>=3.9.1` 及 `punkt_tab` / `punkt` 数据；在 GPU 节点会自动开启 `INSTALL_VLLM=1`，优先复用 `$DRIVE_DIR/wheels-vllm/` 与 `$DRIVE_DIR/wheels/` 建立原生推理环境 `$WORK_DIR/envs/mllm-vllm`（并在末尾打印 `VLLM_PY=$WORK_DIR/envs/mllm-vllm/bin/python`），在 CPU 节点则默认 `INSTALL_VLLM=0` 跳过 vLLM 环境。需要按需调整行为时，可以在调用前设置可选环境变量：`T88_ONLY=audio_pool,cpt_pool` 只解包指定数据包，`T88_VERIFY_CHECKSUM=0` 跳过校验和检查，`T88_RUN_VERIFY=0` 跳过 `verify-local`，`SKIP_PACKING_WHEELS=1` 强制跳过 GPU 的 `packing` 轮子，`INSTALL_VLLM=0` 或 `INSTALL_EVAL_DEPS=0` 跳过对应依赖安装。
 
 ```bash
 %%bash
@@ -755,7 +756,7 @@ bash "$REPO/pipeline/colab/setup_t88.sh"
 cd "$REPO" && CUDA_VISIBLE_DEVICES="" "$PY" -m pipeline.opd.selfplay.prepare_t88 prepare-prompts --reuse-t84-rounds "$T88_LOCAL/audio_pool/rounds" --out-dir "$WORK_DIR/t88/prompts" --add-5a-nothink --cpt-manifest "$T88_LOCAL/cpt_pool/manifest.jsonl" --cpt-count 512 --model-dir "$MODEL_DIR" && CUDA_VISIBLE_DEVICES="" "$PY" -m pipeline.opd.run_t88 --run-name sft88-audio-ce-1s --model-dir "$MODEL_DIR" --init-checkpoint "$INIT_CKPT" --reuse-t84-rounds "$T88_LOCAL/audio_pool/rounds" --work-dir "$WORK_DIR/t88" --output-dir "$DRIVE_DIR/runs/v2b-2b-cpt77-sft88-audio-ce-1s" --add-5a-nothink --cpt-manifest "$T88_LOCAL/cpt_pool/manifest.jsonl" --cpt-count 512 --prep-root "$T88_LOCAL/eval/prep" --eval-plan-out "$WORK_DIR/t88/eval/mm_plan_t88.json" --fleurs-dir "$T88_LOCAL/eval/fleurs" --candidates-per-prompt 1 --temperature 1.0 --top-p 0.95 --top-k 20 --presence-penalty 0.0 --max-tokens 81920 --lr 5e-6 --language-model-lr 1e-6 --warmup-steps 10 --max-steps 100 --batch-size 4 --save-every 50 --audio-timestamp-interval 1.0 --dry-run > "$WORK_DIR/t88/dry_run_plan.json" && CUDA_VISIBLE_DEVICES="" "$PY" -m unittest pipeline.colab.tests.test_t88_bundle && echo "CPU_E2E_OK"
 ```
 
-**单元格 4：查看解包汇总并按正式参数核对 `run_t88` 计划。** 解包完成后，`$T88_LOCAL/unpack_summary.json` 中的 `ready_paths` 列出全部本地就绪路径。切换到 GPU 节点准备正式采样与训练前，将下方占位符替换为确认后的实验参数并带 `--dry-run` 核对完整五步命令，确认无误后再去掉 `--dry-run` 启动执行：
+**单元格 4：查看解包汇总并按正式参数核对 `run_t88` 计划（原生直跑 vLLM）。** 解包完成后，`$T88_LOCAL/unpack_summary.json` 中的 `ready_paths` 列出全部本地就绪路径。Colab GPU 虚拟机没有 Docker，切换到 GPU 节点后向 `run_t88` 传入 `--vllm-python "$VLLM_PY"` 与 `--py-ifeval "$PY"`，即可让 `sample-teacher` 与 `mm_local` 直接通过原生 vLLM 虚拟环境子进程运行 `mm_vllm_worker` 并用 `$PY` 完成 Speech-IFEval / IFEval 规则打分；80–96 GB 大显存节点可按需追加 `--no-offload-optimizer` 与 `--fleurs-batch-size 32` 提速。将下方占位符替换为确认后的实验参数并带 `--dry-run` 核对完整五步命令，确认无误后再去掉 `--dry-run` 启动执行；在 GPU 节点做 `#87` 的 `transformers` 对照 `vLLM` 前向 logits 核对时，同样可直接调用 `mm_local --vllm-python "$VLLM_PY" --py-hf "$PY" --py-audio "$PY" --check 4`：
 
 ```bash
 %%bash
@@ -770,12 +771,15 @@ CUDA_VISIBLE_DEVICES="" "$PY" -m pipeline.opd.run_t88 \
     --reuse-t84-rounds "$T88_LOCAL/audio_pool/rounds" \
     --work-dir "$WORK_DIR/t88" \
     --output-dir "$DRIVE_DIR/runs/v2b-2b-cpt77-sft88-audio-ce-1s" \
+    --vllm-python "$VLLM_PY" \
+    --py-ifeval "$PY" \
     --add-5a-nothink \
     --cpt-manifest "$T88_LOCAL/cpt_pool/manifest.jsonl" \
     --cpt-count 512 \
     --prep-root "$T88_LOCAL/eval/prep" \
     --eval-plan-out "$WORK_DIR/t88/eval/mm_plan_t88.json" \
     --fleurs-dir "$T88_LOCAL/eval/fleurs" \
+    --fleurs-batch-size 16 \
     --candidates-per-prompt <K> \
     --temperature <T> \
     --top-p <TOP_P> \

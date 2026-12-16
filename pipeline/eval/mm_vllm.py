@@ -7,10 +7,12 @@ projector 换成要评测的那一份。导出目录（export_full）：融合�
 model.audio_projector.* 换成检查点中的张量；配置、分词器、processor 配置与 trust_remote_code 的 .py 文件从融合模型
 目录复制（不改动），再按 #77 修正分词器文件（pipeline/tokenizer_fix.fix_model_dir，融合模型目录已经修正过时不变）。
 
-生成程序 pipeline/eval/mm_vllm_worker.py 在 docker 镜像中运行，启动方式与 gpqa_vllm 相同（WSL 的 /dev/dxg、宿主机
-用户、--network none 等），另外只读挂载准备好的媒体目录。树外模型以 vLLM general plugin 的形式登记：任务目录中写一个
-只有入口点的 dist-info（write_plugin_dist），加进容器的 PYTHONPATH，vLLM 的每个进程启动时都会调用
-pipeline.eval.vllm_mllm.register。容器名都以 vllm-t72- 开头，收到 SIGTERM / SIGINT 或出错时 docker kill。
+生成程序 pipeline/eval/mm_vllm_worker.py 默认在 docker 镜像中运行，启动方式与 gpqa_vllm 相同（WSL 的 /dev/dxg、宿主机
+用户、--network none 等），另外只读挂载准备好的媒体目录；在无 Docker 环境（如 Google Colab GPU）中，也可向
+run_mm_job 传入 vllm_python（或设置环境变量 MM_VLLM_PYTHON），直接以该虚拟环境的 Python 子进程原生启动
+mm_vllm_worker。树外模型以 vLLM general plugin 的形式登记：任务目录中写一个只有入口点的 dist-info
+（write_plugin_dist），加进 PYTHONPATH，vLLM 的每个进程启动时都会调用 pipeline.eval.vllm_mllm.register。容器名都以
+vllm-t72- 开头，收到 SIGTERM / SIGINT 或出错时 docker kill；原生模式在独立进程组运行，收到信号时终止整个进程组。
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ import os
 import re
 import shutil
 import signal
+import subprocess
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -233,6 +236,84 @@ def docker_command(
     return command
 
 
+def resolve_vllm_python(vllm_python: Path | str | None = None) -> Path | None:
+    """解析原生 vLLM Python 路径：优先采用显式参数，否则检查非空环境变量 MM_VLLM_PYTHON。"""
+    if vllm_python is not None and str(vllm_python).strip():
+        return Path(vllm_python)
+    env_python = os.environ.get("MM_VLLM_PYTHON", "").strip()
+    return Path(env_python) if env_python else None
+
+
+def native_command(
+    vllm_python: Path,
+    job_dir: Path,
+    module: str = "pipeline.eval.mm_vllm_worker",
+    home: Path | None = None,
+) -> tuple[list[str], dict[str, str]]:
+    """构造无 Docker 环境下直接调用本地 vLLM 虚拟环境 Python 的命令与环境变量。"""
+    resolved_job = Path(job_dir).resolve()
+    command = [
+        str(vllm_python),
+        "-m",
+        module,
+        "--job-dir",
+        str(resolved_job),
+    ]
+    env = dict(os.environ)
+    plugin_dir = resolved_job / "plugin"
+    pythonpath_parts = [str(REPO), str(plugin_dir)]
+    existing_pythonpath = env.get("PYTHONPATH", "").strip()
+    if existing_pythonpath:
+        pythonpath_parts.append(existing_pythonpath)
+    env["PYTHONPATH"] = os.pathsep.join(pythonpath_parts)
+    env["PYTHONUNBUFFERED"] = "1"
+    env["HF_HUB_OFFLINE"] = "1"
+    env["VLLM_NO_USAGE_STATS"] = "1"
+    env["DO_NOT_TRACK"] = "1"
+    env["VLLM_USE_FLASHINFER_SAMPLER"] = "0"
+    if home is not None:
+        env["HOME"] = str(Path(home).resolve())
+    return command, env
+
+
+def _terminate_process_group(process: subprocess.Popen, pgid: int, timeout: float = 30.0) -> None:
+    """向子进程组发送 SIGTERM 等待退出，超时后发送 SIGKILL 强制终止。"""
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        process.wait(timeout = timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
+
+
+def run_native_worker(command: list[str], env: dict[str, str], log) -> int:
+    """在独立进程组中直接启动本地 vLLM worker 子进程，实时输出并在收到 Stop 时终止整个进程组。"""
+    process = subprocess.Popen(
+        args = command,
+        cwd = REPO,
+        stdin = subprocess.DEVNULL,
+        env = env,
+        start_new_session = True,
+    )
+    pgid = process.pid
+    try:
+        return process.wait()
+    except Stop:
+        log(f"结束原生生成进程组 {pgid}")
+        _terminate_process_group(process = process, pgid = pgid)
+        raise
+    except BaseException:
+        if process.poll() is None:
+            _terminate_process_group(process = process, pgid = pgid)
+        raise
+
+
 def read_results(job_dir: Path, indices: list) -> tuple:
     engine_path = Path(job_dir) / "engine.json"
     if not engine_path.exists():
@@ -262,38 +343,53 @@ def run_mm_job(
     image: str = IMAGE,
     keep_job: bool = False,
     llm_bridge: dict | None = None,
+    vllm_python: Path | None = None,
 ) -> tuple:
-    """写任务目录，在容器中运行 mm_vllm_worker，读回结果。返回 (results {index: 行}, engine.json 的内容)。
+    """写任务目录，运行 mm_vllm_worker，读回结果。返回 (results {index: 行}, engine.json 的内容)。
 
-    llm_bridge（可选）：LLM 重复判定的连接设置 {base_url, model, api_key, reasoning_effort, workers}；给出时容器运行期间在
-    宿主机上转发判定请求（pipeline/eval/llm_repeat.Bridge）。这些设置不写进任务目录，API key 不进容器。
+    vllm_python（可选，或环境变量 MM_VLLM_PYTHON）：给出时跳过 Docker，直接用本地 vLLM 虚拟环境 Python
+    原生运行 mm_vllm_worker；为 None 时沿用原有 Docker 容器模式。
 
-    收到 SIGTERM / SIGINT 时抛出 gpqa_vllm.Stop（容器已结束）；成功且没有 keep_job 时删除任务目录。
+    llm_bridge（可选）：LLM 重复判定的连接设置 {base_url, model, api_key, reasoning_effort, workers}；给出时运行期间在
+    宿主机上转发判定请求（pipeline/eval/llm_repeat.Bridge）。这些设置不写进任务目录，API key 不进子进程环境。
+
+    收到 SIGTERM / SIGINT 时抛出 gpqa_vllm.Stop（容器或原生进程组已结束）；成功且没有 keep_job 时删除任务目录。
     """
     from pipeline.eval.vllm_host import prepare_job_dir, write_requests
+
+    native_python = resolve_vllm_python(vllm_python = vllm_python)
 
     def on_signal(signum, frame):
         raise Stop(signum = signum)
 
     previous = {signum: signal.signal(signum, on_signal) for signum in (signal.SIGTERM, signal.SIGINT)}
+    info = None
     try:
         job_dir = prepare_job_dir(job_dir = job_dir)
         job = {"model": str(Path(model_path).resolve()), **settings}
         write_requests(job_dir = job_dir, requests = requests, job = job)
         write_plugin_dist(job_dir = job_dir)
         Path(home).mkdir(parents = True, exist_ok = True)
-        info = gpqa_vllm.image_info(image = image)
-        name = container_name(kind = kind, label = label)
-        command = docker_command(
-            image = image,
-            model_path = model_path,
-            job_dir = job_dir,
-            home = home,
-            name = name,
-            library_path = info["ld_library_path"],
-            mounts = mounts,
-        )
-        log(f"启动生成程序（容器 {name}），{len(requests)} 条请求")
+        if native_python is not None:
+            command, env = native_command(
+                vllm_python = native_python,
+                job_dir = job_dir,
+                home = home,
+            )
+            log(f"启动生成程序（原生 {native_python}），{len(requests)} 条请求")
+        else:
+            info = gpqa_vllm.image_info(image = image)
+            name = container_name(kind = kind, label = label)
+            command = docker_command(
+                image = image,
+                model_path = model_path,
+                job_dir = job_dir,
+                home = home,
+                name = name,
+                library_path = info["ld_library_path"],
+                mounts = mounts,
+            )
+            log(f"启动生成程序（容器 {name}），{len(requests)} 条请求")
         bridge = None
         if llm_bridge is not None:
             from pipeline.eval.llm_repeat import Bridge, Checker
@@ -305,10 +401,18 @@ def run_mm_job(
                 reasoning_effort = llm_bridge.get("reasoning_effort"),
                 **({"prompt_version": llm_bridge["prompt_version"]} if llm_bridge.get("prompt_version") is not None else {}),
             )
-            bridge = Bridge(checker = checker, llm_dir = Path(job_dir) / "llm", workers = int(llm_bridge.get("workers", 8)), log = log)
+            bridge = Bridge(
+                checker = checker,
+                llm_dir = Path(job_dir) / "llm",
+                workers = int(llm_bridge.get("workers", 8)),
+                log = log,
+            )
             bridge.start()
         try:
-            code = gpqa_vllm.run_worker(command = command, name = name, log = log)
+            if native_python is not None:
+                code = run_native_worker(command = command, env = env, log = log)
+            else:
+                code = gpqa_vllm.run_worker(command = command, name = name, log = log)
         finally:
             if bridge is not None:
                 bridge.stop()
@@ -318,8 +422,17 @@ def run_mm_job(
     finally:
         for signum, handler in previous.items():
             signal.signal(signum, handler)
-    engine["image"] = image
-    engine["image_id"] = info["id"]
+    if native_python is not None:
+        engine["mode"] = "native"
+        engine["vllm_python"] = str(native_python)
+    else:
+        engine["image"] = image
+        engine["image_id"] = info["id"]
     if not keep_job:
-        gpqa_vllm.remove_marked(directory = job_dir, marker = JOB_FILE, log = log, what = "任务目录")
+        gpqa_vllm.remove_marked(
+            directory = job_dir,
+            marker = JOB_FILE,
+            log = log,
+            what = "任务目录",
+        )
     return results, engine

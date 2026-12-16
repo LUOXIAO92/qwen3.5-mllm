@@ -157,6 +157,8 @@ def build_t88_plan(args: argparse.Namespace) -> dict:
         sample_cmd.extend(["--nothink-top-p", str(args.nothink_top_p)])
     if args.nothink_presence_penalty is not None:
         sample_cmd.extend(["--nothink-presence-penalty", str(args.nothink_presence_penalty)])
+    if args.vllm_python is not None:
+        sample_cmd.extend(["--vllm-python", str(args.vllm_python)])
     if args.no_gpu_lock:
         sample_cmd.append("--no-gpu-lock")
     elif args.gpu_lock is not None:
@@ -246,6 +248,16 @@ def build_t88_plan(args: argparse.Namespace) -> dict:
             cmd.extend(["--prep-root", str(args.prep_root)])
         if use_skip_prepare:
             cmd.append("--skip-prepare")
+        if args.vllm_python is not None:
+            mm_lock = work_dir / "gpu.lock" if (args.no_gpu_lock or args.gpu_lock == DEFAULT_GPU_LOCK) else args.gpu_lock
+            cmd.extend([
+                "--vllm-python", str(args.vllm_python),
+                "--tmp-root", str(tmp_dir / "mm_tmp"),
+                "--job-root", str(tmp_dir / "mm_jobs"),
+                "--gpu-lock", str(mm_lock),
+            ])
+        if args.py_ifeval is not None:
+            cmd.extend(["--py-ifeval", str(args.py_ifeval)])
         return cmd
 
     eval_commands: dict[str, list[str]] = {
@@ -260,9 +272,8 @@ def build_t88_plan(args: argparse.Namespace) -> dict:
             "--output-dir", str(eval_out_root / "fleurs"),
             "--prompt-format", "cpt",
             "--audio-timestamp-interval", str(args.audio_timestamp_interval),
-            "--engine", "vllm",
-            "--vllm-home", str(docker_home),
-            "--vllm-image", str(args.image),
+            "--batch-size", str(args.fleurs_batch_size),
+            "--engine", "hf",
         ],
     }
     if "mmau" in optional_suites:
@@ -339,9 +350,14 @@ def build_t88_plan(args: argparse.Namespace) -> dict:
                 "weight_decay": float(args.weight_decay),
                 "max_grad_norm": float(args.max_grad_norm),
                 "audio_timestamp_interval": float(args.audio_timestamp_interval),
+                "offload_optimizer": bool(args.offload_optimizer),
+                "gradient_checkpointing": bool(args.gradient_checkpointing),
                 "seed": int(args.seed),
                 "device": args.device,
             },
+            "vllm_python": str(args.vllm_python) if args.vllm_python is not None else None,
+            "py_ifeval": str(args.py_ifeval) if args.py_ifeval is not None else None,
+            "fleurs_batch_size": int(args.fleurs_batch_size),
             "eval_optional": optional_suites,
         },
         "eval_plan": mm_plan_obj,
@@ -448,10 +464,22 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
     parser.add_argument("--tmp-dir", default = None, type = Path)
     parser.add_argument("--docker-home", default = None, type = Path)
     parser.add_argument("--image", default = "vllm/vllm-openai:nightly-x86_64")
+    parser.add_argument(
+        "--vllm-python",
+        default = None,
+        type = Path,
+        help = "在无 Docker 的环境（如 Colab GPU）上用本地 vLLM 虚拟环境 Python 直跑 mm_vllm_worker，自动透传给 sample-teacher 与 mm_local",
+    )
     parser.add_argument("--gpu-lock", default = DEFAULT_GPU_LOCK, type = Path)
     parser.add_argument("--no-gpu-lock", action = "store_true")
     parser.add_argument("--py-train", default = sys.executable)
     parser.add_argument("--py-eval", default = sys.executable)
+    parser.add_argument(
+        "--py-ifeval",
+        default = None,
+        type = Path,
+        help = "IFEval / Speech-IFEval 规则打分的 Python 路径（传入时自动透传给 mm_local --py-ifeval）",
+    )
 
     # 题池与提示参数
     parser.add_argument("--teacher-prompt-style", choices = TEACHER_PROMPT_STYLES_T88, default = "clean_v2")
@@ -541,7 +569,12 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
     parser.add_argument("--language-model-grad-dtype", default = "fp32")
     parser.add_argument("--language-model-rounding", default = "nearest")
     parser.add_argument("--language-model-optimizer-states", default = "fp32")
-    parser.add_argument("--offload-optimizer", action = argparse.BooleanOptionalAction, default = True)
+    parser.add_argument(
+        "--offload-optimizer",
+        action = argparse.BooleanOptionalAction,
+        default = True,
+        help = "是否将优化器状态卸载到主机内存（默认开启；80–96 GB 显存可传 --no-offload-optimizer 关闭提速）",
+    )
     parser.add_argument("--gradient-checkpointing", action = argparse.BooleanOptionalAction, default = True)
     parser.add_argument("--seed", type = int, default = selfplay.SEED)
     parser.add_argument("--device", default = "cuda", choices = ("cuda", "cpu"))
@@ -569,6 +602,12 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
         help = "是否向 mm_local 透传 --skip-prepare（默认：传入 --prep-root 时自动开启）",
     )
     parser.add_argument("--fleurs-dir", default = DEFAULT_FLEURS_DIR, type = Path)
+    parser.add_argument(
+        "--fleurs-batch-size",
+        default = 16,
+        type = int,
+        help = "FLEURS 18 语种评测批量大小（透传给 run_eval --batch-size，默认 16，大显存可显式传 32/64）",
+    )
     parser.add_argument("--eval-optional", default = "", help = "可选逗号分隔附加评测项：mmau,airbench,sysprompt")
     parser.add_argument("--run-eval", action = "store_true", help = "在训练完成后直接依次执行生成的评测命令")
 

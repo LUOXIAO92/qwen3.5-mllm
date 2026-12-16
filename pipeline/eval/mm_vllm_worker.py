@@ -17,8 +17,8 @@ vllm_generate 的函数（sampling_params、generate_all、inflight_limit）。
 - requests.jsonl：每行 {"index", "seed", "prompt_token_ids", "max_tokens"，可选 "images"（图片文件路径的列表，按提示中
   <|image_pad|> 的顺序）、"video"（{"frames": .npy 路径, "meta": 元数据}）、"audio"（16 kHz 单声道 FLAC 路径）、
   "av"（{"frames", "audio", "meta"}，mm_media.prepare_av 写出的文件）、"logprobs"}。图片和视频文件已经缩放好
-  （pipeline/eval/mm_media.py），预处理不再改变它们的尺寸；视频已经取好帧（do_sample_frames = False）。音频用 torchcodec
-  解码（与宿主机上 soundfile 读出的数组逐个相同）。
+  （pipeline/eval/mm_media.py），预处理不再改变它们的尺寸；视频已经取好帧（do_sample_frames = False）。音频优先用 torchcodec
+  解码，缺少 torchcodec 或解码失败时回退到 soundfile（与宿主机读出的 16 kHz 单声道 float32 波形一致）。
 
 输出：results.jsonl（每行 {"index", "token_ids", "finish_reason", "prompt_len"，可选 "prompt_token_ids"、"logprobs"、
 "loop_kind"、"loop_onset"、"loop_armed_at"}；检测循环时 finish_reason 可以是 "loop"）与 engine.json（最后写，有它表示
@@ -77,12 +77,88 @@ def load_video(video: dict) -> tuple:
     return frames, dict(video["meta"])
 
 
-def load_audio(path: str):
-    """16 kHz 单声道 FLAC → float32 波形（torchcodec；镜像中没有 soundfile）。"""
-    from torchcodec.decoders import AudioDecoder
+TARGET_SAMPLE_RATE = 16000
 
-    samples = AudioDecoder(source = path, sample_rate = 16000, num_channels = 1).get_all_samples()
-    return samples.data.squeeze(dim = 0).contiguous().numpy()
+
+def _resample_audio(waveform, orig_sr: int, target_sr: int, path: str):
+    """将 1D float32 波形从 orig_sr 重采样到 target_sr（优先 scipy，其次 torchaudio）。"""
+    import math
+
+    import numpy as np
+
+    try:
+        from scipy.signal import resample_poly
+
+        divisor = math.gcd(orig_sr, target_sr)
+        resampled = resample_poly(
+            x = waveform,
+            up = target_sr // divisor,
+            down = orig_sr // divisor,
+        )
+        return np.ascontiguousarray(a = resampled, dtype = np.float32)
+    except ImportError:
+        pass
+    try:
+        import torch
+        import torchaudio.functional as torchaudio_f
+
+        tensor = torch.from_numpy(np.ascontiguousarray(a = waveform, dtype = np.float32))
+        resampled = torchaudio_f.resample(
+            waveform = tensor,
+            orig_freq = int(orig_sr),
+            new_freq = int(target_sr),
+        )
+        return np.ascontiguousarray(a = resampled.numpy(), dtype = np.float32)
+    except ImportError as error:
+        raise RuntimeError(
+            f"{path} 采样率为 {orig_sr} Hz（需要 {target_sr} Hz），但缺少 scipy 与 torchaudio 无法重采样",
+        ) from error
+
+
+def load_audio(path: str):
+    """读取音频为 16 kHz 单声道 1D contiguous float32 numpy 波形。
+
+    优先使用 torchcodec.decoders.AudioDecoder；若未安装 torchcodec 或解码失败，则回退到
+    soundfile.read（多声道取均值单声道；非 16 kHz 时尝试用 scipy 或 torchaudio 重采样）。
+    """
+    import numpy as np
+
+    torchcodec_error: Exception | None = None
+    try:
+        from torchcodec.decoders import AudioDecoder
+
+        samples = AudioDecoder(
+            source = path,
+            sample_rate = TARGET_SAMPLE_RATE,
+            num_channels = 1,
+        ).get_all_samples()
+        waveform = samples.data.squeeze(dim = 0).contiguous().numpy()
+        result = np.ascontiguousarray(a = waveform, dtype = np.float32)
+        return result.reshape(-1) if result.ndim > 1 else result
+    except Exception as error:
+        torchcodec_error = error
+
+    try:
+        import soundfile as sf
+    except ImportError as sf_error:
+        raise RuntimeError(
+            f"读取音频 {path} 失败：torchcodec 不可用或解码出错（{torchcodec_error}），且未安装 soundfile",
+        ) from sf_error
+
+    waveform, sample_rate = sf.read(file = path, dtype = "float32", always_2d = True)
+    if waveform.shape[1] > 1:
+        mono = waveform.mean(axis = 1, dtype = np.float32)
+    else:
+        mono = waveform[:, 0]
+    if int(sample_rate) != TARGET_SAMPLE_RATE:
+        mono = _resample_audio(
+            waveform = mono,
+            orig_sr = int(sample_rate),
+            target_sr = TARGET_SAMPLE_RATE,
+            path = path,
+        )
+    result = np.ascontiguousarray(a = mono, dtype = np.float32)
+    return result.reshape(-1) if result.ndim > 1 else result
 
 
 def make_prompt(request: dict, mm_processor_kwargs: dict) -> dict:

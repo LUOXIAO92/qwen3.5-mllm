@@ -355,6 +355,7 @@ class GpuLock:
         from pipeline.eval.c71_local import gpu_used_mib
 
         while True:
+            self.path.parent.mkdir(parents = True, exist_ok = True)
             handle = open(file = self.path, mode = "a")
             try:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -535,6 +536,7 @@ def run_vllm(args, model: dict, bench, requests: list, prompter: Prompter, job_d
         image = args.image,
         keep_job = args.keep_job,
         llm_bridge = llm_bridge,
+        vllm_python = getattr(args, "vllm_python", None),
     )
     engine.update({key: settings[key] for key in ("gpu_memory_utilization", "max_model_len", "max_num_batched_tokens", "max_inflight", "skip_mm_profiling")})
     outputs = {}
@@ -1658,6 +1660,12 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
     parser.add_argument("--py-audio", default = work / "envs" / "mllm-eval" / "bin" / "python", type = Path, help = "纯音频核对时 transformers 一侧的 python（有 soundfile）")
     parser.add_argument("--py-ifeval", default = Path("/home/luoxiao/.miniconda3/envs/py3.12/bin/python"), type = Path, help = "IFEval 打分的 python（langdetect、nltk）")
     parser.add_argument("--image", default = "vllm/vllm-openai:nightly-x86_64")
+    parser.add_argument(
+        "--vllm-python",
+        default = None,
+        type = Path,
+        help = "在无 Docker 的环境如 Colab GPU 上用本地 vLLM 虚拟环境 Python 直跑 mm_vllm_worker",
+    )
     parser.add_argument("--gpu-memory-utilization", default = 0.9, type = float, help = "识图、视频（vLLM 做多模态内存估计）")
     parser.add_argument("--gpu-memory-utilization-unprofiled", default = 0.8, type = float, help = "音频、音视频（不做多模态内存估计，给编码器留出余量）")
     parser.add_argument("--max-num-batched-tokens", default = 16384, type = int)

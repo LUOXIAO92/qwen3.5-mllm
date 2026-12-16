@@ -972,6 +972,58 @@ class ChecksumSyncModelAndRunT88Test(unittest.TestCase):
             plan_no_skip = run_t88.build_t88_plan(args = args_no_skip)
             self.assertIn("--prep-root", plan_no_skip["stages"]["5_eval_commands"]["makesense_ts"])
             self.assertNotIn("--skip-prepare", plan_no_skip["stages"]["5_eval_commands"]["makesense_ts"])
+            # 默认开启 --offload-optimizer 且 --fleurs-batch-size 默认为 16
+            self.assertIn("--offload-optimizer", plan_no_skip["stages"]["4_train_ce"])
+            fleurs_default = plan_no_skip["stages"]["5_eval_commands"]["fleurs_18"]
+            self.assertEqual(fleurs_default[fleurs_default.index("--batch-size") + 1], "16")
+
+    def test_run_t88_native_vllm_py_ifeval_no_offload_and_fleurs_bs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vllm_py = "/content/work/envs/mllm-vllm/bin/python"
+            ifeval_py = "/content/work/envs/mllm-train/bin/python"
+            args = run_t88.parse_args(argv = [
+                "--run-name", "sft88-audio-ce-1s",
+                "--model-dir", str(root / "qwen3.5-2b-mllm"),
+                "--init-checkpoint", str(root / "init_ckpt"),
+                "--reuse-t84-rounds", str(root / "colab_t88" / "audio_pool" / "rounds"),
+                "--work-dir", str(root / "colab_work"),
+                "--output-dir", str(root / "runs" / "v2b-2b-cpt77-sft88-audio-ce-1s"),
+                "--vllm-python", vllm_py,
+                "--py-ifeval", ifeval_py,
+                "--no-offload-optimizer",
+                "--fleurs-batch-size", "32",
+                "--prep-root", str(root / "colab_t88" / "eval" / "prep"),
+                "--fleurs-dir", str(root / "colab_t88" / "eval" / "fleurs"),
+                "--candidates-per-prompt", "1",
+                "--temperature", "1.0",
+                "--top-p", "0.95",
+                "--top-k", "20",
+                "--presence-penalty", "1.5",
+                "--max-tokens", "81920",
+                "--lr", "5e-6",
+                "--language-model-lr", "1e-6",
+                "--warmup-steps", "10",
+                "--max-steps", "100",
+                "--batch-size", "4",
+                "--save-every", "50",
+                "--audio-timestamp-interval", "1.0",
+                "--eval-optional", "mmau",
+                "--dry-run",
+            ])
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(new_target = buf):
+                plan = run_t88.run_pipeline(args = args)
+
+            sample_cmd = plan["stages"]["2_sample_teacher"]
+            self.assertEqual(sample_cmd[sample_cmd.index("--vllm-python") + 1], vllm_py)
+            self.assertNotIn("--offload-optimizer", plan["stages"]["4_train_ce"])
+            for key in ("makesense_ts", "speech_ifeval", "mmau"):
+                cmd = plan["stages"]["5_eval_commands"][key]
+                self.assertEqual(cmd[cmd.index("--vllm-python") + 1], vllm_py)
+                self.assertEqual(cmd[cmd.index("--py-ifeval") + 1], ifeval_py)
+            fleurs_cmd = plan["stages"]["5_eval_commands"]["fleurs_18"]
+            self.assertEqual(fleurs_cmd[fleurs_cmd.index("--batch-size") + 1], "32")
 
     def test_cli_subcommands_pack_verify_unpack_and_incremental_checksums(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1107,6 +1159,66 @@ class SetupT88ScriptTest(unittest.TestCase):
             content.index("! nvidia-smi"),
             content.index("import torch, causal_conv1d_cuda, flash_attn_2_cuda"),
         )
+
+        # 原生 vLLM 虚拟环境（GPU 自动启用、CPU 默认跳过）与 Speech-IFEval / IFEval 规则打分依赖
+        for native_vllm_token in (
+            "INSTALL_VLLM",
+            "INSTALL_EVAL_DEPS",
+            "mllm-vllm",
+            "wheels-vllm",
+            "requirements-vllm.txt",
+            "langdetect",
+            "nltk>=3.9.1",
+            "punkt_tab",
+            "punkt",
+            "$marks/vllm",
+            "VLLM_PY=",
+        ):
+            self.assertIn(native_vllm_token, content)
+
+        # 直接提取 setup_t88.sh 头部真实判定逻辑，在模拟 CPU / GPU 节点下核验 install_vllm 默认值与显式覆盖
+        header_end = content.index('\nvenv="$work/envs/mllm-train"')
+        header_code = content[:header_end] + '\necho "$install_vllm|$install_eval_deps"\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin_cpu = Path(tmp) / "bin_cpu"
+            fake_bin_gpu = Path(tmp) / "bin_gpu"
+            fake_bin_cpu.mkdir()
+            fake_bin_gpu.mkdir()
+            for bin_dir, rc in ((fake_bin_cpu, 1), (fake_bin_gpu, 0)):
+                smi = bin_dir / "nvidia-smi"
+                smi.write_text(data = f"#!/usr/bin/env bash\nexit {rc}\n", encoding = "utf-8")
+                smi.chmod(mode = 0o755)
+
+            base_env = {"DRIVE_DIR": str(Path(tmp) / "drive"), "WORK_DIR": str(Path(tmp) / "work")}
+            res_cpu = subprocess.run(
+                args = ["bash", "-c", header_code],
+                env = {**base_env, "PATH": f"{fake_bin_cpu}:/usr/bin:/bin"},
+                capture_output = True,
+                text = True,
+                check = True,
+            )
+            res_gpu = subprocess.run(
+                args = ["bash", "-c", header_code],
+                env = {**base_env, "PATH": f"{fake_bin_gpu}:/usr/bin:/bin"},
+                capture_output = True,
+                text = True,
+                check = True,
+            )
+            res_override = subprocess.run(
+                args = ["bash", "-c", header_code],
+                env = {
+                    **base_env,
+                    "PATH": f"{fake_bin_gpu}:/usr/bin:/bin",
+                    "INSTALL_VLLM": "0",
+                    "INSTALL_EVAL_DEPS": "0",
+                },
+                capture_output = True,
+                text = True,
+                check = True,
+            )
+            self.assertEqual(res_cpu.stdout.strip(), "0|1")
+            self.assertEqual(res_gpu.stdout.strip(), "1|1")
+            self.assertEqual(res_override.stdout.strip(), "0|0")
 
         # 绝不依赖 DATASET，也不解包历史 v2b / noise / replay 大包
         for forbidden_token in (

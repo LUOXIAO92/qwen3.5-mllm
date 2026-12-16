@@ -705,10 +705,12 @@ def run_sample_teacher(args: argparse.Namespace) -> dict:
             c_seed = _candidate_seed(sample_id = sid, candidate_index = cand_idx, base_seed = args.seed)
             pending_jobs.append((item, cand_idx, c_seed, samp))
 
+    vllm_python = mm_vllm.resolve_vllm_python(vllm_python = getattr(args, "vllm_python", None))
     meta = {
         "dry_run": bool(args.dry_run),
         "prompts_path": str(args.prompts),
         "model_dir": str(args.model_dir),
+        "vllm_python": str(vllm_python) if vllm_python is not None else None,
         "chat_prompts": len(chat_prompts),
         "cpt_prompts_skipped": len(all_prompts) - len(chat_prompts),
         "candidates_per_prompt": k_per_prompt,
@@ -739,8 +741,14 @@ def run_sample_teacher(args: argparse.Namespace) -> dict:
         print(json.dumps(obj = meta, ensure_ascii = False, indent = 2), flush = True)
         return meta
 
-    if args.export_dir is None or args.job_dir is None or args.docker_home is None:
-        raise SystemExit("非 --dry-run 模式需要传入 --export-dir、--job-dir 与 --docker-home。")
+    if args.export_dir is None or args.job_dir is None:
+        raise SystemExit("非 --dry-run 模式需要传入 --export-dir 与 --job-dir。")
+    docker_home = args.docker_home
+    if docker_home is None:
+        if vllm_python is not None:
+            docker_home = Path(args.job_dir).parent / "vllm-home"
+        else:
+            raise SystemExit("非 --dry-run 模式需要传入 --export-dir、--job-dir 与 --docker-home。")
 
     prompter = mm_local.Prompter(model_dir = args.model_dir)
     stop_ids = stop_ids_of(tokenizer = prompter.tokenizer)
@@ -831,13 +839,14 @@ def run_sample_teacher(args: argparse.Namespace) -> dict:
                 requests = requests,
                 settings = settings,
                 job_dir = Path(args.job_dir),
-                home = Path(args.docker_home),
+                home = Path(docker_home),
                 mounts = [],
                 kind = "t88-teacher",
                 label = "ref",
                 log = print,
                 image = args.image,
                 llm_bridge = llm_bridge,
+                vllm_python = vllm_python,
             )
             return results
         finally:
@@ -1309,6 +1318,12 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
     p_samp.add_argument("--job-dir", default = None, type = Path)
     p_samp.add_argument("--docker-home", default = None, type = Path)
     p_samp.add_argument("--image", default = "vllm/vllm-openai:nightly-x86_64")
+    p_samp.add_argument(
+        "--vllm-python",
+        default = None,
+        type = Path,
+        help = "在无 Docker 的环境（如 Colab GPU）上用本地 vLLM 虚拟环境 Python 直跑 mm_vllm_worker",
+    )
     p_samp.add_argument("--keep-export", action = "store_true")
     p_samp.add_argument("--candidates-per-prompt", type = int, default = 1)
     p_samp.add_argument("--temperature", type = float, default = None)

@@ -15,18 +15,23 @@ CUDA_VISIBLE_DEVICES="" python -m unittest pipeline.opd.tests.test_t88_pipeline
 from __future__ import annotations
 
 import contextlib
+import importlib.util
 import io
 import json
+import os
+import signal
+import sys
 import tempfile
 import unittest
 import wave
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
 import torch
 
-from pipeline.eval import mm_local
+from pipeline.eval import gpqa_vllm, mm_bench, mm_local, mm_vllm, mm_vllm_worker, run_eval
 from pipeline.opd import media, run_t88, train
 from pipeline.opd.selfplay import leak_filter, prepare_t88
 from pipeline.opd.store import read_jsonl, write_jsonl
@@ -933,6 +938,434 @@ class PrepareAndRunT88Test(unittest.TestCase):
             # 核对 mm_local.KNOWN_RUNS 与 resolve_model 登记
             self.assertIn("sft88-audio-ce-1s", mm_local.KNOWN_RUNS)
             self.assertEqual(mm_local.KNOWN_RUN_SHORT["sft88-audio-ce-1s"], "#88")
+
+
+class NativeVllmAndWorkerAudioTest(unittest.TestCase):
+    """验证原生直跑 vLLM（零 Docker）、vllm.general_plugins 发现、音频 soundfile 回退与 run_t88 参数透传。"""
+
+    def test_run_mm_job_native_worker_e2e_zero_docker_and_plugin_discovery(self):
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            self.addCleanup(signal.signal, signum, signal.getsignal(signum))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model_dir = root / "fake_model"
+            model_dir.mkdir(parents = True, exist_ok = True)
+            job_dir = root / "job"
+            home_dir = root / "vllm_home"
+            mock_pkg_dir = root / "mock_worker_pkg"
+            mock_pkg_dir.mkdir(parents = True, exist_ok = True)
+
+            # 模拟 mm_vllm_worker：纯 CPU 校验 PYTHONPATH 含 plugin、发现 vllm.general_plugins 入口点，写出 results.jsonl + engine.json
+            (mock_pkg_dir / "mock_mm_vllm_worker.py").write_text(
+                data = (
+                    "import argparse\n"
+                    "import importlib.metadata\n"
+                    "import json\n"
+                    "import os\n"
+                    "import sys\n"
+                    "from pathlib import Path\n"
+                    "\n"
+                    "parser = argparse.ArgumentParser()\n"
+                    "parser.add_argument('--job-dir', required = True, type = Path)\n"
+                    "args = parser.parse_args()\n"
+                    "job_dir = args.job_dir.resolve()\n"
+                    "plugin_dir = str(job_dir / 'plugin')\n"
+                    "pythonpath = os.environ.get('PYTHONPATH', '').split(os.pathsep)\n"
+                    "assert plugin_dir in pythonpath, f'missing plugin dir: {pythonpath}'\n"
+                    "eps = list(importlib.metadata.entry_points(group = 'vllm.general_plugins'))\n"
+                    "found = {ep.name: ep.value for ep in eps}\n"
+                    "assert found.get('t72_qwen3_5_mllm') == 'pipeline.eval.vllm_mllm:register', found\n"
+                    "requests = [\n"
+                    "    json.loads(line)\n"
+                    "    for line in (job_dir / 'requests.jsonl').read_text(encoding = 'utf-8').splitlines()\n"
+                    "    if line.strip()\n"
+                    "]\n"
+                    "rows = [\n"
+                    "    {'index': req['index'], 'token_ids': [11, 22, 248046], 'finish_reason': 'stop', 'prompt_len': len(req['prompt_token_ids'])}\n"
+                    "    for req in requests\n"
+                    "]\n"
+                    "(job_dir / 'results.jsonl').write_text(\n"
+                    "    data = '\\n'.join(json.dumps(row) for row in rows) + '\\n',\n"
+                    "    encoding = 'utf-8',\n"
+                    ")\n"
+                    "(job_dir / 'engine.json').write_text(\n"
+                    "    data = json.dumps({\n"
+                    "        'version': 'mock-native-vllm',\n"
+                    "        'plugin_value': found['t72_qwen3_5_mllm'],\n"
+                    "        'home': os.environ.get('HOME'),\n"
+                    "        'hf_hub_offline': os.environ.get('HF_HUB_OFFLINE'),\n"
+                    "        'flashinfer_sampler': os.environ.get('VLLM_USE_FLASHINFER_SAMPLER'),\n"
+                    "        'python': sys.executable,\n"
+                    "    }),\n"
+                    "    encoding = 'utf-8',\n"
+                    ")\n"
+                ),
+                encoding = "utf-8",
+            )
+
+            orig_native_command = mm_vllm.native_command
+
+            def _mock_native_command(vllm_python, job_dir, module = "pipeline.eval.mm_vllm_worker", home = None):
+                self.assertEqual(module, "pipeline.eval.mm_vllm_worker")
+                cmd, env = orig_native_command(
+                    vllm_python = vllm_python,
+                    job_dir = job_dir,
+                    module = "mock_mm_vllm_worker",
+                    home = home,
+                )
+                env["PYTHONPATH"] = env["PYTHONPATH"] + os.pathsep + str(mock_pkg_dir)
+                return cmd, env
+
+            logs: list[str] = []
+            with (
+                mock.patch.object(mm_vllm, "native_command", side_effect = _mock_native_command),
+                mock.patch.object(gpqa_vllm, "image_info", side_effect = AssertionError("原生模式不应调用 docker image inspect")),
+                mock.patch.object(gpqa_vllm, "run_worker", side_effect = AssertionError("原生模式不应调用 docker run_worker")),
+            ):
+                results, engine = mm_vllm.run_mm_job(
+                    model_path = model_dir,
+                    requests = [
+                        {"index": 0, "seed": 1, "prompt_token_ids": [1, 2, 3], "max_tokens": 16},
+                        {"index": 1, "seed": 2, "prompt_token_ids": [4, 5], "max_tokens": 16},
+                    ],
+                    settings = {"max_tokens": 16, "stop_token_ids": [248044, 248046]},
+                    job_dir = job_dir,
+                    home = home_dir,
+                    mounts = [],
+                    kind = "t88-native-test",
+                    label = "ref",
+                    log = logs.append,
+                    vllm_python = Path(sys.executable),
+                )
+
+            self.assertEqual(sorted(results.keys()), [0, 1])
+            self.assertEqual(results[0]["token_ids"], [11, 22, 248046])
+            self.assertEqual(engine["mode"], "native")
+            self.assertEqual(engine["vllm_python"], str(Path(sys.executable)))
+            self.assertEqual(engine["plugin_value"], "pipeline.eval.vllm_mllm:register")
+            self.assertEqual(engine["home"], str(home_dir.resolve()))
+            self.assertEqual(engine["hf_hub_offline"], "1")
+            self.assertEqual(engine["flashinfer_sampler"], "0")
+            self.assertNotIn("image", engine)
+            self.assertNotIn("image_id", engine)
+            self.assertFalse(job_dir.exists())
+
+            # 校验默认 native_command 构造的真实命令行与环境变量（含继承原有 PYTHONPATH）
+            with mock.patch.dict(in_dict = os.environ, values = {"PYTHONPATH": "/extra/site"}):
+                cmd, env = orig_native_command(
+                    vllm_python = Path("/content/work/envs/mllm-vllm/bin/python"),
+                    job_dir = root / "j2",
+                    home = home_dir,
+                )
+            self.assertEqual(
+                cmd,
+                [
+                    "/content/work/envs/mllm-vllm/bin/python",
+                    "-m",
+                    "pipeline.eval.mm_vllm_worker",
+                    "--job-dir",
+                    str((root / "j2").resolve()),
+                ],
+            )
+            pp_entries = env["PYTHONPATH"].split(os.pathsep)
+            self.assertEqual(pp_entries[:2], [str(mm_vllm.REPO), str((root / "j2").resolve() / "plugin")])
+            self.assertEqual(pp_entries[2], "/extra/site")
+            self.assertEqual(env["VLLM_NO_USAGE_STATS"], "1")
+            self.assertEqual(env["DO_NOT_TRACK"], "1")
+            self.assertEqual(env["PYTHONUNBUFFERED"], "1")
+
+            # 校验 MM_VLLM_PYTHON 环境变量自动解析
+            with mock.patch.dict(in_dict = os.environ, values = {"MM_VLLM_PYTHON": "/env/vllm/python"}):
+                self.assertEqual(mm_vllm.resolve_vllm_python(vllm_python = None), Path("/env/vllm/python"))
+                self.assertEqual(mm_vllm.resolve_vllm_python(vllm_python = Path("/arg/py")), Path("/arg/py"))
+
+    def test_run_native_worker_terminates_process_group_on_stop(self):
+        # 模拟收到 gpqa_vllm.Stop 时，run_native_worker 必须清理整个子进程组并重抛 Stop
+        script = "import time; time.sleep(60)"
+        cmd = [sys.executable, "-c", script]
+        orig_popen = mm_vllm.subprocess.Popen
+        spawned: list = []
+
+        class _InterruptOncePopen(orig_popen):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                spawned.append(self)
+                self._raised = False
+
+            def wait(self, timeout = None):
+                if not self._raised:
+                    self._raised = True
+                    raise gpqa_vllm.Stop(signum = signal.SIGTERM)
+                return super().wait(timeout = timeout)
+
+        logs: list[str] = []
+        with mock.patch.object(mm_vllm.subprocess, "Popen", _InterruptOncePopen):
+            with self.assertRaises(gpqa_vllm.Stop):
+                mm_vllm.run_native_worker(command = cmd, env = dict(os.environ), log = logs.append)
+        self.assertEqual(len(spawned), 1)
+        self.assertIsNotNone(spawned[0].poll())
+
+    def test_mm_vllm_worker_load_audio_soundfile_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. 无 torchcodec 时使用 mock soundfile 验证多声道均值与 1D contiguous float32 返回（任意环境均可跑）
+            fake_stereo = np.stack(
+                arrays = [
+                    np.linspace(start = -0.2, stop = 0.2, num = 1600, dtype = np.float32),
+                    np.linspace(start = 0.4, stop = 0.0, num = 1600, dtype = np.float32),
+                ],
+                axis = 1,
+            )
+            fake_sf = SimpleNamespace(
+                read = lambda file, dtype = "float32", always_2d = True: (fake_stereo, 16000),
+            )
+            with mock.patch.dict(
+                in_dict = sys.modules,
+                values = {"torchcodec": None, "torchcodec.decoders": None, "soundfile": fake_sf},
+            ):
+                loaded = mm_vllm_worker.load_audio(path = str(root / "mock.wav"))
+            self.assertEqual(loaded.ndim, 1)
+            self.assertEqual(loaded.dtype, np.float32)
+            self.assertTrue(loaded.flags["C_CONTIGUOUS"])
+            np.testing.assert_allclose(actual = loaded, desired = fake_stereo.mean(axis = 1), atol = 1e-6)
+
+            # 非 16kHz 且缺少 scipy 与 torchaudio 时必须报错提示
+            fake_sf_24k = SimpleNamespace(
+                read = lambda file, dtype = "float32", always_2d = True: (fake_stereo[:, :1], 24000),
+            )
+            with mock.patch.dict(
+                in_dict = sys.modules,
+                values = {
+                    "torchcodec": None,
+                    "torchcodec.decoders": None,
+                    "soundfile": fake_sf_24k,
+                    "scipy": None,
+                    "scipy.signal": None,
+                    "torchaudio": None,
+                    "torchaudio.functional": None,
+                },
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    mm_vllm_worker.load_audio(path = str(root / "mock24k.wav"))
+                self.assertIn("24000", str(ctx.exception))
+
+            # 2. 若环境装有真实 soundfile，端到端实测真实 WAV 单声道、双声道与非 16kHz 重采样
+            if importlib.util.find_spec(name = "soundfile") is not None:
+                mono_path = _write_wav(path = root / "mono16k.wav", seconds = 0.5, freq = 300.0)
+                stereo_path = root / "stereo16k.wav"
+                t = np.arange(8000, dtype = np.float32) / 16000.0
+                ch0 = (0.2 * np.sin(2.0 * np.pi * 220.0 * t) * 32767.0).astype(np.int16)
+                ch1 = (0.4 * np.sin(2.0 * np.pi * 440.0 * t) * 32767.0).astype(np.int16)
+                interleaved = np.empty(shape = 16000, dtype = np.int16)
+                interleaved[0::2] = ch0
+                interleaved[1::2] = ch1
+                with wave.open(f = str(stereo_path), mode = "wb") as wf:
+                    wf.setnchannels(2)
+                    wf.setsampwidth(2)
+                    wf.setframerate(16000)
+                    wf.writeframes(interleaved.tobytes())
+
+                with mock.patch.dict(in_dict = sys.modules, values = {"torchcodec": None, "torchcodec.decoders": None}):
+                    arr_mono = mm_vllm_worker.load_audio(path = str(mono_path))
+                    arr_stereo = mm_vllm_worker.load_audio(path = str(stereo_path))
+                self.assertEqual(arr_mono.shape, (8000,))
+                self.assertEqual(arr_mono.dtype, np.float32)
+                self.assertTrue(arr_mono.flags["C_CONTIGUOUS"])
+                self.assertEqual(arr_stereo.shape, (8000,))
+                self.assertEqual(arr_stereo.dtype, np.float32)
+                self.assertTrue(arr_stereo.flags["C_CONTIGUOUS"])
+
+                if (
+                    importlib.util.find_spec(name = "scipy") is not None
+                    or importlib.util.find_spec(name = "torchaudio") is not None
+                ):
+                    wav24 = root / "mono24k.wav"
+                    pcm24 = (0.15 * np.sin(2.0 * np.pi * 260.0 * np.arange(12000) / 24000.0) * 32767.0).astype(np.int16)
+                    with wave.open(f = str(wav24), mode = "wb") as wf:
+                        wf.setnchannels(1)
+                        wf.setsampwidth(2)
+                        wf.setframerate(24000)
+                        wf.writeframes(pcm24.tobytes())
+                    with mock.patch.dict(in_dict = sys.modules, values = {"torchcodec": None, "torchcodec.decoders": None}):
+                        arr_resamp = mm_vllm_worker.load_audio(path = str(wav24))
+                    self.assertEqual(arr_resamp.ndim, 1)
+                    self.assertEqual(arr_resamp.dtype, np.float32)
+                    self.assertTrue(arr_resamp.flags["C_CONTIGUOUS"])
+                    self.assertAlmostEqual(arr_resamp.shape[0], 8000, delta = 8)
+
+    def test_prepare_t88_and_mm_local_vllm_python_forwarding(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vllm_py = Path("/content/work/envs/mllm-vllm/bin/python")
+            # 1. mm_local CLI 解析 --vllm-python，run_vllm（评测与 --check）均透传给 mm_vllm.run_mm_job
+            parsed_mm = mm_local.parse_args(argv = [
+                "--vllm-python", str(vllm_py),
+                "--py-ifeval", "/content/work/envs/mllm-train/bin/python",
+                "--tmp-root", str(root / "mm_tmp"),
+                "--prep-root", str(root / "prep"),
+            ])
+            self.assertEqual(parsed_mm.vllm_python, vllm_py)
+            self.assertEqual(parsed_mm.py_ifeval, Path("/content/work/envs/mllm-train/bin/python"))
+
+            fake_prompter = SimpleNamespace(
+                tokenizer = SimpleNamespace(convert_tokens_to_ids = lambda token: 248046 if token == "<|im_end|>" else 248044),
+                render = lambda content, thinking, system = None: "prompt",
+                ids = lambda text: [1, 2, 3],
+                expected_len = lambda ids, content, audio_timestamp_interval = None: 3,
+            )
+            fake_model = {
+                "label": "ref",
+                "projector": root / "proj.safetensors",
+                "language_model": None,
+                "export": root / "export",
+                "audio_timestamp_interval": None,
+            }
+            bench = mm_bench.variant(name = "ifeval", mode = "nothink")
+            reqs = [{"rid": "r0", "content": [{"type": "text", "text": "hello"}]}]
+            for is_check in (False, True):
+                with (
+                    mock.patch.object(mm_vllm, "prepare_export", return_value = root / "export"),
+                    mock.patch.object(
+                        mm_vllm,
+                        "run_mm_job",
+                        return_value = ({0: {"index": 0, "token_ids": [10], "finish_reason": "stop", "prompt_len": 3}}, {"mode": "native"}),
+                    ) as mocked_run,
+                ):
+                    mm_local.run_vllm(
+                        args = parsed_mm,
+                        model = fake_model,
+                        bench = bench,
+                        requests = reqs,
+                        prompter = fake_prompter,
+                        job_dir = root / f"job_{int(is_check)}",
+                        log = lambda msg: None,
+                        check = is_check,
+                    )
+                self.assertEqual(mocked_run.call_args.kwargs["vllm_python"], vllm_py)
+
+            # 2. prepare_t88 sample-teacher 传入 --vllm-python 且不传 --docker-home 时，自动回落到 job_dir.parent / "vllm-home"
+            prompts_path = root / "prompts.jsonl"
+            write_jsonl(
+                path = prompts_path,
+                rows = [{
+                    "sample_id": "s0",
+                    "prompt_format": "chat",
+                    "thinking": False,
+                    "modality": "audio",
+                    "teacher_system": None,
+                    "teacher_content": [{"type": "text", "text": "Say hi."}],
+                    "student_content": [{"type": "audio", "path": str(root / "a.wav")}],
+                }],
+            )
+            job_dir = root / "tmp_run" / "teacher_job"
+            samp_args = prepare_t88.parse_args(argv = [
+                "sample-teacher",
+                "--prompts", str(prompts_path),
+                "--out-dir", str(root / "cands"),
+                "--model-dir", str(root / "mllm"),
+                "--export-dir", str(root / "tmp_run" / "export"),
+                "--job-dir", str(job_dir),
+                "--vllm-python", str(vllm_py),
+                "--no-gpu-lock",
+                "--candidates-per-prompt", "1",
+                "--temperature", "1.0",
+                "--top-p", "0.95",
+                "--top-k", "20",
+                "--presence-penalty", "0.0",
+                "--max-tokens", "64",
+            ])
+            samp_args.gpu_lock = None
+            fake_samp_prompter = SimpleNamespace(
+                processor = SimpleNamespace(),
+                tokenizer = SimpleNamespace(
+                    convert_tokens_to_ids = lambda token: 248046 if token == "<|im_end|>" else 248044,
+                    decode = lambda token_ids, skip_special_tokens = True: "hi",
+                ),
+                ids = lambda text: [1, 2, 3],
+            )
+            with (
+                mock.patch.object(mm_local, "Prompter", return_value = fake_samp_prompter),
+                mock.patch.object(prepare_t88, "render_messages", return_value = "rendered"),
+                mock.patch.object(prepare_t88, "build_seed_prefixes", return_value = {}),
+                mock.patch.object(mm_vllm, "prepare_export", return_value = root / "tmp_run" / "export"),
+                mock.patch.object(
+                    mm_vllm,
+                    "run_mm_job",
+                    return_value = ({0: {"index": 0, "token_ids": [10, 248046], "finish_reason": "stop"}}, {"mode": "native"}),
+                ) as mocked_job,
+            ):
+                prepare_t88.run_sample_teacher(args = samp_args)
+            self.assertEqual(mocked_job.call_args.kwargs["vllm_python"], vllm_py)
+            self.assertEqual(mocked_job.call_args.kwargs["home"], job_dir.parent / "vllm-home")
+
+    def test_run_t88_dry_run_colab_native_vllm_forwarding(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vllm_py = "/content/work/envs/mllm-vllm/bin/python"
+            ifeval_py = "/content/work/envs/mllm-train/bin/python"
+            args = run_t88.parse_args(argv = [
+                "--run-name", "sft88-audio-ce-1s",
+                "--model-dir", str(root / "qwen3.5-2b-mllm"),
+                "--init-checkpoint", str(root / "init_ckpt"),
+                "--reuse-t84-rounds", str(root / "t84_rounds"),
+                "--work-dir", str(root / "work_t88"),
+                "--output-dir", str(root / "runs" / "v2b-2b-cpt77-sft88-audio-ce-1s"),
+                "--vllm-python", vllm_py,
+                "--py-ifeval", ifeval_py,
+                "--no-offload-optimizer",
+                "--fleurs-batch-size", "32",
+                "--prep-root", str(root / "eval" / "prep"),
+                "--fleurs-dir", str(root / "eval" / "fleurs"),
+                "--candidates-per-prompt", "2",
+                "--temperature", "1.0",
+                "--top-p", "0.95",
+                "--top-k", "20",
+                "--presence-penalty", "1.5",
+                "--max-tokens", "81920",
+                "--lr", "5e-6",
+                "--language-model-lr", "1e-6",
+                "--warmup-steps", "20",
+                "--max-steps", "300",
+                "--batch-size", "4",
+                "--save-every", "100",
+                "--audio-timestamp-interval", "1.0",
+                "--eval-optional", "mmau",
+                "--dry-run",
+            ])
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(new_target = buf):
+                plan = run_t88.run_pipeline(args = args)
+
+            # 1. sample-teacher 收到 --vllm-python 且可被 prepare_t88.parse_args 完整解析
+            sample_cmd = plan["stages"]["2_sample_teacher"]
+            self.assertIn("--vllm-python", sample_cmd)
+            self.assertEqual(sample_cmd[sample_cmd.index("--vllm-python") + 1], vllm_py)
+            parsed_sample = prepare_t88.parse_args(argv = sample_cmd[3:])
+            self.assertEqual(parsed_sample.vllm_python, Path(vllm_py))
+
+            # 2. --no-offload-optimizer 使 train_cmd 不再包含 --offload-optimizer
+            train_cmd = plan["stages"]["4_train_ce"]
+            self.assertNotIn("--offload-optimizer", train_cmd)
+            self.assertFalse(plan["parameters"]["train"]["offload_optimizer"])
+
+            # 3. mm_local 评测命令全部透传 --vllm-python 与 --py-ifeval 且可被 mm_local.parse_args 完整解析
+            for bench_key in ("makesense_ts", "speech_ifeval", "mmau"):
+                cmd = plan["stages"]["5_eval_commands"][bench_key]
+                self.assertIn("--vllm-python", cmd)
+                self.assertEqual(cmd[cmd.index("--vllm-python") + 1], vllm_py)
+                self.assertIn("--py-ifeval", cmd)
+                self.assertEqual(cmd[cmd.index("--py-ifeval") + 1], ifeval_py)
+                parsed_eval = mm_local.parse_args(argv = cmd[3:])
+                self.assertEqual(parsed_eval.vllm_python, Path(vllm_py))
+                self.assertEqual(parsed_eval.py_ifeval, Path(ifeval_py))
+
+            # 4. fleurs_18 透传 --batch-size 32 且可被 run_eval.parse_args 完整解析
+            fleurs_cmd = plan["stages"]["5_eval_commands"]["fleurs_18"]
+            self.assertIn("--batch-size", fleurs_cmd)
+            self.assertEqual(fleurs_cmd[fleurs_cmd.index("--batch-size") + 1], "32")
+            parsed_fleurs = run_eval.parse_args(argv = fleurs_cmd[3:])
+            self.assertEqual(parsed_fleurs.batch_size, 32)
+            self.assertEqual(parsed_fleurs.engine, "hf")
 
 
 if __name__ == "__main__":
