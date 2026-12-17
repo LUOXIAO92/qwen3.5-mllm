@@ -6,8 +6,10 @@
     5A think、5B think），严格剔除 text/image/video/av；
   - 支持 --add-5a-nothink 为对齐好的 5A 纯音频额外构造非思考逐字复述题；
   - 支持 --cpt-manifest 与 --cpt-count 从 v2b 抽取零重合纯音频构造 prompt_format = "cpt" 续写锚点样本；
-  - 支持 --teacher-prompt-style clean_v2|v2（默认 clean_v2：保留 V2「你听到的内容：」自然听者抬头，清理教师
-    系统提示中容易诱发元提示回声的措辞，取消括号提示锚点，并始终通过 validate_teacher_content 确认教师零音频）。
+  - 支持 --teacher-prompt-style clean_v3|clean_v2|v2（默认 clean_v3：保留 V2「你听到的内容：」自然听者抬头，
+    彻底移除 5A/5B 教师系统提示中的多语种格式禁令枚举与 5B 隐藏边界 `{t_a}..{t_b}`，并支持 --exclude-sample-ids
+    剔除脏样本与 --extra-audio-manifest 注入重造干净纯音频题；同时向后兼容 clean_v2 与 v2，并始终通过
+    validate_teacher_content 确认教师零音频）。
 - sample-teacher（GPU 锁保护，支持纯 CPU --dry-run）：
   - 用原始 Qwen3.5-2B 经 vLLM（复用 vllm_generate 防循环检测）对非 cpt 题采样 K 份独立候选，写出
     teacher_candidates.jsonl（含精确 gen_ids、raw_text、finish_reason、loop_kind 与显式采样元数据）。
@@ -42,7 +44,7 @@ from pipeline.replay.degeneration import loop_onset
 from pipeline.tokenizer_fix import check_tokenizer
 from pipeline.train.data import END_TOKENS, target_text
 
-TEACHER_PROMPT_STYLES_T88 = ("clean_v2", "v2")
+TEACHER_PROMPT_STYLES_T88 = ("clean_v3", "clean_v2", "v2")
 DEFAULT_GPU_LOCK = Path("/home/luoxiao/workspace/qwen3.5-asr-work/gpu.lock")
 
 _CLEAN_V2_USER_HEADERS = {
@@ -193,6 +195,47 @@ _CLEAN_V2_SYS_POOL2_V2B = {
     "en": "Answer the question directly and naturally based on what you just heard.",
 }
 
+# clean_v3 系统提示：极简自然听者口吻，不含任何格式禁令枚举（编号/时间戳/前置き/0.1秒/不重叠/不带说明等），
+# 5B 亦彻底移除泄露的 {t_a}..{t_b} 边界；格式与覆盖完全交给 leak_filter 与外部验证器把关。
+_CLEAN_V3_SYS_5A_THINK = {
+    "zh": "先从 1. [0.0, 起按听到的顺序梳理一遍内容，再直接复述被问到时段的原话。",
+    "en": "First go through what you heard in order starting from 1. [0.0, , then directly repeat the exact spoken words from the asked time span.",
+    "ja": "まず 1. [0.0, から聞こえた順に内容をたどり、そのあと尋ねられた時間帯の言葉をそのまま述べてください。",
+    "ko": "먼저 1. [0.0, 부터 들린 순서대로 내용을 짚어 본 뒤, 질문한 시간대의 말을 그대로 답하세요.",
+    "de": "Gehe das Gehörte zuerst ab 1. [0.0, der Reihe nach durch und gib dann direkt den genauen Wortlaut des gefragten Zeitraums wieder.",
+    "fr": "Parcours d'abord ce que tu as entendu dans l'ordre à partir de 1. [0.0, , puis répète directement les paroles exactes du passage demandé.",
+    "ru": "Сначала пройдитесь по услышанному по порядку начиная с 1. [0.0, , а затем прямо повторите точные слова из указанного отрезка.",
+    "pt": "Primeiro acompanhe em ordem o que você ouviu a partir de 1. [0.0, e depois repita diretamente as palavras exatas do trecho pedido.",
+    "es": "Primero recorre en orden lo que escuchaste desde 1. [0.0, y después repite directamente las palabras exactas del tramo pedido.",
+    "it": "Segui prima in ordine ciò che hai sentito a partire da 1. [0.0, , poi ripeti direttamente le parole esatte del tratto richiesto.",
+}
+
+_CLEAN_V3_SYS_5A_NOTHINK = {
+    "zh": "请直接复述被问到时段内听到的原话。",
+    "en": "Directly repeat only the exact spoken words heard in the asked time span.",
+    "ja": "尋ねられた時間帯に聞こえた言葉を、そのまま直接述べてください。",
+    "ko": "질문한 시간대에 들린 말을 그대로 바로 답하세요.",
+    "de": "Gib direkt nur den genauen Wortlaut aus dem gefragten Zeitraum wieder.",
+    "fr": "Répète directement les paroles exactes entendues dans le passage demandé.",
+    "ru": "Прямо повторите точные слова, прозвучавшие в указанном отрезке.",
+    "pt": "Repita diretamente as palavras exatas ouvidas no trecho pedido.",
+    "es": "Repite directamente las palabras exactas escuchadas en el tramo pedido.",
+    "it": "Ripeti direttamente le parole esatte sentite nel tratto richiesto.",
+}
+
+_CLEAN_V3_SYS_5B_THINK = {
+    "zh": "先从 1. [0.0, 起按听到的顺序梳理各句大意，再自然概括被问到时段的主要内容。",
+    "en": "First go through the gist of each sentence you heard in order starting from 1. [0.0, , then naturally summarize the main content of the asked time span.",
+    "ja": "まず 1. [0.0, から聞こえた各文の要点を順にたどり、そのあと尋ねられた時間帯の主な内容を自然に要約してください。",
+    "ko": "먼저 1. [0.0, 부터 들린 각 문장의 요점을 순서대로 짚어 본 뒤, 질문한 시간대의 핵심 내용을 자연스럽게 요약하세요.",
+    "de": "Gehe zuerst die Kerngedanken der gehörten Sätze ab 1. [0.0, der Reihe nach durch und fasse dann den Hauptinhalt des gefragten Zeitraums natürlich zusammen.",
+    "fr": "Parcours d'abord l'idée principale de chaque phrase entendue dans l'ordre à partir de 1. [0.0, , puis résume naturellement l'essentiel du passage demandé.",
+    "ru": "Сначала пройдитесь по сути услышанных предложений по порядку начиная с 1. [0.0, , а затем естественно перескажите основное содержание указанного отрезка.",
+    "pt": "Primeiro acompanhe em ordem a ideia de cada frase ouvida a partir de 1. [0.0, e depois resuma naturalmente o conteúdo principal do trecho pedido.",
+    "es": "Primero recorre en orden la idea de cada oración escuchada desde 1. [0.0, y después resume de forma natural el contenido principal del tramo pedido.",
+    "it": "Segui prima in ordine il senso di ogni frase sentita a partire da 1. [0.0, , poi riassumi in modo naturale il contenuto principale del tratto richiesto.",
+}
+
 _GIBBERISH_REPEAT_CHAR_RE = re.compile(pattern = r"(.)\1{15,}")
 _HAS_WORD_CHAR_RE = re.compile(pattern = r"[0-9A-Za-z\u00c0-\u024f\u0400-\u04ff\u0600-\u06ff\u0e00-\u0e7f\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
 
@@ -224,10 +267,10 @@ def _normalize_student_audio_content(row: dict) -> list[dict]:
 
 def build_t88_teacher_prompt(
     row: dict,
-    teacher_prompt_style: str = "clean_v2",
+    teacher_prompt_style: str = "clean_v3",
     thinking: bool | None = None,
 ) -> tuple[str | None, list[dict]]:
-    """根据任务类型与提示风格（clean_v2 / v2）构造无音频特权教师系统提示与消息内容。"""
+    """根据任务类型与提示风格（clean_v3 / clean_v2 / v2）构造无音频特权教师系统提示与消息内容。"""
     if teacher_prompt_style not in TEACHER_PROMPT_STYLES_T88:
         raise ValueError(f"未知的 teacher_prompt_style：{teacher_prompt_style}，可选 {TEACHER_PROMPT_STYLES_T88}")
 
@@ -242,7 +285,11 @@ def build_t88_teacher_prompt(
         table_text = str(row.get("causal_table_text") or "").strip()
         question = str(row.get("question") or "").strip()
         if not is_thinking:
-            sys_prompt = _CLEAN_V2_SYS_5A_NOTHINK[lang_key]
+            sys_prompt = (
+                _CLEAN_V3_SYS_5A_NOTHINK[lang_key]
+                if teacher_prompt_style == "clean_v3"
+                else _CLEAN_V2_SYS_5A_NOTHINK[lang_key]
+            )
             user_text = f"{header}\n{table_text}\n\n{question}" if table_text else question
             content = [{"type": "text", "text": user_text}]
             validate_teacher_content(content = content)
@@ -267,7 +314,11 @@ def build_t88_teacher_prompt(
             validate_teacher_content(content = content)
             return sys_prompt, content
 
-        sys_prompt = _CLEAN_V2_SYS_5A_THINK[lang_key]
+        sys_prompt = (
+            _CLEAN_V3_SYS_5A_THINK[lang_key]
+            if teacher_prompt_style == "clean_v3"
+            else _CLEAN_V2_SYS_5A_THINK[lang_key]
+        )
         user_text = f"{header}\n{table_text}\n\n{question}" if table_text else question
         content = [{"type": "text", "text": user_text}]
         validate_teacher_content(content = content)
@@ -298,7 +349,10 @@ def build_t88_teacher_prompt(
             validate_teacher_content(content = content)
             return sys_prompt, content
 
-        sys_prompt = _CLEAN_V2_SYS_5B_THINK[lang_key].format(t_a = t_a, t_b = t_b)
+        if teacher_prompt_style == "clean_v3":
+            sys_prompt = _CLEAN_V3_SYS_5B_THINK[lang_key]
+        else:
+            sys_prompt = _CLEAN_V2_SYS_5B_THINK[lang_key].format(t_a = t_a, t_b = t_b)
         user_text = f"{header}\n{table_text}\n\n{question}" if table_text else question
         content = [{"type": "text", "text": user_text}]
         validate_teacher_content(content = content)
@@ -309,7 +363,7 @@ def build_t88_teacher_prompt(
     question = str(row.get("question") or row.get("user_text") or "").strip()
     if pool == 2 and source_kind == "v2b_real":
         transcript = _extract_source_transcript(row = row)
-        if teacher_prompt_style == "clean_v2":
+        if teacher_prompt_style in ("clean_v3", "clean_v2"):
             sys_prompt = _CLEAN_V2_SYS_POOL2_V2B["zh"] if lang == "zh" else _CLEAN_V2_SYS_POOL2_V2B["en"]
             user_text = f"{header}\n{transcript}\n\n{question}"
             content = [{"type": "text", "text": user_text}]
@@ -321,7 +375,115 @@ def build_t88_teacher_prompt(
 
     existing_content = row.get("teacher_content") or [{"type": "text", "text": question}]
     validate_teacher_content(content = existing_content)
+    if teacher_prompt_style == "clean_v3" and source_kind in ("tts_free_chat", "tts_stem_oral"):
+        return None, [dict(p) for p in existing_content]
     return row.get("teacher_system"), [dict(p) for p in existing_content]
+
+
+def _load_exclude_sample_ids(path: Path | None) -> set[str]:
+    """从文本文件（每行一个 sample_id 或 JSONL）或 JSON 文件加载待剔除的脏 sample_id 集合。"""
+    if path is None:
+        return set()
+    file_path = Path(path)
+    if not file_path.is_file():
+        raise FileNotFoundError(f"exclude_sample_ids 文件不存在：{file_path}")
+    raw = file_path.read_text(encoding = "utf-8").strip()
+    if not raw:
+        return set()
+
+    ids: set[str] = set()
+    if raw[0] in ("[", "{"):
+        try:
+            parsed = json.loads(s = raw)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, list):
+            for entry in parsed:
+                if isinstance(entry, dict):
+                    val = str(entry.get("sample_id") or "").strip()
+                else:
+                    val = str(entry or "").strip()
+                if val:
+                    ids.add(val)
+            return ids
+        if isinstance(parsed, dict):
+            for key in ("exclude_sample_ids", "excluded_sample_ids", "sample_ids", "ids"):
+                seq = parsed.get(key)
+                if isinstance(seq, list):
+                    for entry in seq:
+                        val = str(entry.get("sample_id") if isinstance(entry, dict) else (entry or "")).strip()
+                        if val:
+                            ids.add(val)
+                    return ids
+            if parsed.get("sample_id"):
+                ids.add(str(parsed["sample_id"]).strip())
+                return ids
+            raise ValueError(f"无法从 JSON 对象 {file_path} 解析 sample_id 列表。")
+
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("{"):
+            obj = json.loads(s = stripped)
+            val = str(obj.get("sample_id") or "").strip()
+            if val:
+                ids.add(val)
+        else:
+            ids.add(stripped.split()[0])
+    return ids
+
+
+def _prepare_extra_audio_row(row: dict, manifest_dir: Path) -> tuple[dict, list[dict]]:
+    """校验并规范化 --extra-audio-manifest 中的单条纯音频题（纯音频模态校验 + 音频存在性校验）。"""
+    sid = str(row.get("sample_id") or "").strip()
+    if not sid:
+        raise ValueError("extra_audio_manifest 中存在缺少 sample_id 的条目。")
+
+    raw_modality = str(row.get("modality") or "audio").strip()
+    if raw_modality != "audio":
+        raise ValueError(f"{sid} 的 modality 不是 audio：{raw_modality}")
+
+    copied = dict(row)
+    source_kind = str(copied.get("source_kind") or "")
+    if copied.get("pool") is None and source_kind in ("tts_free_chat", "tts_stem_oral", "v2b_real"):
+        copied["pool"] = 2
+
+    if not copied.get("student_content"):
+        raw_audio = str(copied.get("audio_path") or "").strip()
+        if not raw_audio:
+            raise ValueError(f"{sid} 缺少 student_content 与 audio_path。")
+        audio_part: dict = {"type": "audio", "path": raw_audio}
+        if copied.get("duration_s") is not None:
+            audio_part["duration"] = float(copied["duration_s"])
+        student_parts: list[dict] = [audio_part]
+        question = str(copied.get("question") or "").strip()
+        if question and source_kind not in ("tts_free_chat", "tts_stem_oral"):
+            student_parts.append({"type": "text", "text": question})
+        copied["student_content"] = student_parts
+
+    student_content = _normalize_student_audio_content(row = copied)
+    checked_content: list[dict] = []
+    for part in student_content:
+        part_copy = dict(part)
+        if part_copy.get("type") == "audio":
+            raw_path = str(part_copy.get("path") or "").strip()
+            if not raw_path:
+                raise FileNotFoundError(f"{sid} 的额外纯音频路径为空。")
+            cand = Path(raw_path)
+            if not cand.is_absolute():
+                rel_to_manifest = manifest_dir / cand
+                if rel_to_manifest.is_file():
+                    cand = rel_to_manifest.resolve()
+                else:
+                    cand = cand.resolve()
+            if not cand.is_file():
+                raise FileNotFoundError(f"{sid} 的额外纯音频文件不存在：{cand}")
+            part_copy["path"] = str(cand)
+        checked_content.append(part_copy)
+
+    copied["modality"] = "audio"
+    return copied, checked_content
 
 
 def _load_t84_round_rows(source: Path, rounds_filter: set[int] | None = None) -> list[dict]:
@@ -515,10 +677,12 @@ def _load_cpt_audio_rows(
 def prepare_prompts(
     reuse_t84_rounds: Path,
     out_dir: Path,
-    teacher_prompt_style: str = "clean_v2",
+    teacher_prompt_style: str = "clean_v3",
     add_5a_nothink: bool = False,
     seed_5ab_think: bool = True,
     rounds_filter: set[int] | None = None,
+    exclude_sample_ids: Path | None = None,
+    extra_audio_manifest: Path | None = None,
     cpt_manifest: Path | None = None,
     cpt_count: int = 0,
     cpt_target: str = "original",
@@ -527,30 +691,31 @@ def prepare_prompts(
     model_dir: Path = Path("qwen3.5-2b-mllm"),
     seed: int = selfplay.SEED,
 ) -> dict:
-    """从 T84 轮次清单抽取纯音频题池并可选补加 5A nothink 与 v2b cpt 续写样本，写出 prompts.jsonl。"""
+    """从 T84 轮次清单抽取纯音频题池，可选剔除脏样本、注入额外纯音频题、补加 5A nothink 与 v2b cpt 续写样本。"""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents = True, exist_ok = True)
     raw_rows = _load_t84_round_rows(source = reuse_t84_rounds, rounds_filter = rounds_filter)
+    excluded_sids = _load_exclude_sample_ids(path = exclude_sample_ids)
 
     prompts: list[dict] = []
     skipped_non_audio = Counter()
+    skipped_excluded_sids: list[str] = []
     used_v2b_ids: set[str] = set()
     seen_sids: set[str] = set()
 
-    for row in raw_rows:
-        modality = str(row.get("modality") or "")
-        if modality != "audio":
-            skipped_non_audio[modality or "missing"] += 1
-            continue
-        student_content = _normalize_student_audio_content(row = row)
+    def _append_chat_row(row: dict, student_content: list[dict], check_exclude: bool) -> int:
         sid = str(row["sample_id"])
-        if sid in seen_sids:
-            continue
-        seen_sids.add(sid)
-
         for key in ("v2b_sample_id", "source_sample_id"):
             if row.get(key):
                 used_v2b_ids.add(str(row[key]))
+
+        base_sid = sid[:-len("__nothink")] if sid.endswith("__nothink") else sid
+        if check_exclude and (sid in excluded_sids or base_sid in excluded_sids):
+            skipped_excluded_sids.append(sid)
+            return 0
+        if sid in seen_sids:
+            return 0
+        seen_sids.add(sid)
 
         task_group = row.get("task_group")
         thinking = bool(row.get("thinking", False))
@@ -577,10 +742,13 @@ def prepare_prompts(
             "seed_think_prefix": seed_prefix,
         }
         prompts.append(item)
+        added = 1
 
         if add_5a_nothink and task_group == "5A" and thinking:
             nt_sid = f"{sid}__nothink"
-            if nt_sid not in seen_sids:
+            if check_exclude and (nt_sid in excluded_sids or sid in excluded_sids):
+                skipped_excluded_sids.append(nt_sid)
+            elif nt_sid not in seen_sids:
                 seen_sids.add(nt_sid)
                 nt_sys, nt_content = build_t88_teacher_prompt(
                     row = row,
@@ -603,6 +771,33 @@ def prepare_prompts(
                     "source_transcript": source_transcript,
                     "seed_think_prefix": False,
                 })
+                added += 1
+        return added
+
+    for row in raw_rows:
+        modality = str(row.get("modality") or "")
+        if modality != "audio":
+            skipped_non_audio[modality or "missing"] += 1
+            continue
+        student_content = _normalize_student_audio_content(row = row)
+        _append_chat_row(row = row, student_content = student_content, check_exclude = True)
+
+    extra_audio_added = 0
+    if extra_audio_manifest is not None:
+        extra_path = Path(extra_audio_manifest)
+        if not extra_path.is_file():
+            raise FileNotFoundError(f"extra_audio_manifest 文件不存在：{extra_path}")
+        extra_rows = read_jsonl(path = extra_path)
+        for raw_extra in extra_rows:
+            norm_extra, extra_student_content = _prepare_extra_audio_row(
+                row = raw_extra,
+                manifest_dir = extra_path.parent,
+            )
+            extra_audio_added += _append_chat_row(
+                row = norm_extra,
+                student_content = extra_student_content,
+                check_exclude = False,
+            )
 
     cpt_rows: list[dict] = []
     if cpt_manifest is not None and cpt_count > 0:
@@ -633,6 +828,10 @@ def prepare_prompts(
         "teacher_prompt_style": teacher_prompt_style,
         "add_5a_nothink": bool(add_5a_nothink),
         "seed_5ab_think": bool(seed_5ab_think),
+        "exclude_sample_ids": str(exclude_sample_ids) if exclude_sample_ids is not None else None,
+        "excluded_sample_count": len(skipped_excluded_sids),
+        "extra_audio_manifest": str(extra_audio_manifest) if extra_audio_manifest is not None else None,
+        "extra_audio_prompts": extra_audio_added,
         "total_prompts": len(prompts),
         "chat_prompts": sum(1 for p in prompts if p.get("prompt_format") == "chat"),
         "cpt_prompts": len(cpt_rows),
@@ -919,6 +1118,7 @@ _GATE1_STRUCTURE_REASONS = frozenset({
     "layer1:think_tag_in_nothink",
     "layer1:empty_think",
     "layer1:empty_answer",
+    "layer1:think_soft_repetition",
 })
 
 
@@ -1267,7 +1467,7 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
         type = Path,
         help = "输出目录（写 prompts.jsonl 与 prompts_summary.json）",
     )
-    p_prep.add_argument("--teacher-prompt-style", choices = TEACHER_PROMPT_STYLES_T88, default = "clean_v2")
+    p_prep.add_argument("--teacher-prompt-style", choices = TEACHER_PROMPT_STYLES_T88, default = "clean_v3")
     p_prep.add_argument("--add-5a-nothink", action = "store_true", help = "为对齐好的 5A 纯音频额外生成非思考逐字复述题")
     p_prep.add_argument(
         "--seed-5ab-think",
@@ -1276,6 +1476,18 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
         help = "对 5A/5B think 保留 1. [0.0, 首行种子",
     )
     p_prep.add_argument("--rounds", default = None, help = "可选逗号分隔轮次编号（如 1,2,3），默认全部轮次")
+    p_prep.add_argument(
+        "--exclude-sample-ids",
+        default = None,
+        type = Path,
+        help = "可选脏 sample_id 列表（文本或 JSON），自动跳过对应题并联动跳过 5A__nothink",
+    )
+    p_prep.add_argument(
+        "--extra-audio-manifest",
+        default = None,
+        type = Path,
+        help = "可选额外纯音频 JSONL 清单（如重造干净 tts_free_chat/tts_stem_oral/v2b_real，严格校验纯音频与文件存在）",
+    )
     p_prep.add_argument(
         "--cpt-manifest",
         default = None,
@@ -1410,6 +1622,8 @@ def main(argv: list | None = None) -> int:
             add_5a_nothink = bool(args.add_5a_nothink),
             seed_5ab_think = bool(args.seed_5ab_think),
             rounds_filter = rounds_filter,
+            exclude_sample_ids = args.exclude_sample_ids,
+            extra_audio_manifest = args.extra_audio_manifest,
             cpt_manifest = args.cpt_manifest,
             cpt_count = int(args.cpt_count),
             cpt_target = args.cpt_target,

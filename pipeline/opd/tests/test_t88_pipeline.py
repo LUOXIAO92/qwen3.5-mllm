@@ -374,6 +374,420 @@ class LeakFilterTest(unittest.TestCase):
                 false_positives.append((lang, res["reasons"], tx[:80]))
         self.assertEqual(false_positives, [], msg = f"真实原话出现误伤：{false_positives[:5]}")
 
+    def test_v2_multilingual_format_prohibitions_and_source_echoes(self):
+        # 1. 多语种隐藏格式禁令回声（think 与 answer 均拦截，受 reject_meta_in_think 语义控制）
+        meta_samples = [
+            ("it", "senza numerazione, orari, premesse né spiegazioni"),
+            ("it", "senza numeri o orari"),
+            ("fr", "Pas de numérotation, pas d'horaire, juste le texte."),
+            ("fr", "sans numérotation ni horodatage"),
+            ("fr", "Rappel : Repère le passage demandé."),
+            ("es", "sin números ni marcadores temporales"),
+            ("pt", "sem numeração, horários ou extras"),
+            ("ru", "без нумерованного списка и квадратных скобок"),
+            ("ja", "元の指示にある 0.1 秒刻み・重複なし・昇順"),
+            ("ja", "番号・時刻・前置き・補足は付けない"),
+            ("ja", "尋ねられた箇所を特定してください"),
+            ("ko", "문장들을 1~k 까지 정리하고 완전한 문장 범위를 확인"),
+            ("zh", "我将按每 0.1 秒的时间分段整理要点"),
+            ("en", "identify the full sentences spanning 176.3s to 212.5s"),
+            ("en", "check the complete sentence range first"),
+        ]
+        for lang, phrase in meta_samples:
+            raw_think = f"1. [0.0, 2.0): hello\n{phrase}\n</think>\n\nhello"
+            res = leak_filter.check_response(
+                raw_text = raw_think,
+                thinking = True,
+                source_transcript = "hello",
+                task_group = "5A",
+                lang = lang,
+                reject_meta_in_think = True,
+            )
+            self.assertFalse(res["passed"], msg = f"未拦截多语种格式禁令回声：{lang} | {phrase}")
+            self.assertIn("layer2:think_tier_b_meta", res["reasons"])
+
+        # 2. 多语种原始列表 / 提供文本 / 行号 / 全部 10 语种用户抬头回声（think 与 answer 均拦截）
+        source_samples = [
+            ("it", "come apparvero nella lista originale"),
+            ("it", "Non ci sono interruzioni nel testo fornito."),
+            ("it", "cosa ha specificato la data di origine del prompt"),
+            ("it", "Tra i punti di tempo forniti ci sono parole."),
+            ("es", "Verificando texto original de segmentos 2-5."),
+            ("fr", "sans accents spéciaux hors les mots donnés"),
+            ("ru", "Содержащийся текст о том, что коробка простаивает."),
+            ("ru", "Предложения с метками времени:"),
+            ("ja", "区間ごとのテキストを並べる必要がある"),
+            ("ja", "問題文のリストでは次のようにある"),
+            ("ja", "あなた听到的内容が提供されている"),
+            ("ja", "原文の区間を確認してそのまま答える"),
+            ("pt", "das linhas que têm tempo entre 8.5 e 11.8"),
+            ("pt", "A linha 12 começa em 10.1 segundos."),
+            ("en", "Actually looking at the format provided, each line has a range."),
+        ]
+        for lang, phrase in source_samples:
+            raw = f"1. [0.0, 2.0): sample\n{phrase}\n</think>\n\nsample"
+            res = leak_filter.check_response(
+                raw_text = raw,
+                thinking = True,
+                source_transcript = "sample",
+                task_group = "5A",
+                lang = lang,
+                reject_meta_in_think = False,
+            )
+            self.assertFalse(res["passed"], msg = f"未拦截来源/行号回声：{lang} | {phrase}")
+
+        # 全部 10 语种 _CLEAN_V2_USER_HEADERS 出现在 answer 或 think 中一律拦截
+        for lang_key, header in prepare_t88._CLEAN_V2_USER_HEADERS.items():
+            ans_res = leak_filter.check_response(
+                raw_text = f"{header} hello world",
+                thinking = False,
+                source_transcript = "hello world",
+                task_group = "5A",
+                lang = lang_key,
+            )
+            self.assertFalse(ans_res["passed"], msg = f"未拦截 answer 中的用户抬头：{lang_key} | {header}")
+            self.assertIn("layer2:answer_tier_b_source", ans_res["reasons"])
+
+        # 原话豁免：若音频真实原话就是 "Linha 9 chega agora"，answer 与时间线引文行不误伤
+        pt_exempt = leak_filter.check_response(
+            raw_text = "1. [0.0, 2.0): Linha 9 chega agora\n</think>\n\nLinha 9 chega agora",
+            thinking = True,
+            source_transcript = "Linha 9 chega agora",
+            task_group = "5A",
+            lang = "pt",
+        )
+        self.assertTrue(pt_exempt["passed"], msg = pt_exempt["reasons"])
+
+    def test_v2_typing_ocr_prompt_refusal_rules_and_exemption(self):
+        # 1. 打字 / OCR / 拼写 / prompt 文本视角穿帮与拒答人设崩塌
+        bad_cases = [
+            (True, "en", "Let's re-read carefully to check for a typo.\n</think>\n\nHere is the answer."),
+            (True, "en", "Wait, re-reading the prompt shows a spelling issue.\n</think>\n\nHere is the answer."),
+            (True, "zh", "这可能是 OCR 识别导致的打字错误。\n</think>\n\n您好，您原本想输入的可能是铅。"),
+            (True, "en", "There is a typo in the user prompt.\n</think>\n\nCould be a spelling similarity."),
+            (True, "en", "In the context of the prompt, the user typed this in bold text.\n</think>\n\nAnswer."),
+            (False, "zh", "您提供的句子不够完整，您可能想输入的是另一个词。"),
+            (False, "de", "Ich kann das Bild nicht ansehen, da ich als Textmodell keine visuelle Wahrnehmung habe."),
+            (False, "zh", "您好！不过，您目前并没有提供具体的“声音内容”或详细错误信息。"),
+            (False, "en", "As a text model, no audio was provided so I cannot hear the audio."),
+            (False, "zh", "我是一个文本模型，没有提供声音内容。"),
+        ]
+        for thinking, lang, raw in bad_cases:
+            res = leak_filter.check_response(
+                raw_text = raw,
+                thinking = thinking,
+                source_transcript = "normal audio speech",
+                task_group = "pool2",
+                lang = lang,
+            )
+            self.assertFalse(res["passed"], msg = f"未拦截打字/OCR/拒答穿帮：{raw[:60]}")
+
+        # 2. 原话豁免：若原话真的在讨论 OCR 与 typo，answer / 时间线引文行放行
+        ocr_src = "Modern OCR systems can still produce a typo on blurry scans."
+        ocr_ok = leak_filter.check_response(
+            raw_text = f"1. [0.0, 4.0): {ocr_src}\n</think>\n\n{ocr_src}",
+            thinking = True,
+            source_transcript = ocr_src,
+            task_group = "5A",
+            lang = "en",
+        )
+        self.assertTrue(ocr_ok["passed"], msg = ocr_ok["reasons"])
+        self.assertGreaterEqual(len(ocr_ok["exempted_hits"]), 2)
+
+        # 3. 不单独拉黑通用词 prompt（如正常思考 "Did I answer the prompt"）
+        benign_prompt = leak_filter.check_response(
+            raw_text = "Check: Did I answer the prompt thoroughly?\n</think>\n\nHere is the full explanation.",
+            thinking = True,
+            source_transcript = "Explain exchange rate strategies.",
+            task_group = "pool2",
+            lang = "en",
+        )
+        self.assertTrue(benign_prompt["passed"], msg = benign_prompt["reasons"])
+
+    def test_v2_answer_variant_intervals_bare_ts_inline_num_and_chunked_newlines(self):
+        # 1. 中文括弧时间段
+        zh_paren = leak_filter.check_response(
+            raw_text = "1. [0.0, 50.0): 介绍改革措施。\n</think>\n\n**1. 管理制度改革**（第 31.2-41.1 秒）说明了流程。",
+            thinking = True,
+            task_group = "5B",
+            lang = "zh",
+        )
+        self.assertFalse(zh_paren["passed"])
+        self.assertIn("layer1:answer_variant_interval", zh_paren["reasons"])
+
+        # 2. 韩语波浪时间段清单与带单位方括号时间段
+        ko_tilde = leak_filter.check_response(
+            raw_text = "1. [0.0, 120.0): 핵심 내용 정리.\n</think>\n\n**114.9 ~ 183.6 초 주요 내용 요약**\n핵심 설명입니다.",
+            thinking = True,
+            task_group = "5B",
+            lang = "ko",
+        )
+        self.assertFalse(ko_tilde["passed"])
+        self.assertIn("layer1:answer_variant_interval", ko_tilde["reasons"])
+
+        bracket_unit = leak_filter.check_response(
+            raw_text = "Summary covering [12.3 - 45.6 s] of the talk.",
+            thinking = False,
+            task_group = "5B",
+            lang = "en",
+        )
+        self.assertFalse(bracket_unit["passed"])
+        self.assertIn("layer1:answer_variant_interval", bracket_unit["reasons"])
+
+        # 3. 5A 回答中多处裸小数秒（不在原话中拦截，在原话中放行）
+        bare_ts = leak_filter.check_response(
+            raw_text = "6.4 когда речь идет о задолженности 8.1 перед Газпромом 10.9 тех средств",
+            thinking = False,
+            source_transcript = "когда речь идет о задолженности перед Газпромом тех средств",
+            task_group = "5A",
+            lang = "ru",
+        )
+        self.assertFalse(bare_ts["passed"])
+        self.assertIn("layer1:answer_bare_timestamps", bare_ts["reasons"])
+
+        real_dec_src = "The world record moved from 14.51 to 15.24 seconds."
+        real_dec_ok = leak_filter.check_response(
+            raw_text = real_dec_src,
+            thinking = False,
+            source_transcript = real_dec_src,
+            task_group = "5A",
+            lang = "en",
+        )
+        self.assertTrue(real_dec_ok["passed"], msg = real_dec_ok["reasons"])
+
+        # 4. 5A 回答逐词内联编号
+        inline_num = leak_filter.check_response(
+            raw_text = "1. Le 2. lemme 3. de 4. Gauss peut aussi être utilisé.",
+            thinking = False,
+            source_transcript = "Le lemme de Gauss peut aussi être utilisé.",
+            task_group = "5A",
+            lang = "fr",
+        )
+        self.assertFalse(inline_num["passed"])
+        self.assertIn("layer1:answer_inline_numbering", inline_num["reasons"])
+
+        # 5. 5A 回答异常逐块硬换行（原话无换行时拦截；原话自带换行时放行）
+        chunked_ja = "たるみ\nが\nでき\nて\nしまった場合とかです\nと\nこう\nいっ\nた"
+        chunked_res = leak_filter.check_response(
+            raw_text = f"1. [0.0, 5.0): たるみができてしまった場合とかですとこういった\n</think>\n\n{chunked_ja}",
+            thinking = True,
+            source_transcript = "たるみができてしまった場合とかですとこういった",
+            task_group = "5A",
+            lang = "ja",
+        )
+        self.assertFalse(chunked_res["passed"])
+        self.assertIn("layer1:answer_chunked_newlines", chunked_res["reasons"])
+
+        chunked_src_ok = leak_filter.check_response(
+            raw_text = chunked_ja,
+            thinking = False,
+            source_transcript = chunked_ja,
+            task_group = "5A",
+            lang = "ja",
+        )
+        self.assertTrue(chunked_src_ok["passed"], msg = chunked_src_ok["reasons"])
+
+    def test_v2_think_index_jump_cross_script_emoji_and_soft_repetition(self):
+        # 1. 5A/5B 思考区跳号引用外部清单
+        jump_zh = (
+            "1. [0.0, 10.8): 第一句。\n"
+            "2. [10.8, 25.0): 第二句。\n"
+            "3. [25.0, 27.2): 第三句。\n"
+            "4. [27.2, 33.0): 第四句。\n"
+            "5-6: 中间略过。\n"
+            "174.2-181.4 讨论对华对比（17）\n"
+            "181.4-192.6 外交回应（18）\n"
+            "196.6-216.0 发展目标（21）\n"
+            "</think>\n\n"
+            "这段主要讨论外交合作与共同发展。"
+        )
+        res_jump_zh = leak_filter.check_response(
+            raw_text = jump_zh,
+            thinking = True,
+            task_group = "5B",
+            lang = "zh",
+        )
+        self.assertFalse(res_jump_zh["passed"])
+        self.assertIn("layer1:think_external_index_jump", res_jump_zh["reasons"])
+
+        jump_ru = (
+            "1. [0.0, 4.7): Первая фраза.\n"
+            "2. [4.7, 8.3): Вторая фраза.\n"
+            "3. [8.3, 13.6): Третья фраза.\n"
+            "Получилось, что все предложения были от 1 до 30.\n"
+            "</think>\n\n"
+            "Краткий пересказ основной части разговора."
+        )
+        res_jump_ru = leak_filter.check_response(
+            raw_text = jump_ru,
+            thinking = True,
+            task_group = "5B",
+            lang = "ru",
+        )
+        self.assertFalse(res_jump_ru["passed"])
+        self.assertIn("layer1:think_external_index_jump", res_jump_ru["reasons"])
+
+        # 正常引用不超过 M 的编号或小数秒（如 "Предложения 60.0-120.0"）不误伤
+        no_jump_ok = leak_filter.check_response(
+            raw_text = (
+                "1. [0.0, 30.0): First part.\n"
+                "2. [30.0, 60.0): Second part.\n"
+                "3. [60.0, 90.0): Third part.\n"
+                "Sentences 60.0-90.0 cover item 3.\n"
+                "</think>\n\n"
+                "The speaker discusses the third part in detail."
+            ),
+            thinking = True,
+            task_group = "5B",
+            lang = "en",
+        )
+        self.assertTrue(no_jump_ok["passed"], msg = no_jump_ok["reasons"])
+
+        # 2. 跨语种乱码字符污染（vi/ko/th 夹带中文或西里尔）与 5A/5B emoji 污染
+        vi_han = leak_filter.check_response(
+            raw_text = "Quy định về hôn nhân và phân chia财产 cũng như khi có争议.",
+            thinking = False,
+            source_transcript = "Những bài luật quan trọng",
+            task_group = "pool2",
+            lang = "vi",
+        )
+        self.assertFalse(vi_han["passed"])
+        self.assertIn("layer1:cross_script_pollution", vi_han["reasons"])
+
+        th_cyr = leak_filter.check_response(
+            raw_text = "การท้าทาย стереอTYPE เป็นสิ่งสำคัญ",
+            thinking = False,
+            source_transcript = "ศิลปะมีความสำคัญอย่างไร",
+            task_group = "pool2",
+            lang = "th",
+        )
+        self.assertFalse(th_cyr["passed"])
+        self.assertIn("layer1:cross_script_pollution", th_cyr["reasons"])
+
+        # 韩语非括号汉字污染拦截，但括号内常规汉字注释放行
+        ko_bad = leak_filter.check_response(
+            raw_text = "1. [0.0, 5.0): X와 유사한组织으로 설명합니다.\n</think>\n\n핵심 요약입니다.",
+            thinking = True,
+            source_transcript = "애플 조직 설명",
+            task_group = "5B",
+            lang = "ko",
+        )
+        self.assertFalse(ko_bad["passed"])
+        self.assertIn("layer1:cross_script_pollution", ko_bad["reasons"])
+
+        ko_paren_ok = leak_filter.check_response(
+            raw_text = "대한민국(大韓民國)의 역사를 설명합니다.",
+            thinking = False,
+            source_transcript = "한국 역사에 대해 알려주세요",
+            task_group = "pool2",
+            lang = "ko",
+        )
+        self.assertTrue(ko_paren_ok["passed"], msg = ko_paren_ok["reasons"])
+
+        # 5B 中随机音乐 emoji 一律拦截（即使脏 ASR 原话含 🎵），但 5A 原话确实含 🎵 时放行
+        emoji_5b = leak_filter.check_response(
+            raw_text = "1. [0.0, 20.0): 电影采访片段 🎵 混杂音乐。\n</think>\n\n报道介绍了两部电影的票房走势。",
+            thinking = True,
+            source_transcript = "电影采访 🎵 混杂",
+            task_group = "5B",
+            lang = "zh",
+        )
+        self.assertFalse(emoji_5b["passed"])
+        self.assertIn("layer1:emoji_pollution", emoji_5b["reasons"])
+
+        emoji_5a_exempt = leak_filter.check_response(
+            raw_text = "1. [0.0, 3.0): 🎵 I want you to smile 🎵\n</think>\n\n🎵 I want you to smile 🎵",
+            thinking = True,
+            source_transcript = "🎵 I want you to smile 🎵",
+            task_group = "5A",
+            lang = "en",
+        )
+        self.assertTrue(emoji_5a_exempt["passed"], msg = emoji_5a_exempt["reasons"])
+
+        # 3. 思考区柔和车轱辘重复（> 2,500 字符且高比例重复句/行）与 Gate 1 归类
+        repeated_block = (
+            "In this segment the speaker explains that there are two main options for dealing with the shield: "
+            "either shoot through the glass window against armored targets or reduce durability by one percent. "
+            "After testing both methods repeatedly, the conclusion stays the same for the entire middle section.\n"
+        )
+        soft_loop_think = (
+            "1. [0.0, 10.0): Intro about testing game equipment.\n"
+            + repeated_block * 12
+        )
+        self.assertGreater(len(soft_loop_think), 2500)
+        res_soft = leak_filter.check_response(
+            raw_text = f"{soft_loop_think}</think>\n\nThe speaker outlines two main combat options.",
+            thinking = True,
+            task_group = "5B",
+            lang = "en",
+        )
+        self.assertFalse(res_soft["passed"])
+        self.assertIn("layer1:think_soft_repetition", res_soft["reasons"])
+
+        # prepare_t88.evaluate_candidate 将 think_soft_repetition 归类为 gate1
+        ev_soft = prepare_t88.evaluate_candidate(
+            prompt_row = {
+                "sample_id": "soft-rep-0",
+                "thinking": True,
+                "task_group": "5B",
+                "lang": "en",
+                "modality": "audio",
+                "source_transcript": "Intro about testing game equipment.",
+            },
+            candidate = {
+                "gen_ids": list(range(1, 40)),
+                "raw_text": f"{soft_loop_think}</think>\n\nThe speaker outlines two main combat options.",
+                "finish_reason": "stop",
+                "loop_kind": None,
+            },
+        )
+        self.assertFalse(ev_soft["passed"])
+        self.assertEqual(ev_soft["failed_gate"], "gate1")
+        self.assertEqual(ev_soft["reason"], "gate1:think_soft_repetition")
+
+        # 超过 2,500 字符但内容各不相同的正常长思考不应误伤
+        distinct_topics = [
+            "Solar panels convert sunlight directly into direct-current electricity through photovoltaic silicon cells.",
+            "Ocean currents transport thermal energy from equatorial regions toward higher polar latitudes steadily.",
+            "Ancient Roman aqueducts relied on gentle downward stone gradients to move mountain spring water into towns.",
+            "Fermentation allows yeast cells to metabolize sugars anaerobically into ethanol and carbon dioxide bubbles.",
+            "Migratory songbirds combine geomagnetic field reception with star compasses during nocturnal autumn flights.",
+            "Plate tectonics explains volcanic island arcs forming along oceanic subduction trenches across the Pacific.",
+            "Compiler optimization passes perform constant folding, dead-code elimination, and loop invariant hoisting.",
+            "Beekeepers inspect brood frames carefully in spring to monitor queen laying patterns and honey reserves.",
+            "Ceramic glazes vitrify inside high-temperature kilns, fusing silica and metal oxides into glossy waterproof coats.",
+            "Sound waves travel significantly faster in warm saltwater than in dry mountain air due to higher bulk modulus.",
+            "Botanists classify ferns among vascular plants that reproduce via microscopic spores rather than enclosed seeds.",
+            "Suspension bridges distribute roadway weight through vertical suspender cables anchored onto heavy steel towers.",
+            "Acoustic guitar tops vibrate flexibly when plucked strings transmit oscillations through the wooden saddle bridge.",
+            "Glacial striations carved into granite bedrock reveal the historical direction of Pleistocene ice sheet retreat.",
+            "Lithium-ion battery separators prevent internal short circuits while permitting rapid ionic transport across pores.",
+            "Monsoon circulation reverses seasonal wind directions as continental interiors heat faster than adjacent oceans.",
+            "Astronomers measure radial velocity wobbles in distant stars to infer the mass and orbital period of exoplanets.",
+            "Cryptographic hash functions map arbitrary byte streams to fixed-length digests resistant to second-preimage attacks.",
+            "Coral polyps secrete calcium carbonate skeletons that gradually accumulate into complex shallow-water reef habitats.",
+            "Hydraulic brakes multiply pedal force by transmitting incompressible fluid pressure evenly to each wheel caliper.",
+            "Archival paper conservation minimizes acid hydrolysis by controlling ambient humidity, light exposure, and buffering.",
+            "Neurotransmitters cross synaptic clefts rapidly and bind selectively to receptor channels on postsynaptic membranes.",
+            "Tidal power barrages capture potential energy created by gravitational interactions among Earth, Moon, and Sun.",
+            "Metallurgists quench heated carbon steel in oil or brine to form hard martensitic microstructures before tempering.",
+            "Seismographs record primary compressional waves ahead of slower secondary shear waves after crustal fault ruptures.",
+            "Urban forestry mitigates summer heat islands by shading asphalt pavements and cooling neighborhoods via transpiration.",
+            "Radio interferometers combine signals from widely separated dishes to synthesize angular resolution of huge apertures.",
+            "Enzyme catalysts accelerate biochemical reactions by stabilizing high-energy transition states inside active pockets.",
+            "Cartographers balance area preservation against angular distortion when projecting curved planetary surfaces onto maps.",
+            "Geothermal power stations tap pressurized underground steam reservoirs to spin turbine generators around the clock.",
+        ]
+        long_clean_think = "\n".join(distinct_topics)
+        self.assertGreater(len(long_clean_think), 2500)
+        res_clean_long = leak_filter.check_response(
+            raw_text = f"{long_clean_think}\n</think>\n\nHere is a concise summary of all distinct points.",
+            thinking = True,
+            task_group = "pool2",
+            lang = "en",
+        )
+        self.assertTrue(res_clean_long["passed"], msg = res_clean_long["reasons"])
+
 
 @unittest.skipUnless((MODEL_DIR / "config.json").exists(), "需要阶段 1 模型目录中的代码与配置")
 class CptAndZeroTeacherCETrainTest(unittest.TestCase):
@@ -888,6 +1302,301 @@ class PrepareAndRunT88Test(unittest.TestCase):
             forbidden_keys = {"teacher_top_ids", "teacher_top_logprobs", "teacher_lse", "teacher_ids", "teacher_lp", "teacher_content", "teacher_system"}
             for row in rollout_rows:
                 self.assertEqual(set(row.keys()) & forbidden_keys, set())
+
+    def test_clean_v3_prompts_no_prohibitions_and_no_5b_boundary_leak(self):
+        self.assertEqual(prepare_t88.TEACHER_PROMPT_STYLES_T88, ("clean_v3", "clean_v2", "v2"))
+        forbidden_tokens = (
+            "0.1", "0,1", "t0", "t1",
+            "numbering", "timestamps", "horaire", "horodatage",
+            "numerazione", "orari", "premesse", "前置き", "番号", "時刻", "重複",
+            "尋ねられた箇所を特定してください", "нумерованного", "квадратных",
+            "numeração", "numeración", "nummerierung", "번호", "不带", "不要",
+            "internal reasoning", "final response", "17.4", "48.6",
+        )
+
+        for lang in prepare_t88._CLEAN_V2_USER_HEADERS:
+            row_5a = {
+                "sample_id": f"s-5a-{lang}",
+                "pool": 5,
+                "task_group": "5A",
+                "lang": lang,
+                "thinking": True,
+                "question": "Repeat 1.0 to 3.0.",
+                "causal_table_text": "1. [0.0, 3.0): hello world",
+                "tx": 1.0,
+                "ty": 3.0,
+            }
+            sys_5a_th, content_5a_th = prepare_t88.build_t88_teacher_prompt(
+                row = row_5a,
+                teacher_prompt_style = "clean_v3",
+                thinking = True,
+            )
+            self.assertIsNotNone(sys_5a_th)
+            self.assertIn("1. [0.0, ", str(sys_5a_th))
+            self.assertEqual(content_5a_th[0]["type"], "text")
+            for bad_tok in forbidden_tokens:
+                self.assertNotIn(bad_tok, str(sys_5a_th).lower(), msg = f"clean_v3 5A|think({lang}) 含禁词 {bad_tok}")
+
+            sys_5a_nt, _ = prepare_t88.build_t88_teacher_prompt(
+                row = row_5a,
+                teacher_prompt_style = "clean_v3",
+                thinking = False,
+            )
+            self.assertIsNotNone(sys_5a_nt)
+            for bad_tok in forbidden_tokens:
+                self.assertNotIn(bad_tok, str(sys_5a_nt).lower(), msg = f"clean_v3 5A|nothink({lang}) 含禁词 {bad_tok}")
+
+            row_5b = {
+                "sample_id": f"s-5b-{lang}",
+                "pool": 5,
+                "task_group": "5B",
+                "lang": lang,
+                "thinking": True,
+                "question": "Summarize 20.0 to 45.0.",
+                "causal_table_text": "1. [0.0, 17.4): intro\n2. [17.4, 48.6): main body",
+                "t_a": 17.4,
+                "t_b": 48.6,
+            }
+            sys_5b_v3, _ = prepare_t88.build_t88_teacher_prompt(
+                row = row_5b,
+                teacher_prompt_style = "clean_v3",
+                thinking = True,
+            )
+            self.assertIsNotNone(sys_5b_v3)
+            self.assertIn("1. [0.0, ", str(sys_5b_v3))
+            # 5B clean_v3 彻底移除 t_a/t_b 隐含答案边界与格式禁令词
+            for bad_tok in forbidden_tokens:
+                self.assertNotIn(bad_tok, str(sys_5b_v3).lower(), msg = f"clean_v3 5B|think({lang}) 含禁词 {bad_tok}")
+
+            # 对比 clean_v2 仍向后兼容保留原模板
+            sys_5b_v2, _ = prepare_t88.build_t88_teacher_prompt(
+                row = row_5b,
+                teacher_prompt_style = "clean_v2",
+                thinking = True,
+            )
+            self.assertIn("17.4", str(sys_5b_v2))
+            self.assertIn("48.6", str(sys_5b_v2))
+
+        # Pool 2：v2b_real 保持极简自然听者口吻，tts_free_chat / tts_stem_oral 强制 system = None
+        for kind in ("tts_free_chat", "tts_stem_oral"):
+            tts_sys, tts_content = prepare_t88.build_t88_teacher_prompt(
+                row = {
+                    "sample_id": f"p2-{kind}",
+                    "pool": 2,
+                    "source_kind": kind,
+                    "lang": "en",
+                    "thinking": True,
+                    "question": "Explain how transformers work.",
+                    "teacher_system": "stale system should be ignored in clean_v3",
+                },
+                teacher_prompt_style = "clean_v3",
+                thinking = True,
+            )
+            self.assertIsNone(tts_sys)
+            self.assertEqual(tts_content, [{"type": "text", "text": "Explain how transformers work."}])
+
+        v2b_sys, v2b_content = prepare_t88.build_t88_teacher_prompt(
+            row = {
+                "sample_id": "p2-v2b",
+                "pool": 2,
+                "source_kind": "v2b_real",
+                "lang": "zh",
+                "thinking": False,
+                "transcript": "今天天气很好。",
+                "question": "录音里提到了什么天气？",
+            },
+            teacher_prompt_style = "clean_v3",
+            thinking = False,
+        )
+        self.assertEqual(v2b_sys, prepare_t88._CLEAN_V2_SYS_POOL2_V2B["zh"])
+        self.assertIn("你听到的内容：", v2b_content[0]["text"])
+
+    @unittest.skipUnless((MODEL_DIR / "tokenizer_config.json").exists(), "需要阶段 1 模型分词器配置")
+    def test_prepare_prompts_exclude_sample_ids_and_extra_audio_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rounds_dir, cpt_manifest = self._build_synthetic_t84_rounds(root = root)
+
+            # 1. 排除脏样本（文本格式：含注释、空行；排除 t84-5a-aud-0 应联动跳过 t84-5a-aud-0__nothink）
+            exclude_txt = root / "exclude.txt"
+            exclude_txt.write_text(
+                data = "# dirty items\n\nt84-5a-aud-0\nt84-p2-v2b-0\n",
+                encoding = "utf-8",
+            )
+
+            # 2. 注入重造干净纯音频清单（支持完整 student_content 与简写 audio_path 两种形式）
+            clean_chat_wav = _write_wav(path = root / "extra" / "clean_chat.wav", seconds = 2.0)
+            clean_stem_wav = _write_wav(path = root / "extra" / "clean_stem.wav", seconds = 2.5)
+            clean_v2b_wav = _write_wav(path = root / "extra" / "clean_v2b.wav", seconds = 3.0)
+            extra_manifest = root / "extra" / "clean_extra.jsonl"
+            write_jsonl(
+                path = extra_manifest,
+                rows = [
+                    {
+                        "sample_id": "t88-clean-ttschat-001",
+                        "pool": 2,
+                        "source_kind": "tts_free_chat",
+                        "lang": "en",
+                        "modality": "audio",
+                        "thinking": True,
+                        "duration_s": 2.0,
+                        "audio_path": "clean_chat.wav",
+                        "question": "How do you brew green tea properly?",
+                    },
+                    {
+                        "sample_id": "t88-clean-ttsstem-002",
+                        "source_kind": "tts_stem_oral",
+                        "lang": "zh",
+                        "thinking": False,
+                        "duration_s": 2.5,
+                        "student_content": [{"type": "audio", "path": str(clean_stem_wav)}],
+                        "question": "为什么金属通常具有良好的导电性？",
+                    },
+                    {
+                        "sample_id": "t88-clean-v2b-003",
+                        "pool": 2,
+                        "source_kind": "v2b_real",
+                        "lang": "zh",
+                        "thinking": False,
+                        "duration_s": 3.0,
+                        "audio_path": str(clean_v2b_wav),
+                        "transcript": "明天上午九点召开项目例会。",
+                        "question": "会议几点开始？",
+                    },
+                ],
+            )
+
+            out_dir = root / "prompts_v3"
+            summary = prepare_t88.prepare_prompts(
+                reuse_t84_rounds = rounds_dir,
+                out_dir = out_dir,
+                teacher_prompt_style = "clean_v3",
+                add_5a_nothink = True,
+                exclude_sample_ids = exclude_txt,
+                extra_audio_manifest = extra_manifest,
+                cpt_manifest = cpt_manifest,
+                cpt_count = 5,
+                model_dir = MODEL_DIR,
+            )
+            # 原本 4 条 chat 中排除了 t84-p2-v2b-0、t84-5a-aud-0（及联动 t84-5a-aud-0__nothink），留 5B(1) + extra(3) = 4 chat + cpt(1)
+            self.assertEqual(summary["teacher_prompt_style"], "clean_v3")
+            self.assertEqual(summary["excluded_sample_count"], 2)
+            self.assertEqual(summary["extra_audio_prompts"], 3)
+            self.assertEqual(summary["chat_prompts"], 4)
+            self.assertEqual(summary["cpt_prompts"], 1)
+
+            rows = read_jsonl(path = out_dir / "prompts.jsonl")
+            by_sid = {r["sample_id"]: r for r in rows}
+            self.assertNotIn("t84-5a-aud-0", by_sid)
+            self.assertNotIn("t84-5a-aud-0__nothink", by_sid)
+            self.assertNotIn("t84-p2-v2b-0", by_sid)
+            self.assertIn("t84-5b-aud-0", by_sid)
+            self.assertIn("t88-clean-ttschat-001", by_sid)
+            self.assertIn("t88-clean-ttsstem-002", by_sid)
+            self.assertIn("t88-clean-v2b-003", by_sid)
+            # 已排除样本的 v2b_sample_id 仍保持对 CPT 互斥
+            self.assertEqual(by_sid["t88-cpt-00000"]["v2b_sample_id"], "v2b-fresh-1")
+            # 校验 extra 行教师系统提示与相对路径解析
+            self.assertIsNone(by_sid["t88-clean-ttschat-001"]["teacher_system"])
+            self.assertIsNone(by_sid["t88-clean-ttsstem-002"]["teacher_system"])
+            self.assertEqual(by_sid["t88-clean-v2b-003"]["teacher_system"], prepare_t88._CLEAN_V2_SYS_POOL2_V2B["zh"])
+            self.assertEqual(by_sid["t88-clean-ttschat-001"]["student_content"][0]["path"], str(clean_chat_wav.resolve()))
+
+            # 3. 验证 JSON 格式的 exclude_sample_ids（含只排除 __nothink 子项）
+            exclude_json = root / "exclude.json"
+            exclude_json.write_text(
+                data = json.dumps(obj = {"exclude_sample_ids": ["t84-5a-aud-0__nothink"]}, ensure_ascii = False),
+                encoding = "utf-8",
+            )
+            out_dir_json = root / "prompts_json_excl"
+            prepare_t88.prepare_prompts(
+                reuse_t84_rounds = rounds_dir,
+                out_dir = out_dir_json,
+                teacher_prompt_style = "clean_v3",
+                add_5a_nothink = True,
+                exclude_sample_ids = exclude_json,
+            )
+            sids_json = {r["sample_id"] for r in read_jsonl(path = out_dir_json / "prompts.jsonl")}
+            self.assertIn("t84-5a-aud-0", sids_json)
+            self.assertNotIn("t84-5a-aud-0__nothink", sids_json)
+
+            # 4. extra_audio_manifest 严格拦截缺失音频与非纯音频模态
+            bad_missing = root / "bad_missing.jsonl"
+            write_jsonl(
+                path = bad_missing,
+                rows = [{
+                    "sample_id": "bad-missing-0",
+                    "source_kind": "tts_free_chat",
+                    "audio_path": str(root / "does_not_exist.wav"),
+                    "question": "Missing file test",
+                }],
+            )
+            with self.assertRaises(FileNotFoundError):
+                prepare_t88.prepare_prompts(
+                    reuse_t84_rounds = rounds_dir,
+                    out_dir = root / "bad_out_1",
+                    extra_audio_manifest = bad_missing,
+                )
+
+            bad_mod = root / "bad_mod.jsonl"
+            write_jsonl(
+                path = bad_mod,
+                rows = [{
+                    "sample_id": "bad-mod-0",
+                    "modality": "image",
+                    "student_content": [{"type": "image", "path": "/tmp/x.png"}],
+                }],
+            )
+            with self.assertRaises(ValueError):
+                prepare_t88.prepare_prompts(
+                    reuse_t84_rounds = rounds_dir,
+                    out_dir = root / "bad_out_2",
+                    extra_audio_manifest = bad_mod,
+                )
+
+            # 5. CLI 解析与 run_t88 透传验证
+            parsed_prep = prepare_t88.parse_args(argv = [
+                "prepare-prompts",
+                "--reuse-t84-rounds", str(rounds_dir),
+                "--out-dir", str(out_dir),
+                "--exclude-sample-ids", str(exclude_txt),
+                "--extra-audio-manifest", str(extra_manifest),
+            ])
+            self.assertEqual(parsed_prep.teacher_prompt_style, "clean_v3")
+            self.assertEqual(parsed_prep.exclude_sample_ids, exclude_txt)
+            self.assertEqual(parsed_prep.extra_audio_manifest, extra_manifest)
+
+            run_args = run_t88.parse_args(argv = [
+                "--model-dir", str(root / "mllm"),
+                "--init-checkpoint", str(root / "ckpt"),
+                "--reuse-t84-rounds", str(rounds_dir),
+                "--work-dir", str(root / "work"),
+                "--output-dir", str(root / "out"),
+                "--exclude-sample-ids", str(exclude_txt),
+                "--extra-audio-manifest", str(extra_manifest),
+                "--candidates-per-prompt", "1",
+                "--temperature", "1.0",
+                "--top-p", "0.95",
+                "--top-k", "20",
+                "--presence-penalty", "0.0",
+                "--max-tokens", "81920",
+                "--lr", "5e-6",
+                "--language-model-lr", "1e-6",
+                "--warmup-steps", "10",
+                "--max-steps", "100",
+                "--batch-size", "4",
+                "--save-every", "50",
+                "--audio-timestamp-interval", "1.0",
+                "--dry-run",
+            ])
+            plan = run_t88.build_t88_plan(args = run_args)
+            prep_cmd = plan["stages"]["1_prepare_prompts"]
+            self.assertIn("--exclude-sample-ids", prep_cmd)
+            self.assertIn("--extra-audio-manifest", prep_cmd)
+            self.assertEqual(plan["parameters"]["teacher_prompt_style"], "clean_v3")
+            parsed_roundtrip = prepare_t88.parse_args(argv = prep_cmd[3:])
+            self.assertEqual(parsed_roundtrip.exclude_sample_ids, exclude_txt)
+            self.assertEqual(parsed_roundtrip.extra_audio_manifest, extra_manifest)
 
     def test_run_t88_dry_run_plan_and_mm_local_registration(self):
         with tempfile.TemporaryDirectory() as tmp:

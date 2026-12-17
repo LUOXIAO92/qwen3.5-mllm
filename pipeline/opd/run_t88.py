@@ -1,7 +1,7 @@
 """任务 #88：1.0 秒音频时间锚点下纯音频特权教师自回放、严格穿帮过滤与硬标签 CE 端到端编排器。
 
 串联五步：
-1. prepare-prompts：复用 #84 纯音频题池（可选补加 5A nothink 与 v2b cpt 续写锚点）并构造 clean_v2/v2 教师提示；
+1. prepare-prompts：复用 #84 纯音频题池（可选剔除脏样本、注入额外纯音频题、补加 5A nothink 与 v2b cpt 续写锚点）并构造 clean_v3/clean_v2/v2 教师提示；
 2. sample-teacher：GPU 锁保护下用原始 Qwen3.5-2B（无音频）采样 K 份候选；
 3. filter-replay：四道闸门筛选（循环/闭合、三层穿帮过滤 + 两级原话豁免、外部验证器、首条过关入选），产出零 teacher logits 的 rollout.jsonl；
 4. train：调用 pipeline.opd.train（--opd-loss ntp --dpo-per-step 0 --dpo-weight 0.0 --audio-timestamp-interval <间隔>）执行硬标签 CE 训练；
@@ -115,6 +115,10 @@ def build_t88_plan(args: argparse.Namespace) -> dict:
         prepare_cmd.append("--add-5a-nothink")
     if args.rounds:
         prepare_cmd.extend(["--rounds", str(args.rounds)])
+    if getattr(args, "exclude_sample_ids", None) is not None:
+        prepare_cmd.extend(["--exclude-sample-ids", str(args.exclude_sample_ids)])
+    if getattr(args, "extra_audio_manifest", None) is not None:
+        prepare_cmd.extend(["--extra-audio-manifest", str(args.extra_audio_manifest)])
     if args.cpt_manifest is not None and int(args.cpt_count) > 0:
         prepare_cmd.extend([
             "--cpt-manifest", str(args.cpt_manifest),
@@ -312,6 +316,8 @@ def build_t88_plan(args: argparse.Namespace) -> dict:
             "teacher_prompt_style": args.teacher_prompt_style,
             "add_5a_nothink": bool(args.add_5a_nothink),
             "seed_5ab_think": bool(args.seed_5ab_think),
+            "exclude_sample_ids": str(args.exclude_sample_ids) if getattr(args, "exclude_sample_ids", None) is not None else None,
+            "extra_audio_manifest": str(args.extra_audio_manifest) if getattr(args, "extra_audio_manifest", None) is not None else None,
             "cpt_manifest": str(args.cpt_manifest) if args.cpt_manifest is not None else None,
             "cpt_count": int(args.cpt_count),
             "cpt_target": args.cpt_target,
@@ -482,10 +488,12 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
     )
 
     # 题池与提示参数
-    parser.add_argument("--teacher-prompt-style", choices = TEACHER_PROMPT_STYLES_T88, default = "clean_v2")
+    parser.add_argument("--teacher-prompt-style", choices = TEACHER_PROMPT_STYLES_T88, default = "clean_v3")
     parser.add_argument("--add-5a-nothink", action = "store_true")
     parser.add_argument("--seed-5ab-think", action = argparse.BooleanOptionalAction, default = True)
     parser.add_argument("--rounds", default = None)
+    parser.add_argument("--exclude-sample-ids", default = None, type = Path)
+    parser.add_argument("--extra-audio-manifest", default = None, type = Path)
     parser.add_argument("--cpt-manifest", default = None, type = Path)
     parser.add_argument("--cpt-count", type = int, default = 0)
     parser.add_argument("--cpt-target", choices = ("original", "script"), default = "original")

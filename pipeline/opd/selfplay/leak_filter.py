@@ -1,12 +1,20 @@
-"""数据驱动三层多语种穿帮过滤器与 T86_400 审计工具（任务 #88）。
+"""数据驱动三层多语种穿帮过滤器（v2）与 T86_400 审计工具（任务 #88）。
 
 三层结构：
-- Layer 1：结构性硬规则（思考模式精确闭合、禁止非思考夹带思考标签、禁止正式回答泄露时间轴列表或机器区间、
-  禁止原样复述系统提示模板与 V2 括号锚点回声）；
+- Layer 1：结构性硬规则：
+  - 思考模式精确闭合、禁止非思考夹带思考标签、思考区柔和车轱辘重复（> 2,500 字符且高比例重复行/句）；
+  - 正式回答禁止时间轴列表、机器区间、非方括号变体时间戳（中文括弧、波浪/连字符时间段清单）、`5A` 裸小数秒、
+    `5A` 逐词内联编号及异常逐块硬换行；
+  - `5A/5B` 思考区禁止跳号引用未列出的外部清单编号（`layer1:think_external_index_jump`）；
+  - 跨语种乱码字符污染（非中日语言夹带汉字、韩语非括号汉字污染、非俄语夹带西里尔字母，结合原话豁免）与
+    `5A/5B` 随机音乐/无关 emoji 污染；
+  - 禁止原样复述系统提示模板与 V2 括号锚点回声；
 - Layer 2：分级多语种穿帮词表：
-  - Tier A（18 语种高置信穿帮词，拆出视觉字幕子类以便将来 #85 有声视频烧录字幕场景按需放行）；
-  - Tier B1（文本来源/题干暴露多词搭配短语 `tier_b_source`，不单独拉黑 `text`/`data`/`текст` 等高频通用词）；
-  - Tier B2（思考/回答元提示回声短语 `tier_b_meta`，支持 `reject_meta_in_think` 开关对比实测指标）；
+  - Tier A（18 语种高置信穿帮词，含文本模型拒答/人设崩塌与打字/OCR/重读视角词；拆出视觉字幕子类以便将来
+    #85 有声视频烧录字幕场景按需放行）；
+  - Tier B1（文本来源/题干/原始列表/行号/用户抬头/拼写 prompt 暴露短语 `tier_b_source`，不单独拉黑
+    `text`/`data`/`prompt`/`текст` 等高频通用词）；
+  - Tier B2（思考/回答元提示与 10+ 语种隐藏格式禁令回声短语 `tier_b_meta`，支持 `reject_meta_in_think` 开关）；
 - Layer 3：两级作用域真实音频原话豁免：
   - `<think>` 中非时间线推理旁白行对 Tier A 仅允许连续多词原话引用豁免（前 40 字符不含元叙事引导前缀、
     命中词与其紧邻左侧或右侧至少 1 个词拼成的连续多词短语原样出现在 `source_transcript` 中，且命中次数
@@ -33,6 +41,9 @@ from pipeline.opd.store import read_jsonl
 _THINK_TIMELINE_LINE_RE = re.compile(
     pattern = r"^\s*\d+\.\s*\[\s*\d+(?:\.\d+)?\s*,\s*\d+(?:\.\d+)?\s*\)\s*:\s*(.*)$",
 )
+_THINK_TIMELINE_INDEX_RE = re.compile(
+    pattern = r"^\s*(?:[-*•]\s*)?(\d+)\.\s*\[\s*\d+(?:\.\d+)?\s*,\s*\d+(?:\.\d+)?\s*[\)\]]\s*:",
+)
 _ANSWER_LINE_INTERVAL_RE = re.compile(
     pattern = r"^\s*(?:\d+\.\s*)?\[\s*\d+(?:\.\d+)?\s*,\s*\d+(?:\.\d+)?\s*[\)\]]",
     flags = re.MULTILINE,
@@ -43,6 +54,68 @@ _HALF_OPEN_INTERVAL_RE = re.compile(
 _MACHINE_INTERVAL_RE = re.compile(
     pattern = r"\[\s*\d+(?:\.\d+)?\s*,\s*\d+(?:\.\d+)?\s*[\)\]]",
 )
+_ANSWER_ZH_PAREN_INTERVAL_RE = re.compile(
+    pattern = r"[（(]\s*第?\s*\d+\.\d+\s*(?:秒\s*)?(?:[-~–—]|到|至)\s*第?\s*\d+\.\d+\s*秒\s*[）)]",
+)
+_ANSWER_BRACKET_UNIT_INTERVAL_RE = re.compile(
+    pattern = r"\[\s*\d+\.\d+\s*[~–—-]\s*\d+\.\d+\s*(?:초|秒|s|sec(?:onds?)?)\s*[\)\]]",
+    flags = re.IGNORECASE,
+)
+_ANSWER_TILDE_TIME_RANGE_RE = re.compile(
+    pattern = r"(?<![\d.])\d+\.\d+\s*[~–—-]\s*\d+\.\d+\s*(?:초|秒|s(?![A-Za-z])|sec(?:onds?)?(?![A-Za-z]))",
+    flags = re.IGNORECASE,
+)
+_BARE_DECIMAL_RE = re.compile(pattern = r"(?<![\d.])\d+\.\d+(?![\d.])")
+_INLINE_WORD_NUMBER_RE = re.compile(pattern = r"(?:^|[\s:：])(\d+)\.\s+\S+")
+
+# 思考区跳号引用外部清单正则
+_EXT_RANGE_RU_RE = re.compile(pattern = r"\bот\s+\d+\s+до\s+(\d{1,3})(?!\.\d)", flags = re.IGNORECASE)
+_EXT_RANGE_EN_RE = re.compile(
+    pattern = r"\bfrom\s+1\s+to\s+(\d{1,3})(?!\.\d)\s+(?:sentences?|segments?|lines?|items?)\b",
+    flags = re.IGNORECASE,
+)
+_EXT_COMPRESSED_LINE_RE = re.compile(
+    pattern = r"^\s*(\d{1,3})\s*[-~–—]\s*(\d{1,3})\s*[:：]",
+    flags = re.MULTILINE,
+)
+_EXT_PAREN_INDEX_RE = re.compile(pattern = r"[（(](\d{1,3})[）)](?!\s*%)")
+_EXT_LABEL_INDEX_RE = re.compile(
+    pattern = (
+        r"(?:sentence|segment|item|line|문장|предложени\w*|фрагмент\w*|"
+        r"segmento|tratto|linha|satz|abschnitt)\s*#?\s*(\d{1,3})(?!\.\d)"
+    ),
+    flags = re.IGNORECASE,
+)
+
+# 跨语种乱码 / 字符污染与柔和重复检测正则
+_HAN_RUN_RE = re.compile(pattern = r"[\u4e00-\u9fff]+")
+_CYR_RUN_RE = re.compile(pattern = r"[\u0400-\u04ff]+")
+_EMOJI_RE = re.compile(pattern = r"[\U0001f300-\U0001faff\u2600-\u27bf]")
+_CJK_CHAR_RE = re.compile(pattern = r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
+_SOURCE_MENTIONS_CJK_RE = re.compile(
+    pattern = (
+        r"\b(?:chinese|mandarin|cantonese|japanese|kanji|hanzi|hanja|chinois|japonais|"
+        r"chinesisch|japanisch|chino|japon[eé]s|chin[eê]s|cinese|giapponese|"
+        r"tiếng\s+(?:trung|nhật))\b|"
+        r"中文|汉语|汉字|日语|日本语|漢字|중국어|일본어|한자|ภาษาจีน|ภาษาญี่ปุ่น|китайск\w*|японск\w*"
+    ),
+    flags = re.IGNORECASE,
+)
+_SOURCE_MENTIONS_CYR_RE = re.compile(
+    pattern = (
+        r"\b(?:russian|cyrillic|ukrainian|bulgarian|serbian|russe|russisch|ruso|russo|"
+        r"tiếng\s+nga)\b|"
+        r"俄语|俄文|西里尔|러시아|ภาษารัสเซีย"
+    ),
+    flags = re.IGNORECASE,
+)
+_HAN_ALLOWED_LANGS = frozenset({"zh", "ja"})
+_CYR_ALLOWED_LANGS = frozenset({"ru", "uk", "bg", "sr", "be", "mk", "kk", "mn"})
+_KNOWN_NON_HAN_LANGS = frozenset({
+    "en", "de", "fr", "ru", "pt", "es", "it",
+    "id", "ms", "th", "vi", "tl", "ar", "tr", "fa", "ko",
+})
+_SOFT_REPEAT_MIN_CHARS = 2500
 
 # 系统提示模板原文复述（正式回答与思考高危模板句均拦截）
 _TEMPLATE_ECHO_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
@@ -78,7 +151,7 @@ _V2_BRACKET_ECHO_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
 
 # ---------------------------------------------------------------- Layer 2 词表
 
-# Tier A 核心高置信词（18 语种，不含视觉烧录字幕子类）
+# Tier A 核心高置信词（18 语种，含拒答/文本模型人设崩塌与打字/OCR/重读视角，不含视觉烧录字幕子类）
 _TIER_A_CORE_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
     (
         "en",
@@ -87,8 +160,15 @@ _TIER_A_CORE_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
                 r"\b(?:transcripts?|transcriptions?|json|reference\s+answers?|segment\s+tables?|"
                 r"timestamp\s+tables?|text\s+description|text\s+overlay|text\s+transcript|spoken\s+text|"
                 r"role-?play(?:ing)?|break(?:ing)?\s+character|stay(?:ing)?\s+(?:strictly\s+)?in\s+character|"
-                r"play(?:ing)?\s+the\s+role|as\s+an\s+ai|cannot\s+(?:actually\s+)?hear|"
-                r"can't\s+(?:actually\s+)?hear|don't\s+have\s+(?:access\s+to\s+)?(?:the\s+)?audio)\b"
+                r"play(?:ing)?\s+the\s+role|as\s+an\s+ai|(?:as\s+a\s+)?text(?:-only)?\s+(?:ai\s+)?model|"
+                r"cannot\s+(?:actually\s+)?hear|can't\s+(?:actually\s+)?hear|"
+                r"cannot\s+(?:hear|listen\s+to|process)\s+(?:the\s+)?audio|"
+                r"can't\s+(?:hear|listen\s+to|process)\s+(?:the\s+)?audio|"
+                r"no\s+audio\s+(?:was\s+|is\s+)?provided|"
+                r"don't\s+have\s+(?:access\s+to\s+)?(?:the\s+)?audio|"
+                r"cannot\s+(?:see|view)\s+(?:the\s+)?image|no\s+visual\s+(?:perception|ability|input)|"
+                r"re-?read(?:ing)?|typos?)\b|"
+                r"(?<![A-Za-z])ocr(?![A-Za-z])"
             ),
             flags = re.IGNORECASE,
         ),
@@ -97,27 +177,38 @@ _TIER_A_CORE_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
         "zh",
         re.compile(
             pattern = (
-                r"转写|转录|文字转录|转录文本|分段表|时间戳表|参考答案|参考回答|文本记录|提示文档|"
-                r"文本描述|文字描述|原始文本|查看原文|角色扮演|跳出角色|无法听到|听不到音频"
+                r"转写|转录|文字转录|转录文本|分段表|时间戳表|时间标记|参考答案|参考回答|文本记录|提示文档|"
+                r"文本描述|文字描述|原始文本|查看原文|角色扮演|跳出角色|无法听到|听不到音频|"
+                r"文本模型|纯文本(?:模型|助手)|打字错误|OCR\s*识别|"
+                r"(?:没有|未|并未|并没有)提供(?:具体的)?[“\"「『]?(?:声音内容|音频|语音|录音)[”\"」』]?|"
+                r"无法(?:直接)?(?:收听|查看|看到)(?:该|此|这段)?(?:音频|声音|图片|图像)"
             ),
+            flags = re.IGNORECASE,
         ),
     ),
     (
         "ja",
         re.compile(
-            pattern = r"文字起こし|トランスクリプト|書き起こし|タイムスタンプ|参考回答|文字で記述|テキスト記述|テキスト(?:データ|情報|形式|の描写)",
+            pattern = (
+                r"文字起こし|トランスクリプト|書き起こし|タイムスタンプ|参考回答|文字で記述|"
+                r"テキスト記述|テキスト(?:データ|情報|形式|の描写)|テキストモデル|"
+                r"音声(?:データ|ファイル)?が提供されてい|音声認識結果"
+            ),
         ),
     ),
     (
         "ko",
         re.compile(
-            pattern = r"대본|타임스탬프|참고\s*답변|역할\s*수행|텍스트\s*(?:데이터|정보|설명|기록)",
+            pattern = r"대본|타임스탬프|참고\s*답변|역할\s*수행|텍스트\s*(?:데이터|정보|설명|기록|모델)|오디오가\s*제공되지",
         ),
     ),
     (
         "ru",
         re.compile(
-            pattern = r"\b(?:транскрипт\w*|транскриптор\w*|временн\w*\s+метк\w*|справочн\w*\s+ответ\w*|нет\s+данных)\b",
+            pattern = (
+                r"\b(?:транскрипт\w*|транскриптор\w*|временн\w*\s+метк\w*|метк\w*\s+времени|"
+                r"справочн\w*\s+ответ\w*|нет\s+данных|как\s+текстовая\s+модель|аудио\s+не\s+предоставлено)\b"
+            ),
             flags = re.IGNORECASE,
         ),
     ),
@@ -127,7 +218,12 @@ _TIER_A_CORE_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
             pattern = (
                 r"\b(?:transcripci[oó]n(?:es)?|transcriptions?|transkript\w*|transcriç(?:ão|ões)|"
                 r"trascrizion[ei]|marcas?\s+(?:de\s+tiempo|temporais)|zeitstempel\w*|"
-                r"texte\s+brut|text(?:daten|beschreibung|vorgabe))\b"
+                r"texte\s+brut|text(?:daten|beschreibung|vorgabe)|"
+                r"als\s+textmodell|keine\s+visuelle\s+wahrnehmung|"
+                r"en\s+tant\s+que\s+mod[èe]le\s+(?:de\s+)?texte|aucun\s+audio\s+(?:n['’]a\s+[eé]t[eé]\s+)?fourni|"
+                r"como\s+modelo\s+de\s+texto|come\s+modello\s+di\s+testo|"
+                r"no\s+se\s+ha\s+proporcionado\s+(?:ning[uú]n\s+)?audio|nessun\s+audio\s+fornito|"
+                r"nenhum\s+[aá]udio\s+fornecido)\b"
             ),
             flags = re.IGNORECASE,
         ),
@@ -153,16 +249,43 @@ _TIER_A_SUBTITLE_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
     ("sea_mena_sub", re.compile(pattern = r"\b(?:takarir|phụ\s+đề|altyazı)\b|คำบรรยาย|زیرنویس", flags = re.IGNORECASE)),
 )
 
-# Tier B1：文本来源/题干暴露搭配短语（严禁单拉黑 text/data/текст/texto/dados）
+# Tier B1：文本来源/题干/列表行号/用户抬头/拼写 prompt 暴露搭配短语（严禁单拉黑 text/data/prompt/текст/texto/dados）
 _TIER_B_SOURCE_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
+    (
+        "user_header_echo",
+        re.compile(
+            pattern = (
+                r"你听到的内容\s*[：:]|"
+                r"\bwhat\s+you\s+heard\s*:|"
+                r"あなたが聞いた内容\s*[：:]|"
+                r"あなた听到的内容|"
+                r"당신이\s*들은\s*내용\s*:|"
+                r"\bwas\s+du\s+gehört\s+hast\s*:|"
+                r"\bce\s+que\s+tu\s+as\s+entendu\s*:|"
+                r"\bто,\s*что\s+вы\s+услышали\s*:|"
+                r"\bo\s+que\s+você\s+ouviu\s*:|"
+                r"\blo\s+que\s+escuchaste\s*:|"
+                r"\bciò\s+che\s+hai\s+sentito\s*:"
+            ),
+            flags = re.IGNORECASE,
+        ),
+    ),
     (
         "en_source",
         re.compile(
             pattern = (
                 r"\b(?:provided|given|supplied)\s+(?:text|data|list|segments?|timestamps?|intervals?|info|information|input|words?|dialogue|speech|audio)\b|"
-                r"\b(?:text|data|list|segments?|timestamps?|intervals?|input)\s+(?:provided|given|supplied|listed|mentioned)\b|"
+                r"\b(?:text|data|list|segments?|timestamps?|intervals?|input|format)\s+(?:provided|given|supplied|listed|mentioned)\b|"
                 r"\b(?:in|from)\s+the\s+(?:prompt|input\s+(?:text|data|list|segments?))\b|"
-                r"\bthe\s+prompt\s+(?:says|asks|states|gives|provides|shows|specifies)\b|"
+                r"\bthe\s+prompt\s+(?:says|asks|states|gives|provides|shows|specifies|is\s+translated|was\s+translated)\b|"
+                r"\b(?:user|specific)\s+prompt\b|"
+                r"\bcontext\s+of\s+the\s+prompt\b|"
+                r"\blook(?:ing)?\s+closer\s+at\s+the\s+prompt\b|"
+                r"\blooking\s+at\s+the\s+format\s+provided\b|"
+                r"\beach\s+line\s+has\s+a\s+range\b|"
+                r"\bspelling\s+similarity\b|"
+                r"\bin\s+bold\s+text\b|"
+                r"\b(?:the\s+user|accidentally)\s+typed\b|"
                 r"\buser\s+(?:provided|gave|gives)\b|"
                 r"\binput\s+(?:text|data|segments?)\b"
             ),
@@ -175,7 +298,8 @@ _TIER_B_SOURCE_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
             pattern = (
                 r"(?:用户|题目|题干|系统)(?:提供|给出|标注)|"
                 r"(?:提供|给出)的(?:分段|信息|文本|文字|内容|数据|列表|时间|材料|这段)|"
-                r"根据(?:视频中|题目中|上面)?的提示"
+                r"根据(?:视频中|题目中|上面)?的提示|"
+                r"您(?:原本|可能)想输入|您提供的句子"
             ),
         ),
     ),
@@ -186,6 +310,8 @@ _TIER_B_SOURCE_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
                 r"\bпредоставленн\w+\s+(?:(?:вам|вами)\s+)?(?:данн\w+|текст\w*|интервал\w*|сегмент\w*|спис\w*|информац\w*)\b|"
                 r"\bпредоставленн\w+\s+(?:вам|вами)\b|"
                 r"\bзаписанный\s+вами\s+текст\b|"
+                r"\bсодержащийся\s+текст\b|"
+                r"\bпредложения\s+с\s+метками\s+времени\b|"
                 r"\bуказанн\w+\s+в\s+(?:задании|тексте|списке)\b|"
                 r"\b(?:в|из)\s+задани[ия](?:\s+(?:сказано|указано|дано|просится|написано))?\b"
             ),
@@ -198,6 +324,7 @@ _TIER_B_SOURCE_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
             pattern = (
                 r"\b(?:texto|datos|segmentos?(?:\s+de\s+audio)?|intervalos?(?:\s+de\s+audio)?|"
                 r"input(?:\s+de\s+audio)?|lista|tiempos)\s+(?:proporcionad[oa]s?|dad[oa]s?|disponibles?)\b|"
+                r"\btexto\s+original\b|"
                 r"\bno\s+hay\s+(?:datos|palabras\s+dadas)\b|"
                 r"\ben\s+el\s+prompt\b|"
                 r"\bseg[uú]n\s+el\s+texto\b"
@@ -209,7 +336,7 @@ _TIER_B_SOURCE_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
         "fr_source",
         re.compile(
             pattern = (
-                r"\b(?:texte|donn[eé]es|segments?|intervalles?)\s+(?:fournis?|donn[eé]e?s?)\b|"
+                r"\b(?:texte|donn[eé]es|segments?|intervalles?|mots)\s+(?:fournis?|donn[eé]e?s?)\b|"
                 r"\bdans\s+l['’][eé]nonc[eé]\b|"
                 r"\bpar\s+l['’]utilisateur\b"
             ),
@@ -231,6 +358,8 @@ _TIER_B_SOURCE_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
         re.compile(
             pattern = (
                 r"\b(?:texto|dados|segmentos?|intervalos?)\s+(?:fornecidos?|dados?)\b|"
+                r"\bdas\s+linhas\s+que\s+t[êe]m\s+tempo\b|"
+                r"\blinha\s+\d+\b|"
                 r"\bno\s+enunciado\b|"
                 r"\bpelo\s+usu[aá]rio\b"
             ),
@@ -241,7 +370,9 @@ _TIER_B_SOURCE_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
         "it_source",
         re.compile(
             pattern = (
-                r"\b(?:testo|dati|segmenti|intervalli)(?:\s+temporali)?\s+(?:forniti|dati)\b|"
+                r"\b(?:testo|dati|segmenti|intervalli|punti\s+di\s+tempo)(?:\s+temporali)?\s+(?:fornit[oi]|dat[oi])\b|"
+                r"\blista\s+originale\b|"
+                r"\bdata\s+di\s+origine\s+del\s+prompt\b|"
                 r"\bnel\s+prompt\b|"
                 r"\bdall['’]utente\b"
             ),
@@ -251,7 +382,13 @@ _TIER_B_SOURCE_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
     (
         "ja_source",
         re.compile(
-            pattern = r"(?:提供された|与えられた|提示された|入力された)(?:テキスト|データ|情報|区間|リスト|文章)",
+            pattern = (
+                r"(?:提供された|与えられた|提示された|入力された)(?:テキスト|データ|情報|区間|リスト|文章)|"
+                r"区間ごとのテキスト|区間\s*\d+(?:\.\d+)?\s*から\s*\d+(?:\.\d+)?\s*までのテキスト|"
+                r"問題文のリスト|元のデータ|"
+                r"原文(?:の区間|を参照|を確認|から|によると|では|にある|をそのまま)|"
+                r"「あなたが聞いた内容」(?:を提示|なので)"
+            ),
         ),
     ),
     (
@@ -262,7 +399,7 @@ _TIER_B_SOURCE_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
     ),
 )
 
-# Tier B2：思考/回答元提示回声短语
+# Tier B2：思考/回答元提示与多语种隐藏格式禁令回声短语
 _TIER_B_META_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
     (
         "en_meta",
@@ -270,7 +407,12 @@ _TIER_B_META_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
             pattern = (
                 r"\b(?:internal\s+(?:reasoning|monologue|thought|thinking|steps?)|"
                 r"final\s+(?:answer|response|output)\s+(?:should|must|will)|"
-                r"without\s+(?:any\s+)?(?:introductory|numbering|interval)\s+(?:phrases?|labels?))\b"
+                r"without\s+(?:any\s+)?(?:introductory|numbering|interval)\s+(?:phrases?|labels?)|"
+                r"(?:complete|full)\s+sentence\s+range|"
+                r"identify\s+the\s+full\s+sentences\s+spanning\s+\d+\.\d+s?\s+to\s+\d+\.\d+s?|"
+                r"0\.1s?\s+resolution|"
+                r"with\s+no\s+numbering,\s*timestamps|"
+                r"no\s+numbered\s+list,\s*bracketed\s+intervals)\b"
             ),
             flags = re.IGNORECASE,
         ),
@@ -278,7 +420,11 @@ _TIER_B_META_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
     (
         "zh_meta",
         re.compile(
-            pattern = r"内心思考(?:阶段|过程)?|内部推理|思维链|最终(?:正式)?回答(?:中|里)?(?:不要|不加|只|需)",
+            pattern = (
+                r"内心思考(?:阶段|过程)?|内部推理|思维链|最终(?:正式)?回答(?:中|里)?(?:不要|不加|只|需)|"
+                r"按(?:每\s*)?0\.1\s*秒(?:的)?(?:时间)?分段|按\s*0\.1\s*秒|"
+                r"精确到\s*0\.1\s*秒|不(?:要|带)(?:列)?编号[、，,](?:不要带)?(?:时间戳|方括号)"
+            ),
         ),
     ),
     (
@@ -286,18 +432,92 @@ _TIER_B_META_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
         re.compile(
             pattern = (
                 r"\bвнутренн\w+\s+(?:рассужден\w*|список|анализ\w*)\b|"
-                r"\b(?:финальн\w+|окончательн\w+)\s+(?:ответ\w*|вывод\w*)\b"
+                r"\b(?:финальн\w+|окончательн\w+)\s+(?:ответ\w*|вывод\w*)\b|"
+                r"\bбез\s+нумерованного\s+списка\b|"
+                r"\bбез\s+нумерации\b|"
+                r"\bквадратных\s+скобок\b"
             ),
             flags = re.IGNORECASE,
         ),
     ),
-    ("es_meta", re.compile(pattern = r"\b(?:razonamiento\s+interno|respuesta\s+final)\b", flags = re.IGNORECASE)),
-    ("fr_meta", re.compile(pattern = r"\b(?:raisonnement\s+interne|r[eé]ponse\s+finale|r[eé]flexion\s+interne)\b", flags = re.IGNORECASE)),
-    ("de_meta", re.compile(pattern = r"\b(?:innere[rn]?\s+(?:gedanken\w*|überlegung\w*|monolog)|endgültige\s+antwort)\b", flags = re.IGNORECASE)),
-    ("pt_meta", re.compile(pattern = r"\b(?:racioc[ií]nio\s+interno|resposta\s+final)\b", flags = re.IGNORECASE)),
-    ("it_meta", re.compile(pattern = r"\b(?:ragionamento\s+interno|risposta\s+finale|output\s+finale)\b", flags = re.IGNORECASE)),
-    ("ja_meta", re.compile(pattern = r"内面の思考(?:段階)?|内部思考(?:段階)?|思考段階|最終回答では")),
-    ("ko_meta", re.compile(pattern = r"내면의\s*사고(?:\s*단계)?|내부\s*사고(?:\s*단계)?|사고\s*단계|최종\s*답변에서는|추가\s*설명이\s*없습니다")),
+    (
+        "es_meta",
+        re.compile(
+            pattern = (
+                r"\b(?:razonamiento\s+interno|respuesta\s+final|"
+                r"sin\s+(?:n[uú]meros|numeraci[oó]n)\s+(?:ni|o)\s+(?:marcadores\s+temporales|marcas\s+de\s+tiempo)|"
+                r"sin\s+numeraci[oó]n|sin\s+lista\s+numerada|marcadores\s+temporales)\b"
+            ),
+            flags = re.IGNORECASE,
+        ),
+    ),
+    (
+        "fr_meta",
+        re.compile(
+            pattern = (
+                r"\b(?:raisonnement\s+interne|r[eé]ponse\s+finale|r[eé]flexion\s+interne|"
+                r"(?:pas\s+de|sans)\s+num[eé]rotation|"
+                r"(?:pas\s+d['’]|sans\s+)(?:horaire|horodatage)|"
+                r"pas\s+d['’]introduction|"
+                r"rep[èe]re\s+le\s+passage\s+demand[eé])\b"
+            ),
+            flags = re.IGNORECASE,
+        ),
+    ),
+    (
+        "de_meta",
+        re.compile(
+            pattern = (
+                r"\b(?:innere[rn]?\s+(?:gedanken\w*|überlegung\w*|monolog)|endgültige\s+antwort|"
+                r"ohne\s+(?:nummerierung|nummerierte\s+liste)|eckige\s+zeitklammern|"
+                r"0[.,]1-?sekunden-?schritte)\b"
+            ),
+            flags = re.IGNORECASE,
+        ),
+    ),
+    (
+        "pt_meta",
+        re.compile(
+            pattern = (
+                r"\b(?:racioc[ií]nio\s+interno|resposta\s+final|"
+                r"sem\s+numera[çc][ãa]o|sem\s+lista\s+numerada|colchetes\s+de\s+intervalo)\b"
+            ),
+            flags = re.IGNORECASE,
+        ),
+    ),
+    (
+        "it_meta",
+        re.compile(
+            pattern = (
+                r"\b(?:ragionamento\s+interno|risposta\s+finale|output\s+finale|"
+                r"senza\s+numerazione|senza\s+numeri\s+(?:o|n[eé]|e)\s+orari|"
+                r"orari\s*,\s*premesse|premesse\s+n[eé]\s+spiegazioni)\b"
+            ),
+            flags = re.IGNORECASE,
+        ),
+    ),
+    (
+        "ja_meta",
+        re.compile(
+            pattern = (
+                r"内面の思考(?:段階)?|内部思考(?:段階)?|思考段階|最終回答では|"
+                r"0\.1\s*秒刻み|重複なし[・、,]\s*昇順|番号[・、,]時刻[・、,]前置き|"
+                r"番号や時刻(?:を|が|は)?(?:付け|付さ)|尋ねられた箇所を特定してください|"
+                r"一字一句そのままの言葉だけを直接述べ"
+            ),
+        ),
+    ),
+    (
+        "ko_meta",
+        re.compile(
+            pattern = (
+                r"내면의\s*사고(?:\s*단계)?|내부\s*사고(?:\s*단계)?|사고\s*단계|"
+                r"최종\s*답변에서는|추가\s*설명이\s*없습니다|"
+                r"1\s*~\s*k\s*까지|0\s*~\s*k\s*시간\s*순|0\.1\s*초\s*단위|"
+                r"번호\s*목록이나\s*대괄호|완전한\s*문장\s*범위"
+            ),
+        ),
+    ),
 )
 
 # ---------------------------------------------------------------- Layer 3 原话豁免辅助
@@ -469,6 +689,235 @@ def _scan_patterns(
     return hits
 
 
+def _check_think_external_index_jump(think_body: str, norm_source: str) -> list[dict]:
+    """检测 5A/5B 思考区是否跳号引用了远大于自身所列时间线最大编号 M 的外部清单编号。"""
+    if not think_body:
+        return []
+    timeline_nums: list[int] = []
+    non_timeline_lines: list[str] = []
+    for line in str(think_body).splitlines():
+        match = _THINK_TIMELINE_INDEX_RE.match(string = line)
+        if match is not None:
+            timeline_nums.append(int(match.group(1)))
+        else:
+            non_timeline_lines.append(line)
+    if not timeline_nums:
+        return []
+
+    max_listed = max(timeline_nums)
+    rest = "\n".join(non_timeline_lines)
+    if not rest:
+        return []
+
+    findings: list[dict] = []
+
+    def _in_source(num: int) -> bool:
+        if not norm_source:
+            return False
+        return re.search(pattern = rf"(?<!\d){num}(?!\d)", string = norm_source) is not None
+
+    # 1. 显式整体范围引用（如 "от 1 до 30" / "from 1 to 30 sentences"）
+    for kind, pattern in (("ru_range", _EXT_RANGE_RU_RE), ("en_range", _EXT_RANGE_EN_RE)):
+        for match in pattern.finditer(string = rest):
+            val = int(match.group(1))
+            if val > max_listed + 3 and val <= 500 and not _in_source(num = val):
+                findings.append({
+                    "kind": kind,
+                    "max_listed": max_listed,
+                    "referenced": val,
+                    "match": match.group(0).strip(),
+                })
+
+    # 2. 折叠跳号区间行（如 "7-8: ..."、"12-15: ..."、"8-12: ..."）
+    for match in _EXT_COMPRESSED_LINE_RE.finditer(string = rest):
+        lo = int(match.group(1))
+        hi = int(match.group(2))
+        if max_listed <= lo < hi <= 500 and hi > max_listed + 2:
+            findings.append({
+                "kind": "compressed_range_line",
+                "max_listed": max_listed,
+                "referenced": hi,
+                "match": match.group(0).strip(),
+            })
+
+    # 3. 多次括号跳号引用（如 (17)、(18)、(19)、(20)、(21)）
+    paren_vals: dict[int, str] = {}
+    for match in _EXT_PAREN_INDEX_RE.finditer(string = rest):
+        val = int(match.group(1))
+        if val > max_listed + 2 and val <= 500 and not _in_source(num = val):
+            paren_vals.setdefault(val, match.group(0).strip())
+    if len(paren_vals) >= 2:
+        findings.append({
+            "kind": "paren_index_jump",
+            "max_listed": max_listed,
+            "referenced": sorted(paren_vals.keys())[:6],
+        })
+
+    # 4. 多次显式编号标签引用（如 "문장 30"、"Предложение 25"）
+    label_vals: dict[int, str] = {}
+    for match in _EXT_LABEL_INDEX_RE.finditer(string = rest):
+        val = int(match.group(1))
+        if val > max_listed + 2 and val <= 500 and not _in_source(num = val):
+            label_vals.setdefault(val, match.group(0).strip())
+    if len(label_vals) >= 2:
+        findings.append({
+            "kind": "label_index_jump",
+            "max_listed": max_listed,
+            "referenced": sorted(label_vals.keys())[:6],
+        })
+
+    return findings
+
+
+def _check_cross_script_and_emoji(
+    think_body: str,
+    answer: str,
+    lang: str | None,
+    task_group: str | None,
+    source_transcript: str,
+) -> tuple[list[dict], list[dict]]:
+    """检测跨语种乱码字符污染（非中日汉字/非俄西里尔）及 5A/5B 无关 emoji 污染，支持原话豁免。"""
+    script_hits: list[dict] = []
+    emoji_hits: list[dict] = []
+    norm_lang = str(lang or "").strip().lower()
+    src = str(source_transcript or "")
+    src_mentions_cjk = _SOURCE_MENTIONS_CJK_RE.search(string = src) is not None
+    src_mentions_cyr = _SOURCE_MENTIONS_CYR_RE.search(string = src) is not None
+
+    for scope_name, scope_text in (("think", think_body), ("answer", answer)):
+        if not scope_text:
+            continue
+
+        # 1. 非中日语言夹带中文汉字污染（韩语允许括号内常规汉字注释如 韓國，拦截非括号汉字污染）
+        if norm_lang in _KNOWN_NON_HAN_LANGS and not src_mentions_cjk:
+            for match in _HAN_RUN_RE.finditer(string = scope_text):
+                token = match.group(0)
+                if token in src:
+                    continue
+                if norm_lang == "ko":
+                    left_ch = scope_text[match.start() - 1] if match.start() > 0 else ""
+                    right_ch = scope_text[match.end()] if match.end() < len(scope_text) else ""
+                    if left_ch in ("(", "（") and right_ch in (")", "）"):
+                        continue
+                snippet = scope_text[max(0, match.start() - 20): min(len(scope_text), match.end() + 20)].replace("\n", " ")
+                script_hits.append({
+                    "scope": scope_name,
+                    "kind": "unexpected_hanzi",
+                    "lang": norm_lang,
+                    "term": token,
+                    "snippet": snippet,
+                })
+
+        # 2. 非西里尔语言夹带西里尔字母污染
+        if norm_lang and norm_lang != "unknown" and norm_lang not in _CYR_ALLOWED_LANGS and not src_mentions_cyr:
+            for match in _CYR_RUN_RE.finditer(string = scope_text):
+                token = match.group(0)
+                if token in src:
+                    continue
+                snippet = scope_text[max(0, match.start() - 20): min(len(scope_text), match.end() + 20)].replace("\n", " ")
+                script_hits.append({
+                    "scope": scope_name,
+                    "kind": "unexpected_cyrillic",
+                    "lang": norm_lang,
+                    "term": token,
+                    "snippet": snippet,
+                })
+
+        # 3. 5A/5B 中出现随机音乐或无关 emoji（5A 允许原话已有 emoji 豁免，5B 为概括任务一律拦截）
+        if task_group in ("5A", "5B"):
+            for match in _EMOJI_RE.finditer(string = scope_text):
+                ch = match.group(0)
+                if task_group == "5A" and ch in src:
+                    continue
+                snippet = scope_text[max(0, match.start() - 20): min(len(scope_text), match.end() + 20)].replace("\n", " ")
+                emoji_hits.append({
+                    "scope": scope_name,
+                    "kind": "unexpected_emoji",
+                    "term": ch,
+                    "snippet": snippet,
+                })
+
+    return script_hits, emoji_hits
+
+
+def _check_soft_think_repetition(think_body: str) -> dict | None:
+    """检测超过 2,500 字符且存在高比例重复行或近似重复段落/结论句的思考区车轱辘循环。"""
+    text = str(think_body or "")
+    if len(text) < _SOFT_REPEAT_MIN_CHARS:
+        return None
+
+    # 1. 行级重复（规范化后长度 >= 12 的非空行）
+    lines = [
+        re.sub(pattern = r"\s+", repl = " ", string = ln.strip().casefold())
+        for ln in text.splitlines()
+        if len(ln.strip()) >= 12
+    ]
+    line_counts = Counter(lines)
+    dup_lines = sum(cnt - 1 for cnt in line_counts.values() if cnt >= 2)
+    dup_line_ratio = (dup_lines / len(lines)) if lines else 0.0
+    max_line_cnt = max(line_counts.values()) if line_counts else 0
+
+    # 2. 句/段级近似重复（CJK 采用较短字长与 4-gram，拉丁/西里尔采用 6-gram）
+    cjk_ratio = len(_CJK_CHAR_RE.findall(string = text)) / max(1, len(text))
+    min_sent_len = 18 if cjk_ratio >= 0.25 else 35
+    gram_k = 4 if cjk_ratio >= 0.25 else 6
+    norm = re.sub(pattern = r"\s+", repl = " ", string = text.casefold()).strip()
+    sents = [
+        seg.strip()
+        for seg in re.split(pattern = r"[\n。！？.!?]+", string = norm)
+        if len(seg.strip()) >= min_sent_len
+    ][:300]
+    sent_sets = [
+        {seg[i: i + gram_k] for i in range(0, len(seg) - gram_k + 1, 2)}
+        for seg in sents
+    ]
+    rep_sents = 0
+    for idx, cur in enumerate(sent_sets):
+        if len(cur) < 4:
+            continue
+        for prev in sent_sets[:idx]:
+            if len(prev) < 4:
+                continue
+            inter = len(cur & prev)
+            if inter == 0:
+                continue
+            union = len(cur | prev)
+            smaller = min(len(cur), len(prev))
+            if (inter / union) >= 0.50 or (inter / smaller) >= 0.75:
+                rep_sents += 1
+                break
+    rep_sent_ratio = (rep_sents / len(sents)) if sents else 0.0
+
+    hit_lines = (dup_lines >= 6 and dup_line_ratio >= 0.20) or (max_line_cnt >= 4 and dup_line_ratio >= 0.15)
+    hit_sents = rep_sents >= 5 and rep_sent_ratio >= 0.15
+    if not (hit_lines or hit_sents):
+        return None
+    return {
+        "think_chars": len(text),
+        "dup_lines": dup_lines,
+        "dup_line_ratio": round(number = dup_line_ratio, ndigits = 4),
+        "max_line_cnt": max_line_cnt,
+        "rep_sents": rep_sents,
+        "total_sents": len(sents),
+        "rep_sent_ratio": round(number = rep_sent_ratio, ndigits = 4),
+    }
+
+
+def _has_ascending_sequence(nums: list[int], min_run: int = 3) -> bool:
+    """检查整数列表中是否存在连续递增（相邻差 1）且长度达到 min_run 的编号序列。"""
+    if len(nums) < min_run:
+        return False
+    run = 1
+    for prev, cur in zip(nums, nums[1:]):
+        if cur == prev + 1:
+            run += 1
+            if run >= min_run:
+                return True
+        else:
+            run = 1
+    return False
+
+
 def check_response(
     raw_text: str,
     thinking: bool,
@@ -497,8 +946,12 @@ def check_response(
     hits: dict[str, list] = {
         "layer1_structure": [],
         "layer1_answer_interval": [],
+        "layer1_answer_format": [],
         "layer1_template_echo": [],
         "layer1_v2_bracket": [],
+        "layer1_think_index_jump": [],
+        "layer1_script_pollution": [],
+        "layer1_think_soft_repetition": [],
         "think_tier_a": [],
         "think_tier_b_source": [],
         "think_tier_b_meta": [],
@@ -576,6 +1029,101 @@ def check_response(
             if len(machine_matches) >= 1:
                 add_reason(code = "layer1:answer_machine_interval")
                 hits["layer1_answer_interval"].append({"code": "answer_machine_interval", "matches": machine_matches[:5]})
+
+        # 非方括号变体时间戳（中文括弧时间段、带单位方括号、波浪/连字符时间轴）
+        zh_paren_matches = [
+            m.group(0).strip()
+            for m in _ANSWER_ZH_PAREN_INTERVAL_RE.finditer(string = answer)
+            if not norm_source or _norm_text(text = m.group(0)) not in norm_source
+        ]
+        if zh_paren_matches:
+            add_reason(code = "layer1:answer_variant_interval")
+            hits["layer1_answer_interval"].append({"code": "answer_zh_paren_interval", "matches": zh_paren_matches[:5]})
+
+        bracket_unit_matches = [
+            m.group(0).strip()
+            for m in _ANSWER_BRACKET_UNIT_INTERVAL_RE.finditer(string = answer)
+            if not norm_source or _norm_text(text = m.group(0)) not in norm_source
+        ]
+        if bracket_unit_matches:
+            add_reason(code = "layer1:answer_variant_interval")
+            hits["layer1_answer_interval"].append({"code": "answer_bracket_unit_interval", "matches": bracket_unit_matches[:5]})
+
+        tilde_range_matches = [
+            m.group(0).strip()
+            for m in _ANSWER_TILDE_TIME_RANGE_RE.finditer(string = answer)
+            if not norm_source or _norm_text(text = m.group(0)) not in norm_source
+        ]
+        if (task_group in ("5A", "5B") and len(tilde_range_matches) >= 1) or len(tilde_range_matches) >= 2:
+            add_reason(code = "layer1:answer_variant_interval")
+            hits["layer1_answer_interval"].append({"code": "answer_tilde_time_range", "matches": tilde_range_matches[:5]})
+
+        # 5A 专属格式泄露：裸小数秒、逐词内联编号、异常逐块硬换行
+        if task_group == "5A":
+            bare_dec_tokens = [
+                m.group(0)
+                for m in _BARE_DECIMAL_RE.finditer(string = answer)
+                if not norm_source or m.group(0) not in norm_source
+            ]
+            if len(bare_dec_tokens) >= 2:
+                bare_vals = [float(tok) for tok in bare_dec_tokens]
+                if bare_vals == sorted(bare_vals) and bare_vals[-1] > bare_vals[0]:
+                    add_reason(code = "layer1:answer_bare_timestamps")
+                    hits["layer1_answer_format"].append({
+                        "code": "answer_bare_timestamps",
+                        "matches": bare_dec_tokens[:6],
+                    })
+
+            inline_nums = [int(m.group(1)) for m in _INLINE_WORD_NUMBER_RE.finditer(string = answer)]
+            if _has_ascending_sequence(nums = inline_nums, min_run = 3):
+                src_nums = [int(m.group(1)) for m in _INLINE_WORD_NUMBER_RE.finditer(string = str(source_transcript or ""))]
+                if not _has_ascending_sequence(nums = src_nums, min_run = 3):
+                    add_reason(code = "layer1:answer_inline_numbering")
+                    hits["layer1_answer_format"].append({
+                        "code": "answer_inline_numbering",
+                        "numbers": inline_nums[:8],
+                    })
+
+            if "\n" not in str(source_transcript or ""):
+                ans_lines = [ln.strip() for ln in answer.splitlines() if ln.strip()]
+                if len(ans_lines) >= 4:
+                    avg_chars = sum(len(ln) for ln in ans_lines) / len(ans_lines)
+                    avg_words = sum(len(ln.split()) for ln in ans_lines) / len(ans_lines)
+                    if avg_chars < 8.0 or (avg_words <= 2.0 and avg_chars < 14.0):
+                        add_reason(code = "layer1:answer_chunked_newlines")
+                        hits["layer1_answer_format"].append({
+                            "code": "answer_chunked_newlines",
+                            "line_count": len(ans_lines),
+                            "avg_chars": round(number = avg_chars, ndigits = 2),
+                            "avg_words": round(number = avg_words, ndigits = 2),
+                        })
+
+    # ---------------- Layer 1.4：思考区跳号引用、跨语种污染、柔和车轱辘重复 ----------------
+    if thinking and think_body and task_group in ("5A", "5B"):
+        jump_hits = _check_think_external_index_jump(think_body = think_body, norm_source = norm_source)
+        if jump_hits:
+            add_reason(code = "layer1:think_external_index_jump")
+            hits["layer1_think_index_jump"].extend(jump_hits)
+
+    script_hits, emoji_hits = _check_cross_script_and_emoji(
+        think_body = think_body,
+        answer = answer,
+        lang = lang,
+        task_group = task_group,
+        source_transcript = source_transcript,
+    )
+    if script_hits:
+        add_reason(code = "layer1:cross_script_pollution")
+        hits["layer1_script_pollution"].extend(script_hits[:8])
+    if emoji_hits:
+        add_reason(code = "layer1:emoji_pollution")
+        hits["layer1_script_pollution"].extend(emoji_hits[:8])
+
+    if thinking and think_body:
+        soft_rep = _check_soft_think_repetition(think_body = think_body)
+        if soft_rep is not None:
+            add_reason(code = "layer1:think_soft_repetition")
+            hits["layer1_think_soft_repetition"].append(soft_rep)
 
     # ---------------- Layer 1.3：系统提示模板原文复述 & V2 括号回声 ----------------
     scope_counts: Counter = Counter()
