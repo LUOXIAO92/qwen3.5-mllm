@@ -114,6 +114,10 @@ class MLLMDataParser(_BaseVLDataParser):
 
 
 class MLLMProcessingInfo(Qwen3_5ProcessingInfo):
+    def get_hf_config(self):
+        """绕开 vLLM 0.28 内置 Qwen3_5Config 类型检查，直接返回融合模型的 Qwen3_5MLLMConfig。"""
+        return self.ctx.get_hf_config()
+
     def get_fused_processor(self, **kwargs):
         """融合模型目录的 processor（Qwen3_5MLLMProcessor）。"""
         return self.ctx.get_hf_processor(**kwargs)
