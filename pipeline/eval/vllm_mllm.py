@@ -38,6 +38,7 @@ transformers 的 compute_default_singular_positional_embedding 重算（与融�
 
 from __future__ import annotations
 
+import inspect
 import sys
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 
@@ -62,9 +63,12 @@ def register() -> None:
 from vllm.model_executor.models.qwen3_5 import Qwen3_5ForConditionalGeneration, Qwen3_5ProcessingInfo  # noqa: E402
 from vllm.model_executor.models.qwen3_vl import (  # noqa: E402
     Qwen3VLDummyInputsBuilder,
-    Qwen3VLMultiModalDataParser,
     Qwen3VLMultiModalProcessor,
 )
+try:  # vLLM 0.34+ 拆分出 Qwen3VLMultiModalDataParser；0.28.0 沿用 Qwen2VLMultiModalDataParser
+    from vllm.model_executor.models.qwen3_vl import Qwen3VLMultiModalDataParser as _BaseVLDataParser  # noqa: E402
+except ImportError:
+    from vllm.model_executor.models.qwen3_vl import Qwen2VLMultiModalDataParser as _BaseVLDataParser  # noqa: E402
 from vllm.model_executor.models.utils import StageMissingLayer  # noqa: E402
 from vllm.multimodal import MULTIMODAL_REGISTRY  # noqa: E402
 from vllm.multimodal.inputs import MultiModalFieldConfig  # noqa: E402
@@ -97,7 +101,7 @@ class AVItems(ProcessorBatchItems):
         super().__init__(data, "av")
 
 
-class MLLMDataParser(Qwen3VLMultiModalDataParser):
+class MLLMDataParser(_BaseVLDataParser):
     def _get_subparsers(self):
         return {**super()._get_subparsers(), "av": self._parse_av_data}
 
@@ -160,12 +164,17 @@ class MLLMDummyInputsBuilder(Qwen3VLDummyInputsBuilder):
         return data
 
 
+_BASE_APPLY_MAIN = getattr(Qwen3VLMultiModalProcessor, "_apply_hf_processor_main", None)
+_APPLY_MAIN_ACCEPTS_PROMPT = (
+    _BASE_APPLY_MAIN is not None
+    and "prompt" in inspect.signature(obj = _BASE_APPLY_MAIN).parameters
+)
+
+
 class MLLMMultiModalProcessor(Qwen3VLMultiModalProcessor):
     OWN = ("audio", "av")
 
-    def _apply_hf_processor_main(self, mm_items, hf_kwargs):
-        rest = MultiModalDataItems({modality: items for modality, items in mm_items.items() if modality not in self.OWN})
-        processed = super()._apply_hf_processor_main(rest, hf_kwargs)
+    def _augment_own_modalities(self, processed, mm_items) -> None:
         if mm_items.get("audio"):
             processed.update(self._process_audio(waves = mm_items["audio"].get_all()))
         if mm_items.get("av"):
@@ -175,7 +184,34 @@ class MLLMMultiModalProcessor(Qwen3VLMultiModalProcessor):
             if self.info.ctx.model_config.get_multimodal_config().mm_device_do_normalize:
                 video_kwargs = {"do_rescale": False, "do_normalize": False}
             processed.update(self._process_av(items = mm_items["av"].get_all(), video_kwargs = video_kwargs))
-        return processed
+
+    if _APPLY_MAIN_ACCEPTS_PROMPT:
+        def _apply_hf_processor_main(
+            self,
+            prompt,
+            mm_items,
+            hf_processor_mm_kwargs,
+            tokenization_kwargs,
+            *,
+            enable_hf_prompt_update: bool,
+        ):
+            has_own = any(mm_items.get(modality) for modality in self.OWN)
+            rest = MultiModalDataItems({modality: items for modality, items in mm_items.items() if modality not in self.OWN})
+            prompt_ids, processed, is_updated = super()._apply_hf_processor_main(
+                prompt = prompt,
+                mm_items = rest,
+                hf_processor_mm_kwargs = hf_processor_mm_kwargs,
+                tokenization_kwargs = tokenization_kwargs,
+                enable_hf_prompt_update = False if has_own else enable_hf_prompt_update,
+            )
+            self._augment_own_modalities(processed = processed, mm_items = mm_items)
+            return prompt_ids, processed, is_updated
+    else:
+        def _apply_hf_processor_main(self, mm_items, hf_kwargs):
+            rest = MultiModalDataItems({modality: items for modality, items in mm_items.items() if modality not in self.OWN})
+            processed = super()._apply_hf_processor_main(rest, hf_kwargs)
+            self._augment_own_modalities(processed = processed, mm_items = mm_items)
+            return processed
 
     def _audio_token_id(self) -> int:
         return int(self.info.get_hf_config().audio_token_id)
@@ -277,8 +313,16 @@ class MLLMMultiModalProcessor(Qwen3VLMultiModalProcessor):
             return PromptUpdateDetails.select_token_id([int(token) for token in ids], audio_id)
 
         def av_replacement(item_idx: int):
-            ids = out_mm_kwargs["av"][item_idx]["av_token_ids"].data
-            return PromptUpdateDetails.select_token_ids([int(token) for token in ids], [video_id, audio_id])
+            ids = [int(token) for token in out_mm_kwargs["av"][item_idx]["av_token_ids"].data]
+            if hasattr(PromptUpdateDetails, "select_token_ids"):
+                return PromptUpdateDetails.select_token_ids(ids, [video_id, audio_id])
+            embed_ids = torch.tensor(data = [video_id, audio_id], dtype = torch.long)
+
+            def is_embed(_tokenizer, full):
+                toks = torch.as_tensor(data = full, dtype = torch.long)
+                return torch.isin(elements = toks, test_elements = embed_ids)
+
+            return PromptUpdateDetails(full = ids, is_embed = is_embed)
 
         updates.append(PromptReplacement(modality = "audio", target = [audio_id], replacement = audio_replacement))
         updates.append(PromptReplacement(modality = "av", target = [video_id], replacement = av_replacement))
