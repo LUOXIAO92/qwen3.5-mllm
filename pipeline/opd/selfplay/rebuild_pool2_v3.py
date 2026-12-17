@@ -36,8 +36,7 @@ import numpy as np
 
 from pipeline.eval import mm_media
 from pipeline.opd import selfplay
-from pipeline.opd.media import validate_student_content, validate_teacher_content
-from pipeline.opd.selfplay import prepare_pools, prepare_t84, stem_meta
+from pipeline.opd.selfplay import stem_meta
 from pipeline.opd.store import read_jsonl, write_jsonl
 from pipeline.replay import meta_prompts
 from pipeline.tokenizer_fix import check_tokenizer
@@ -1527,6 +1526,8 @@ def _probe_audio_stream_info(path: Path) -> dict | None:
 def _decode_wave_16k(path: Path) -> np.ndarray | None:
     """读取音频为 16 kHz 单声道 float32 波形（优先 torchcodec，回退 ffmpeg）。"""
     try:
+        from pipeline.opd.selfplay import prepare_pools
+
         return prepare_pools.load_audio(path = path)
     except Exception:
         pass
@@ -1589,6 +1590,8 @@ def _extract_v2b_audio_to_flac(
         return round(number = float(actual_dur), ndigits = 3)
 
     if cand_path.is_file() and offset_s is not None:
+        from pipeline.opd.selfplay import prepare_pools
+
         return prepare_pools._unpack_v2b_to_flac(
             row = {**row, "audio_path": str(cand_path)},
             out_path = out_path,
@@ -1598,6 +1601,8 @@ def _extract_v2b_audio_to_flac(
         )
 
     if shard_dir is not None and raw_ap in shard_entries:
+        from pipeline.opd.selfplay import prepare_pools
+
         return prepare_pools._unpack_v2b_to_flac(
             row = row,
             out_path = out_path,
@@ -1857,6 +1862,8 @@ def _build_v2b_real_jobs(
     # tier 0: mode == "real" 且 asr_model is None（人工转写）
     # tier 1: mode == "real" 且 asr_model is not None（ASR 转写）
     # tier 2: 其余 mode not in ("nonspeech", "tts") 的语音兜底
+    from pipeline.opd.selfplay import prepare_pools
+
     with open(file = v2b_manifest, mode = "r", encoding = "utf-8") as handle:
         for line in handle:
             if not line.strip():
@@ -2062,11 +2069,12 @@ def prep_jobs(
     built_rows = read_jsonl(path = built_jsonl)
     exclude_ids = _load_exclude_sample_ids(path = exclude_json)
 
-    exclusions = (
-        prepare_t84.load_t84_exclusions()
-        if load_default_exclusions
-        else {"t72_uids": set(), "v2b_ids": set(), "video_keys": set(), "clip_ids": set(), "replay_ids": set(), "stem_keys": set()}
-    )
+    if load_default_exclusions:
+        from pipeline.opd.selfplay import prepare_t84
+
+        exclusions = prepare_t84.load_t84_exclusions()
+    else:
+        exclusions = {"t72_uids": set(), "v2b_ids": set(), "video_keys": set(), "clip_ids": set(), "replay_ids": set(), "stem_keys": set()}
     exclusions["v2b_ids"].update(_load_extra_exclude_v2b_ids(path = extra_exclude_v2b_ids))
 
     stem_deficits: Counter = Counter()
@@ -2653,6 +2661,8 @@ def build_extra_manifest(
             teacher_content = [
                 {"type": "text", "text": f"{transcript}\n\n{question}"},
             ]
+
+        from pipeline.opd.media import validate_student_content, validate_teacher_content
 
         validate_student_content(content = student_content, modality = "audio")
         validate_teacher_content(content = teacher_content)
