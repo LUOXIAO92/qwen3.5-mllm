@@ -236,13 +236,26 @@ _CLEAN_V3_SYS_5B_THINK = {
     "it": "Segui prima in ordine il senso di ogni frase sentita a partire da 1. [0.0, , poi riassumi in modo naturale il contenuto principale del tratto richiesto.",
 }
 
+_CLEAN_V3_SYS_POOL2_PARALINGUISTIC = {
+    "zh": "请根据刚才听到的声音和语气，直接自然地回答问题。",
+    "en": "Answer the question directly and naturally based on the voice and tone you just heard.",
+    "ja": "先ほど聞こえた声と口調をもとに、質問に直接自然に答えてください。",
+    "ko": "방금 들은 목소리와 어조를 바탕으로 질문에 직접 자연스럽게 답하세요.",
+    "de": "Beantworte die Frage direkt und natürlich anhand der Stimme und des Tonfalls, die du gerade gehört hast.",
+    "fr": "Réponds directement et naturellement à la question d'après la voix et le ton que tu viens d'entendre.",
+    "ru": "Ответьте на вопрос прямо и естественно, опираясь на голос и интонацию, которые вы только что услышали.",
+    "pt": "Responda à pergunta de forma direta e natural com base na voz e no tom que você acabou de ouvir.",
+    "es": "Responde a la pregunta de forma directa y natural según la voz y el tono que acabas de escuchar.",
+    "it": "Rispondi alla domanda in modo diretto e naturale in base alla voce e al tono che hai appena sentito.",
+}
+
 _GIBBERISH_REPEAT_CHAR_RE = re.compile(pattern = r"(.)\1{15,}")
 _HAS_WORD_CHAR_RE = re.compile(pattern = r"[0-9A-Za-z\u00c0-\u024f\u0400-\u04ff\u0600-\u06ff\u0e00-\u0e7f\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
 
 
 def _extract_source_transcript(row: dict) -> str:
     """从 T84 纯音频样本行中提取真实音频原话，供穿帮过滤器做 Layer 3 两级原话豁免。"""
-    for key in ("source_transcript", "transcript", "user_text"):
+    for key in ("source_transcript", "transcript", "script", "user_text"):
         val = str(row.get(key) or "").strip()
         if val:
             return val
@@ -361,6 +374,26 @@ def build_t88_teacher_prompt(
     # Pool 2 纯音频问答 / 指令
     source_kind = str(row.get("source_kind") or "")
     question = str(row.get("question") or row.get("user_text") or "").strip()
+    if pool == 2 and source_kind == "tts_paralinguistic":
+        transcript = _extract_source_transcript(row = row)
+        acoustic_desc = str(row.get("acoustic_desc") or "").strip()
+        if acoustic_desc:
+            if lang_key == "zh":
+                user_text = f"你听到的声音（{acoustic_desc}）：\n{transcript}\n\n{question}"
+            elif lang_key == "ja":
+                user_text = f"聞こえた声（{acoustic_desc}）：\n{transcript}\n\n{question}"
+            elif lang_key == "ko":
+                user_text = f"방금 들은 목소리({acoustic_desc}):\n{transcript}\n\n{question}"
+            else:
+                header_stem = header.rstrip(":：").strip()
+                user_text = f"{header_stem} ({acoustic_desc}):\n{transcript}\n\n{question}"
+        else:
+            user_text = f"{header}\n{transcript}\n\n{question}"
+        sys_prompt = _CLEAN_V3_SYS_POOL2_PARALINGUISTIC[lang_key]
+        content = [{"type": "text", "text": user_text}]
+        validate_teacher_content(content = content)
+        return sys_prompt, content
+
     if pool == 2 and source_kind == "v2b_real":
         transcript = _extract_source_transcript(row = row)
         if teacher_prompt_style in ("clean_v3", "clean_v2"):
@@ -446,7 +479,12 @@ def _prepare_extra_audio_row(row: dict, manifest_dir: Path) -> tuple[dict, list[
 
     copied = dict(row)
     source_kind = str(copied.get("source_kind") or "")
-    if copied.get("pool") is None and source_kind in ("tts_free_chat", "tts_stem_oral", "v2b_real"):
+    if copied.get("pool") is None and source_kind in (
+        "tts_free_chat",
+        "tts_stem_oral",
+        "v2b_real",
+        "tts_paralinguistic",
+    ):
         copied["pool"] = 2
 
     if not copied.get("student_content"):

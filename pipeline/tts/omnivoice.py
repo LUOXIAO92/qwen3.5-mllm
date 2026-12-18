@@ -1,4 +1,4 @@
-"""OmniVoice（k2-fsa/OmniVoice）TTS 封装：读取合成任务，批量克隆合成，输出 16 kHz 单声道 FLAC。
+"""OmniVoice（k2-fsa/OmniVoice）TTS 封装：读取合成任务，支持声音克隆、声学设计与自动音色，输出 16 kHz 单声道 FLAC。
 
 用法（在 envs/tts-omnivoice 环境中运行，GPU 命令需通过 flock 排队）::
 
@@ -15,8 +15,10 @@
     - ``sample_id``：必填，输出文件名为 ``<sample_id>.flac``
     - ``text``：必填，已规范化的朗读稿，原样送入模型
     - ``lang``：必填，上述语言代码
-    - ``ref_audio``、``ref_text``：克隆模式必填（参考音频路径与其文本）。
-      两者都缺省时退化为 OmniVoice 的自动音色（随机音色），结果中 ``mode`` 记为 ``auto``
+    - ``ref_audio``、``ref_text``：克隆模式必填（参考音频路径与其文本），结果中 ``mode`` 记为 ``clone``
+    - ``instruct``：可选，非空字符串，走 OmniVoice 声学设计模式（与 ``ref_audio`` 互斥），结果中 ``mode`` 记为 ``voice_design``
+    - ``ref_audio`` 与 ``instruct`` 均缺省时走自动音色（随机音色），结果中 ``mode`` 记为 ``auto``
+    - ``speed``：可选，正浮点数（如 ``0.72``、``0.82``、``1.35``）
     - ``seed``：可选，整数。同一批内取第一条的种子，批与批之间互不影响
     - 其余字段（``entry_id``、``voice_id``、``ref_lang`` 等）原样带入结果
 
@@ -33,20 +35,28 @@
 权重许可：CC-BY-NC（非商用，训练数据含 Emilia）；代码为 Apache-2.0。
 """
 
+from __future__ import annotations
+
 import argparse
 import json
+import math
 import sys
 import time
 from pathlib import Path
 
-import soundfile as sf
 import torch
 import torchaudio
+
+try:
+    import soundfile as sf
+except ImportError:
+    sf = None
 
 from pipeline.text.langs import CHARS_PER_SECOND
 
 MODEL_NAME = "k2-fsa/OmniVoice"
 TARGET_SR = 16000
+MODE_ORDER = ("clone", "voice_design", "auto")
 
 SUPPORTED_LANGS = {
     "zh", "en", "ja", "ko", "de", "fr", "ru", "pt", "es",
@@ -58,58 +68,148 @@ SUPPORTED_LANGS = {
 LANG_MAP = {"ar": "arb"}
 
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description = "OmniVoice 批量克隆合成")
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description = "OmniVoice 批量克隆与声学设计合成")
     parser.add_argument("--input", required = True, help = "合成任务 JSONL")
     parser.add_argument("--output-dir", required = True, help = "FLAC 与 results.jsonl 的输出目录")
-    parser.add_argument("--batch-size", type = int, default = 16, help = "每批条数")
-    parser.add_argument("--num-step", type = int, default = 32, help = "扩散步数（上游默认 32）")
-    parser.add_argument("--seed", type = int, default = 0, help = "任务行没有 seed 时使用")
+    parser.add_argument(
+        "--batch-size",
+        type = int,
+        default = 16,
+        help = "每批条数",
+    )
+    parser.add_argument(
+        "--num-step",
+        type = int,
+        default = 32,
+        help = "扩散步数（上游默认 32）",
+    )
+    parser.add_argument(
+        "--seed",
+        type = int,
+        default = 0,
+        help = "任务行没有 seed 时使用",
+    )
     parser.add_argument("--model", default = MODEL_NAME, help = "模型名或本地路径")
     parser.add_argument("--device", default = "cuda:0")
-    return parser.parse_args()
+    return parser.parse_args(args = argv)
 
 
 def load_jobs(path: str) -> list[dict]:
     jobs = []
-    with open(path, encoding = "utf-8") as f:
+    with open(file = path, encoding = "utf-8") as f:
         for line in f:
             line = line.strip()
             if line:
-                jobs.append(json.loads(line))
+                jobs.append(json.loads(s = line))
     return jobs
 
 
+def resolve_job_mode(job: dict) -> str:
+    """判定任务行所属的三种模式：clone / voice_design / auto。"""
+    if job.get("ref_audio"):
+        return "clone"
+    instruct = job.get("instruct")
+    if isinstance(instruct, str) and instruct.strip():
+        return "voice_design"
+    return "auto"
+
+
+def validate_job(job: dict) -> str:
+    """校验单条任务行；合法返回空串，否则返回错误原因。"""
+    if job.get("lang") not in SUPPORTED_LANGS:
+        return f"不支持的语言代码：{job.get('lang')}"
+    ref_audio = job.get("ref_audio")
+    ref_text = job.get("ref_text")
+    instruct = job.get("instruct")
+    if instruct is not None and not isinstance(instruct, str):
+        return f"instruct 必须为字符串：{instruct!r}"
+    has_instruct = isinstance(instruct, str) and bool(instruct.strip())
+    if ref_audio and has_instruct:
+        return "ref_audio 与 instruct 互斥，不能同时给出"
+    if bool(ref_audio) != bool(ref_text):
+        return "ref_audio 与 ref_text 必须同时给出"
+    speed = job.get("speed")
+    if speed is not None:
+        if isinstance(speed, bool) or not isinstance(speed, (int, float)):
+            return f"speed 必须为正数：{speed!r}"
+        if not math.isfinite(float(speed)) or float(speed) <= 0.0:
+            return f"speed 必须大于 0：{speed}"
+    return ""
+
+
+def build_mode_batches(jobs: list[dict], batch_size: int) -> list[list[dict]]:
+    """严格按三种模式（clone / voice_design / auto）分组、组内按估计时长排序并切批。"""
+    batches: list[list[dict]] = []
+    for mode in MODE_ORDER:
+        group = [job for job in jobs if resolve_job_mode(job = job) == mode]
+        group.sort(key = lambda j: len(j["text"]) / CHARS_PER_SECOND.get(j["lang"], 10.0))
+        for i in range(0, len(group), batch_size):
+            batches.append(group[i : i + batch_size])
+    return batches
+
+
 def to_flac_16k(wave, sr: int, path: Path) -> float:
-    """24 kHz 的模型输出转成 16 kHz 单声道 FLAC，返回时长（秒）。"""
-    tensor = torch.as_tensor(wave, dtype = torch.float32).reshape(1, -1)
-    tensor = torchaudio.functional.resample(waveform = tensor, orig_freq = sr, new_freq = TARGET_SR)
-    audio = tensor.squeeze(0).clamp(-1.0, 1.0).numpy()
-    sf.write(file = str(path), data = audio, samplerate = TARGET_SR, format = "FLAC", subtype = "PCM_16")
+    """将模型输出转成 16 kHz 单声道 FLAC，返回时长（秒）。"""
+    if sf is None:
+        raise ImportError("缺少 soundfile，无法写出 FLAC 音频")
+    tensor = torch.as_tensor(data = wave, dtype = torch.float32).reshape(1, -1)
+    if sr != TARGET_SR:
+        tensor = torchaudio.functional.resample(
+            waveform = tensor,
+            orig_freq = sr,
+            new_freq = TARGET_SR,
+        )
+    audio = tensor.squeeze(dim = 0).clamp(min = -1.0, max = 1.0).numpy()
+    sf.write(
+        file = str(path),
+        data = audio,
+        samplerate = TARGET_SR,
+        format = "FLAC",
+        subtype = "PCM_16",
+    )
     return len(audio) / TARGET_SR
 
 
-def synthesize_batch(model, batch: list[dict], prompts: dict, num_step: int, seed: int) -> list:
-    """合成一批。克隆行用缓存的音色 prompt；没有参考音频的行走自动音色。"""
+def synthesize_batch(
+    model,
+    batch: list[dict],
+    prompts: dict,
+    num_step: int,
+    seed: int,
+) -> list:
+    """合成一批同模式任务。clone 用缓存音色 prompt，voice_design 传 instruct，auto 走自动音色。"""
+    modes = {resolve_job_mode(job = job) for job in batch}
+    if len(modes) != 1:
+        raise ValueError(f"同批任务不能混入不同模式：{sorted(modes)}")
+    mode = next(iter(modes))
     texts = [job["text"] for job in batch]
     langs = [LANG_MAP.get(job["lang"], job["lang"]) for job in batch]
-    clone_prompts = [prompts.get((job.get("ref_audio"), job.get("ref_text"))) for job in batch]
-    torch.manual_seed(seed)
-    # 一批内克隆行与自动音色行不能混用同一次调用，调用方已按模式分批
-    kwargs = dict(
+    torch.manual_seed(seed = seed)
+    # 一批内不同模式不能混用同一次调用，调用方已按三种模式严格分批
+    kwargs: dict = dict(
         text = texts,
         language = langs,
         num_step = num_step,
         # 关闭模型自带的文本规范化：朗读稿已由我们自己规范化，模型不得再改动
         normalize_text = False,
     )
-    if all(p is not None for p in clone_prompts):
-        kwargs["voice_clone_prompt"] = clone_prompts
+    if mode == "clone":
+        clone_prompts = [prompts.get((job.get("ref_audio"), job.get("ref_text"))) for job in batch]
+        if all(p is not None for p in clone_prompts):
+            kwargs["voice_clone_prompt"] = clone_prompts
+    elif mode == "voice_design":
+        kwargs["instruct"] = [job["instruct"] for job in batch]
+    if any(job.get("speed") is not None for job in batch):
+        kwargs["speed"] = [
+            float(job["speed"]) if job.get("speed") is not None else None
+            for job in batch
+        ]
     return model.generate(**kwargs)
 
 
-def main() -> None:
-    args = parse_args()
+def main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv = argv)
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents = True, exist_ok = True)
     jobs = load_jobs(path = args.input)
@@ -117,12 +217,13 @@ def main() -> None:
     from omnivoice import OmniVoice
 
     model = OmniVoice.from_pretrained(
-        args.model,
+        pretrained_model_name_or_path = args.model,
         device_map = args.device,
         dtype = torch.float16,
     )
     sr = model.sampling_rate
-    torch.cuda.reset_peak_memory_stats()
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
 
     # 每个不同的（参考音频，参考文本）只编码一次
     prompts: dict = {}
@@ -130,17 +231,22 @@ def main() -> None:
     todo = []
     for job in jobs:
         result = dict(job)
-        result.update(tts_model = "omnivoice", audio_path = None, duration_s = None, status = "failed", error = None)
+        result.update(
+            tts_model = "omnivoice",
+            audio_path = None,
+            duration_s = None,
+            status = "failed",
+            error = None,
+        )
         results[job["sample_id"]] = result
+        err = validate_job(job = job)
+        if err:
+            result["error"] = err
+            continue
+        mode = resolve_job_mode(job = job)
+        result["mode"] = mode
         ref_audio, ref_text = job.get("ref_audio"), job.get("ref_text")
-        if job["lang"] not in SUPPORTED_LANGS:
-            result["error"] = f"不支持的语言代码：{job['lang']}"
-            continue
-        if bool(ref_audio) != bool(ref_text):
-            result["error"] = "ref_audio 与 ref_text 必须同时给出"
-            continue
-        result["mode"] = "clone" if ref_audio else "auto"
-        if ref_audio and (ref_audio, ref_text) not in prompts:
+        if mode == "clone" and (ref_audio, ref_text) not in prompts:
             try:
                 prompts[(ref_audio, ref_text)] = model.create_voice_clone_prompt(
                     ref_audio = ref_audio,
@@ -151,49 +257,60 @@ def main() -> None:
                 continue
         todo.append(job)
 
-    # 按模式分组、再按估计的朗读时长排序（不同语言的字符数不可直接比较），减少批内填充
-    todo.sort(key = lambda j: (bool(j.get("ref_audio")), len(j["text"]) / CHARS_PER_SECOND.get(j["lang"], 10.0)))
-    batches = [todo[i : i + args.batch_size] for i in range(0, len(todo), args.batch_size)]
+    # 严格按三种模式（clone / voice_design / auto）分别排序并切批
+    batches = build_mode_batches(jobs = todo, batch_size = args.batch_size)
 
     audio_seconds = 0.0
     start = time.time()
-    for batch in batches:
-        # 模式不同的行不放进同一批
-        groups = [[j for j in batch if bool(j.get("ref_audio")) == m] for m in (True, False)]
-        for group in groups:
-            if not group:
-                continue
-            seed = group[0].get("seed", args.seed)
-            try:
-                waves = synthesize_batch(model = model, batch = group, prompts = prompts, num_step = args.num_step, seed = seed)
-            except Exception as exc:
-                for job in group:
-                    results[job["sample_id"]]["error"] = f"合成失败：{exc}"
-                continue
-            for job, wave in zip(group, waves):
-                path = out_dir / f"{job['sample_id']}.flac"
-                duration = to_flac_16k(wave = wave, sr = sr, path = path)
-                result = results[job["sample_id"]]
-                result.update(audio_path = str(path), duration_s = round(duration, 3), status = "ok")
-                audio_seconds += duration
-    torch.cuda.synchronize()
+    for group in batches:
+        raw_seed = group[0].get("seed")
+        seed = raw_seed if isinstance(raw_seed, int) and not isinstance(raw_seed, bool) else args.seed
+        try:
+            waves = synthesize_batch(
+                model = model,
+                batch = group,
+                prompts = prompts,
+                num_step = args.num_step,
+                seed = seed,
+            )
+        except Exception as exc:
+            for job in group:
+                results[job["sample_id"]]["error"] = f"合成失败：{exc}"
+            continue
+        for job, wave in zip(group, waves):
+            path = out_dir / f"{job['sample_id']}.flac"
+            duration = to_flac_16k(wave = wave, sr = sr, path = path)
+            result = results[job["sample_id"]]
+            result.update(
+                audio_path = str(path),
+                duration_s = round(number = duration, ndigits = 3),
+                status = "ok",
+            )
+            audio_seconds += duration
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
     elapsed = time.time() - start
 
-    with open(out_dir / "results.jsonl", "w", encoding = "utf-8") as f:
+    with open(file = out_dir / "results.jsonl", mode = "w", encoding = "utf-8") as f:
         for job in jobs:
-            f.write(json.dumps(results[job["sample_id"]], ensure_ascii = False) + "\n")
+            f.write(json.dumps(obj = results[job["sample_id"]], ensure_ascii = False) + "\n")
 
+    peak_vram_gb = (
+        round(number = torch.cuda.max_memory_allocated() / 2**30, ndigits = 2)
+        if torch.cuda.is_available()
+        else 0.0
+    )
     stats = dict(
         n_jobs = len(jobs),
         n_ok = sum(r["status"] == "ok" for r in results.values()),
         batch_size = args.batch_size,
         num_step = args.num_step,
-        audio_seconds = round(audio_seconds, 2),
-        gen_seconds = round(elapsed, 2),
-        realtime_factor = round(audio_seconds / elapsed, 2) if elapsed > 0 else None,
-        peak_vram_gb = round(torch.cuda.max_memory_allocated() / 2**30, 2),
+        audio_seconds = round(number = audio_seconds, ndigits = 2),
+        gen_seconds = round(number = elapsed, ndigits = 2),
+        realtime_factor = round(number = audio_seconds / elapsed, ndigits = 2) if elapsed > 0 else None,
+        peak_vram_gb = peak_vram_gb,
     )
-    print(json.dumps(stats, ensure_ascii = False), file = sys.stderr)
+    print(json.dumps(obj = stats, ensure_ascii = False), file = sys.stderr)
 
 
 if __name__ == "__main__":

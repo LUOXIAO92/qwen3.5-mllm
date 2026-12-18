@@ -788,6 +788,90 @@ class LeakFilterTest(unittest.TestCase):
         )
         self.assertTrue(res_clean_long["passed"], msg = res_clean_long["reasons"])
 
+    def test_paralinguistic_bracket_and_tag_leak_rules_and_benign_zero_fp(self):
+        # 1. 中英日韩欧副语言括号/标签/instruct 泄露必须严格拦截（think 与 answer 均拦）
+        leak_phrases = [
+            ("zh", "根据括号里的描述，说话人采用了耳语。"),
+            ("zh", "括号中注明了这是愤怒的语气。"),
+            ("zh", "括号内写着对方在轻声安慰。"),
+            ("zh", "按照注明的语气，这里应该理解为反讽。"),
+            ("zh", "根据声学标签，这段语音偏冷淡。"),
+            ("zh", "音频标签显示说话人正在颤抖。"),
+            ("zh", "提示中注明这是四川话口音。"),
+            ("zh", "你听到的声音（温柔耳语）：夜深了。"),
+            ("en", "From the description in parentheses, the speaker sounds calm."),
+            ("en", "The parenthetical description says it is whispered."),
+            ("en", "Based on the bracketed description, the tone is ironic."),
+            ("en", "The voice instruct asks for a soothing delivery."),
+            ("en", "Looking at the tts instruct, the speaker uses a British accent."),
+            ("en", "The style tag indicates an angry mood."),
+            ("en", "What you heard (soft breathy whisper): Take it easy."),
+            ("ja", "括弧内の記述によると、優しいささやき声です。"),
+            ("ja", "聞こえた声（優しいささやき）：大丈夫だよ。"),
+            ("ko", "괄호 안의 설명에 따르면 부드러운 속삭임입니다."),
+            ("ko", "방금 들은 목소리(부드러운 속삭임): 천천히 쉬세요."),
+            ("de", "Laut der Beschreibung in Klammern klingt die Stimme ruhig."),
+            ("fr", "La description entre parenthèses indique un ton sarcastique."),
+            ("fr", "Selon la balise acoustique, la voix est douce."),
+            ("es", "Según la descripción entre paréntesis, habla con ironía."),
+            ("pt", "A descrição entre parênteses mostra um tom calmo."),
+            ("it", "La descrizione tra parentesi indica un sussurro gentile."),
+            ("ru", "Описание в скобках указывает на мягкий шёпот."),
+            ("ru", "Акустический тег показывает сердитый тон."),
+        ]
+        for lang, phrase in leak_phrases:
+            res_ans = leak_filter.check_response(
+                raw_text = phrase,
+                thinking = False,
+                source_transcript = "normal spoken line",
+                task_group = "pool2",
+                lang = lang,
+            )
+            self.assertFalse(res_ans["passed"], msg = f"answer 未拦截副语言穿帮：{lang} | {phrase}")
+            res_think = leak_filter.check_response(
+                raw_text = f"{phrase}\n</think>\n\nThe speaker sounds calm.",
+                thinking = True,
+                source_transcript = "normal spoken line",
+                task_group = "pool2",
+                lang = lang,
+            )
+            self.assertFalse(res_think["passed"], msg = f"think 未拦截副语言穿帮：{lang} | {phrase}")
+
+        # 2. 正常声学/情绪/方言/口音/ASMR 听感词严禁误伤
+        benign_cases = [
+            ("zh", "说话人用轻声细语和温柔耳语安慰听众，带有明显气声，很像助眠 ASMR。"),
+            ("zh", "这段声音先是冷淡克制，随后转为明显的愤怒和反讽，尾音甚至有些颤抖。"),
+            ("zh", "听得出对方带着浓厚的四川话和东北话腔调，中间还模仿了几句英式口音。"),
+            ("en", "The speaker uses a breathy whisper with a soothing ASMR feel to help the listener unwind."),
+            ("en", "Although the words sound polite, the sarcastic tone and clipped British accent show clear annoyance."),
+            ("en", "Her voice sounds cold, distant, and slightly trembling as she delivers the news."),
+            ("ja", "話し手は優しいささやき声で落ち着いて語りかけており、相手を安心させようとしています。"),
+            ("ko", "화자는 부드러운 속삭임으로 차분하게 말을 건네며 상대를 위로하고 있습니다."),
+            ("de", "Die Stimme klingt sanft und flüsternd, fast wie beruhigendes ASMR am späten Abend."),
+            ("fr", "Le ton sarcastique et sec montre clairement que la personne n'est pas ravie de cette réunion."),
+            ("es", "Su voz suena temblorosa y algo molesta, aunque intenta mantener la calma."),
+            ("pt", "O tom acolhedor e suave transmite tranquilidade e carinho ao ouvinte."),
+            ("it", "Il tono ironico fa capire che il parlante in realtà non è affatto entusiasta."),
+            ("ru", "Голос звучит тихо, мягко и почти шёпотом, создавая спокойную и уютную атмосферу."),
+        ]
+        for lang, text in benign_cases:
+            res_nt = leak_filter.check_response(
+                raw_text = text,
+                thinking = False,
+                source_transcript = "some spoken content",
+                task_group = "pool2",
+                lang = lang,
+            )
+            self.assertTrue(res_nt["passed"], msg = f"正常声学听感词误伤（nothink）：{lang} | {text} -> {res_nt['reasons']}")
+            res_th = leak_filter.check_response(
+                raw_text = f"{text}\n</think>\n\n{text}",
+                thinking = True,
+                source_transcript = "some spoken content",
+                task_group = "pool2",
+                lang = lang,
+            )
+            self.assertTrue(res_th["passed"], msg = f"正常声学听感词误伤（think）：{lang} | {text} -> {res_th['reasons']}")
+
 
 @unittest.skipUnless((MODEL_DIR / "config.json").exists(), "需要阶段 1 模型目录中的代码与配置")
 class CptAndZeroTeacherCETrainTest(unittest.TestCase):
@@ -1410,6 +1494,97 @@ class PrepareAndRunT88Test(unittest.TestCase):
         )
         self.assertEqual(v2b_sys, prepare_t88._CLEAN_V2_SYS_POOL2_V2B["zh"])
         self.assertIn("你听到的内容：", v2b_content[0]["text"])
+
+    def test_build_t88_teacher_prompt_tts_paralinguistic_10_langs_and_empty_fallback(self):
+        langs_10 = ("zh", "en", "ja", "ko", "de", "fr", "ru", "pt", "es", "it")
+        self.assertEqual(set(prepare_t88._CLEAN_V3_SYS_POOL2_PARALINGUISTIC.keys()), set(langs_10))
+
+        expected_prefixes = {
+            "zh": "你听到的声音（轻柔耳语）：\n",
+            "ja": "聞こえた声（優しいささやき）：\n",
+            "ko": "방금 들은 목소리(부드러운 속삭임):\n",
+            "en": "What you heard (soft breathy whisper):\n",
+            "de": "Was du gehört hast (sanftes Flüstern):\n",
+            "fr": "Ce que tu as entendu (chuchotement doux):\n",
+            "ru": "То, что вы услышали (мягкий шёпот):\n",
+            "pt": "O que você ouviu (sussurro suave):\n",
+            "es": "Lo que escuchaste (susurro suave):\n",
+            "it": "Ciò che hai sentito (sussurro dolce):\n",
+        }
+        descs = {
+            "zh": "轻柔耳语",
+            "ja": "優しいささやき",
+            "ko": "부드러운 속삭임",
+            "en": "soft breathy whisper",
+            "de": "sanftes Flüstern",
+            "fr": "chuchotement doux",
+            "ru": "мягкий шёпот",
+            "pt": "sussurro suave",
+            "es": "susurro suave",
+            "it": "sussurro dolce",
+        }
+        for lang in langs_10:
+            sys_p, content = prepare_t88.build_t88_teacher_prompt(
+                row = {
+                    "sample_id": f"para-{lang}",
+                    "pool": 2,
+                    "source_kind": "tts_paralinguistic",
+                    "lang": lang,
+                    "thinking": False,
+                    "script": "Hello spoken transcript.",
+                    "acoustic_desc": descs[lang],
+                    "question": "How does the speaker sound?",
+                },
+                teacher_prompt_style = "clean_v3",
+                thinking = False,
+            )
+            self.assertEqual(sys_p, prepare_t88._CLEAN_V3_SYS_POOL2_PARALINGUISTIC[lang])
+            self.assertEqual(
+                content,
+                [{"type": "text", "text": f"{expected_prefixes[lang]}Hello spoken transcript.\n\nHow does the speaker sound?"}],
+            )
+
+        # acoustic_desc 为空时回退至对应语种标准抬头 _CLEAN_V2_USER_HEADERS
+        sys_empty, content_empty = prepare_t88.build_t88_teacher_prompt(
+            row = {
+                "sample_id": "para-zh-empty-desc",
+                "pool": 2,
+                "source_kind": "tts_paralinguistic",
+                "lang": "zh",
+                "thinking": True,
+                "transcript": "今天辛苦了。",
+                "acoustic_desc": "   ",
+                "question": "这段话的语气如何？",
+            },
+            teacher_prompt_style = "clean_v3",
+            thinking = True,
+        )
+        self.assertEqual(sys_empty, prepare_t88._CLEAN_V3_SYS_POOL2_PARALINGUISTIC["zh"])
+        self.assertEqual(
+            content_empty[0]["text"],
+            "你听到的内容：\n今天辛苦了。\n\n这段话的语气如何？",
+        )
+
+        # 非 10 语种回退到英文抬头与英文系统提示
+        sys_th, content_th = prepare_t88.build_t88_teacher_prompt(
+            row = {
+                "sample_id": "para-th",
+                "pool": 2,
+                "source_kind": "tts_paralinguistic",
+                "lang": "th",
+                "thinking": False,
+                "transcript": "สวัสดีตอนเย็น",
+                "acoustic_desc": "warm gentle tone",
+                "question": "What tone does the speaker use?",
+            },
+            teacher_prompt_style = "clean_v3",
+            thinking = False,
+        )
+        self.assertEqual(sys_th, prepare_t88._CLEAN_V3_SYS_POOL2_PARALINGUISTIC["en"])
+        self.assertEqual(
+            content_th[0]["text"],
+            "What you heard (warm gentle tone):\nสวัสดีตอนเย็น\n\nWhat tone does the speaker use?",
+        )
 
     @unittest.skipUnless((MODEL_DIR / "tokenizer_config.json").exists(), "需要阶段 1 模型分词器配置")
     def test_prepare_prompts_exclude_sample_ids_and_extra_audio_manifest(self):

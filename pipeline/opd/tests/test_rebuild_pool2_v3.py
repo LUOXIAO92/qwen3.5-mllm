@@ -1091,6 +1091,219 @@ class PrepJobsAndDownstreamPipelineTest(unittest.TestCase):
                     tts_results_jsonl = short_tts_path,
                 )
 
+    def test_tts_paralinguistic_dual_engine_jobs_and_multi_results_manifest(self):
+        self.assertEqual(rebuild_pool2_v3.SOURCE_KIND_ALIASES["tts_paralinguistic"], "tts_paralinguistic")
+        self.assertEqual(rebuild_pool2_v3.SOURCE_KIND_ALIASES["tts_paralinguistic_v3"], "tts_paralinguistic")
+        self.assertEqual(
+            rebuild_pool2_v3.JOB_GROUP_BY_SOURCE_KIND["tts_paralinguistic"],
+            "tts_paralinguistic_v3",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            omni_dir = root / "omni_out"
+            qwen3_dir = root / "qwen3_out"
+            fc_flac = _write_tone_flac(path = omni_dir / "p2-fc-zh.flac", seconds = 3.0)
+            para_en_flac = _write_tone_flac(path = omni_dir / "p2-para-en.flac", seconds = 3.5)
+            para_ja_flac = _write_tone_flac(path = omni_dir / "p2-para-ja.flac", seconds = 3.2)
+            para_zh_flac = _write_tone_flac(path = qwen3_dir / "p2-para-zh.flac", seconds = 4.2)
+
+            selected_rows = [
+                {
+                    "slot_id": "p2-fc-zh",
+                    "source_kind": "tts_free_chat",
+                    "lang": "zh",
+                    "thinking": False,
+                    "question": "晚上睡前喝温牛奶真的有助于入睡吗？",
+                },
+                {
+                    "slot_id": "p2-para-zh",
+                    "source_kind": "tts_paralinguistic",
+                    "lang": "zh",
+                    "thinking": True,
+                    "paralinguistic_category": "asmr_whisper",
+                    "tts_engine": "qwen3_tts",
+                    "tts_instruct": "极轻柔的温柔耳语，略带气声，语速非常缓慢",
+                    "acoustic_desc": "轻柔缓慢的温柔耳语，带有明显气声",
+                    "script": "夜深了，外面很安静，把肩放松下来，慢慢呼吸就好。",
+                    "question": "说话人的声音听起来是什么风格？这段话想传达什么感觉？",
+                },
+                {
+                    "slot_id": "p2-para-en",
+                    "source_kind": "tts_paralinguistic_v3",
+                    "lang": "en",
+                    "thinking": False,
+                    "paralinguistic_category": "sarcastic_tone",
+                    "tts_engine": "omnivoice",
+                    "tts_instruct": "Dry, slow sarcastic tone with a skeptical edge",
+                    "tts_speed": 0.82,
+                    "acoustic_desc": "dry, slow sarcastic tone",
+                    "script": "Oh wonderful, another last-minute meeting right before Friday evening.",
+                    "question": "Is the speaker genuinely excited about the meeting, or being sarcastic?",
+                },
+                {
+                    "slot_id": "p2-para-ja",
+                    "source_kind": "tts_paralinguistic",
+                    "lang": "ja",
+                    "thinking": False,
+                    "paralinguistic_category": "gentle_whisper",
+                    "tts_engine": "omnivoice",
+                    "tts_instruct": "優しいささやき声",
+                    "acoustic_desc": "優しく落ち着いたささやき声",
+                    "transcript": "大丈夫、今日はもうゆっくり休んでね。",
+                    "question": "話し手はどんな気持ちで語りかけていますか？",
+                },
+            ]
+            selected_path = root / "selected_para.jsonl"
+            write_jsonl(path = selected_path, rows = selected_rows)
+
+            # 1. make_tts_jobs 默认将 qwen3_tts 写到 out_jsonl 同目录的 qwen3_tts_jobs_v3.jsonl
+            omni_jobs_path = root / "jobs" / "tts_jobs_v3.jsonl"
+            stats_default = rebuild_pool2_v3.make_tts_jobs(
+                selected_jsonl = selected_path,
+                out_jsonl = omni_jobs_path,
+                seed = 8803,
+            )
+            default_qwen3_path = omni_jobs_path.parent / "qwen3_tts_jobs_v3.jsonl"
+            self.assertEqual(stats_default["omnivoice_jobs"], 3)
+            self.assertEqual(stats_default["qwen3_tts_jobs"], 1)
+            self.assertEqual(stats_default["n_jobs"], 4)
+            self.assertEqual(stats_default["tts_jobs"], 4)
+            self.assertEqual(stats_default["out_jsonl"], str(omni_jobs_path))
+            self.assertEqual(stats_default["qwen3_out_jsonl"], str(default_qwen3_path))
+            self.assertTrue(default_qwen3_path.is_file())
+
+            # 2. CLI --qwen3-out-jsonl 显式指定路径
+            custom_qwen3_path = root / "custom_qwen3_jobs.jsonl"
+            ret_make = rebuild_pool2_v3.main(
+                argv = [
+                    "make-tts-jobs",
+                    "--selected-jsonl", str(selected_path),
+                    "--out-jsonl", str(omni_jobs_path),
+                    "--qwen3-out-jsonl", str(custom_qwen3_path),
+                    "--seed", "8803",
+                ]
+            )
+            self.assertEqual(ret_make, 0)
+
+            omni_jobs = {r["sample_id"]: r for r in read_jsonl(path = omni_jobs_path)}
+            qwen3_jobs = {r["sample_id"]: r for r in read_jsonl(path = custom_qwen3_path)}
+
+            self.assertEqual(set(omni_jobs.keys()), {"p2-fc-zh", "p2-para-en", "p2-para-ja"})
+            self.assertEqual(set(qwen3_jobs.keys()), {"p2-para-zh"})
+
+            # 严禁将 question 当作 tts_paralinguistic 朗读文本
+            q_job = qwen3_jobs["p2-para-zh"]
+            self.assertEqual(q_job["text"], selected_rows[1]["script"])
+            self.assertNotEqual(q_job["text"], selected_rows[1]["question"])
+            self.assertEqual(q_job["mode"], "voice_design")
+            self.assertEqual(q_job["instruct"], selected_rows[1]["tts_instruct"])
+            self.assertEqual(q_job["paralinguistic_category"], "asmr_whisper")
+            self.assertEqual(q_job["slot_id"], "p2-para-zh")
+            self.assertIsInstance(q_job["seed"], int)
+
+            en_job = omni_jobs["p2-para-en"]
+            self.assertEqual(en_job["text"], selected_rows[2]["script"])
+            self.assertNotEqual(en_job["text"], selected_rows[2]["question"])
+            self.assertEqual(en_job["instruct"], selected_rows[2]["tts_instruct"])
+            self.assertAlmostEqual(en_job["speed"], 0.82, places = 4)
+            self.assertEqual(en_job["paralinguistic_category"], "sarcastic_tone")
+
+            ja_job = omni_jobs["p2-para-ja"]
+            self.assertEqual(ja_job["text"], selected_rows[3]["transcript"])
+            self.assertNotIn("speed", ja_job)
+
+            # tts_free_chat 保持原样读 question
+            self.assertEqual(omni_jobs["p2-fc-zh"]["text"], selected_rows[0]["question"])
+
+            # 3. 两个不同目录的 results.jsonl（含相对 audio_path）经 CLI 多次 --tts-results-jsonl 合并
+            omni_results = omni_dir / "results.jsonl"
+            write_jsonl(
+                path = omni_results,
+                rows = [
+                    {"sample_id": "p2-fc-zh", "audio_path": fc_flac.name, "duration_s": 3.0, "status": "ok"},
+                    {"sample_id": "p2-para-en", "audio_path": para_en_flac.name, "duration_s": 3.5, "status": "ok"},
+                    {"sample_id": "p2-para-ja", "audio_path": para_ja_flac.name, "duration_s": 3.2, "status": "ok"},
+                ],
+            )
+            qwen3_results = qwen3_dir / "results.jsonl"
+            write_jsonl(
+                path = qwen3_results,
+                rows = [
+                    {"sample_id": "p2-para-zh", "audio_path": para_zh_flac.name, "duration_s": 4.2, "status": "ok"},
+                ],
+            )
+
+            extra_manifest_path = root / "extra_para_manifest.jsonl"
+            ret_build = rebuild_pool2_v3.main(
+                argv = [
+                    "build-extra-manifest",
+                    "--selected-jsonl", str(selected_path),
+                    "--tts-results-jsonl", str(omni_results),
+                    "--tts-results-jsonl", str(qwen3_results),
+                    "--out-jsonl", str(extra_manifest_path),
+                ]
+            )
+            self.assertEqual(ret_build, 0)
+
+            built = {r["sample_id"]: r for r in read_jsonl(path = extra_manifest_path)}
+            self.assertEqual(len(built), 4)
+
+            zh_row = built["p2-para-zh"]
+            self.assertEqual(Path(zh_row["audio_path"]).resolve(), para_zh_flac.resolve())
+            self.assertEqual(zh_row["transcript"], selected_rows[1]["script"])
+            self.assertEqual(zh_row["source_transcript"], selected_rows[1]["script"])
+            self.assertEqual(len(zh_row["student_content"]), 2)
+            self.assertEqual(zh_row["student_content"][0]["type"], "audio")
+            self.assertEqual(zh_row["student_content"][1], {"type": "text", "text": selected_rows[1]["question"]})
+            self.assertEqual(
+                zh_row["teacher_content"],
+                [{"type": "text", "text": f"{selected_rows[1]['script']}\n\n{selected_rows[1]['question']}"}],
+            )
+            self.assertEqual(zh_row["acoustic_desc"], selected_rows[1]["acoustic_desc"])
+            self.assertEqual(zh_row["paralinguistic_category"], "asmr_whisper")
+            self.assertEqual(zh_row["tts_engine"], "qwen3_tts")
+            self.assertEqual(zh_row["tts_instruct"], selected_rows[1]["tts_instruct"])
+
+            en_row = built["p2-para-en"]
+            self.assertEqual(Path(en_row["audio_path"]).resolve(), para_en_flac.resolve())
+            self.assertEqual(en_row["source_kind"], "tts_paralinguistic")
+            self.assertEqual(en_row["tts_engine"], "omnivoice")
+            self.assertAlmostEqual(en_row["tts_speed"], 0.82, places = 4)
+
+            # 4. 端到端喂给 prepare_t88.prepare_prompts 验证教师自然听者声学提示
+            t88_out = root / "t88_para_prompts"
+            prepare_t88.prepare_prompts(
+                reuse_t84_rounds = extra_manifest_path,
+                out_dir = t88_out,
+                teacher_prompt_style = "clean_v3",
+            )
+            prompts_by_sid = {r["sample_id"]: r for r in read_jsonl(path = t88_out / "prompts.jsonl")}
+            self.assertEqual(
+                prompts_by_sid["p2-para-zh"]["teacher_system"],
+                prepare_t88._CLEAN_V3_SYS_POOL2_PARALINGUISTIC["zh"],
+            )
+            self.assertEqual(
+                prompts_by_sid["p2-para-zh"]["teacher_content"][0]["text"],
+                f"你听到的声音（{selected_rows[1]['acoustic_desc']}）：\n{selected_rows[1]['script']}\n\n{selected_rows[1]['question']}",
+            )
+            self.assertEqual(
+                prompts_by_sid["p2-para-en"]["teacher_system"],
+                prepare_t88._CLEAN_V3_SYS_POOL2_PARALINGUISTIC["en"],
+            )
+            self.assertEqual(
+                prompts_by_sid["p2-para-en"]["teacher_content"][0]["text"],
+                f"What you heard ({selected_rows[2]['acoustic_desc']}):\n{selected_rows[2]['script']}\n\n{selected_rows[2]['question']}",
+            )
+            self.assertEqual(
+                prompts_by_sid["p2-para-ja"]["teacher_system"],
+                prepare_t88._CLEAN_V3_SYS_POOL2_PARALINGUISTIC["ja"],
+            )
+            self.assertEqual(
+                prompts_by_sid["p2-para-ja"]["teacher_content"][0]["text"],
+                f"聞こえた声（{selected_rows[3]['acoustic_desc']}）：\n{selected_rows[3]['transcript']}\n\n{selected_rows[3]['question']}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

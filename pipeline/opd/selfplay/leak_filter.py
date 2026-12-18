@@ -141,12 +141,76 @@ _TEMPLATE_ECHO_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
     ),
 )
 
-# V2 括号锚点回声（<think> 与 answer 均拦截）
+# V2 括号锚点与副语言括号声学提示回声（<think> 与 answer 均拦截）
 _V2_BRACKET_ECHO_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
     ("v2_zh_bracket_span", re.compile(pattern = r"其中\s*\d+(?:\.\d+)?\s*秒到\s*\d+(?:\.\d+)?\s*秒你听到的")),
-    ("v2_zh_bracket_cue", re.compile(pattern = r"查看原文|括号内容|括号里的内容|题目给出的括号|涵盖该提问时段的完整句子从")),
-    ("v2_en_bracket_cue", re.compile(pattern = r"\bbracketed\s+content\b|in\s+parentheses\s+in\s+the\s+question", flags = re.IGNORECASE)),
-    ("v2_fr_bracket_cue", re.compile(pattern = r"la\s+parenth[èe]se\s+de\s+la\s+question", flags = re.IGNORECASE)),
+    (
+        "v2_zh_bracket_cue",
+        re.compile(
+            pattern = (
+                r"查看原文|括号内容|括号里的内容|题目给出的括号|涵盖该提问时段的完整句子从|"
+                r"括号(?:里|中|内)(?:的)?(?:描述|说明|标注|注明|提示|写着|给出|标明|提到|写的)|"
+                r"(?:注明|标注|标明)的(?:语气|声音|情绪|口音|风格|方言|状态)|"
+                r"(?:提示|题目|题干)(?:中|里|内)(?:注明|标注|标明|写着|描述)"
+            ),
+        ),
+    ),
+    (
+        "v2_en_bracket_cue",
+        re.compile(
+            pattern = (
+                r"\bbracketed\s+content\b|"
+                r"in\s+parentheses\s+in\s+the\s+question|"
+                r"\b(?:description|note|cue|label|tag|tone|voice|style|emotion|accent|hint|info|information)"
+                r"\s+in\s+(?:the\s+)?(?:parentheses|brackets)\b|"
+                r"\b(?:parenthetical|bracketed)\s+"
+                r"(?:description|note|cue|label|tag|hint|tone|remark|annotation|info|information)\b|"
+                r"\b(?:stated|noted|described|indicated|given|written|marked|specified)"
+                r"\s+in\s+(?:the\s+)?(?:parentheses|brackets)\b"
+            ),
+            flags = re.IGNORECASE,
+        ),
+    ),
+    (
+        "v2_ja_bracket_cue",
+        re.compile(
+            pattern = (
+                r"(?:括弧|カッコ|かっこ)(?:内|の中)の(?:記述|説明|記載|注記|描写|指定|ヒント|情報|内容)|"
+                r"(?:括弧|カッコ|かっこ)(?:内|の中)に(?:書かれ|記され|記載|明記|注記)"
+            ),
+        ),
+    ),
+    (
+        "v2_ko_bracket_cue",
+        re.compile(
+            pattern = (
+                r"괄호\s*(?:안|내)(?:의|에\s*(?:적힌|쓰인|표기된|명시된|주어진|나온))?\s*"
+                r"(?:설명|묘사|표기|내용|지시|힌트|어조|말투)|"
+                r"괄호\s*(?:안|내)에\s*(?:적혀|쓰여|표기되어|명시되어)"
+            ),
+        ),
+    ),
+    (
+        "v2_eu_bracket_cue",
+        re.compile(
+            pattern = (
+                r"la\s+parenth[èe]se\s+de\s+la\s+question|"
+                r"\b(?:description|indication|mention|note|pr[eé]cision|remarque)\s+entre\s+parenth[èe]ses\b|"
+                r"\bentre\s+parenth[èe]ses\s+(?:indiqu[eé]e?|pr[eé]cis[eé]e?|d[eé]crite?|mentionn[eé]e?)\b|"
+                r"\b(?:beschreibung|hinweis|angabe|bemerkung|notiz|anmerkung)\s+in\s+(?:den\s+)?klammern\b|"
+                r"\bin\s+(?:den\s+)?klammern\s+(?:angegeben\w*|beschrieben\w*|vermerkt\w*|genannt\w*|steht)\b|"
+                r"\b(?:descripci[oó]n|nota|indicaci[oó]n|aclaraci[oó]n|etiqueta)\s+entre\s+par[eé]ntesis\b|"
+                r"\bentre\s+par[eé]ntesis\s+(?:se\s+)?(?:indica|describe|menciona|señala|especifica)\b|"
+                r"\b(?:descri[çc][ãa]o|nota|indica[çc][ãa]o|observa[çc][ãa]o)\s+entre\s+par[êe]nteses\b|"
+                r"\bentre\s+par[êe]nteses\s+(?:indica|descreve|menciona|est[aá]\s+indicad[oa])\b|"
+                r"\b(?:descrizione|nota|indicazione|dicitura)\s+tra\s+parentesi\b|"
+                r"\btra\s+parentesi\s+(?:[èe]\s+)?(?:indicat[oa]|descritt[oa]|segnalat[oa]|scritto)\b|"
+                r"\b(?:описани\w+|пометк\w+|указани\w+|примечани\w+|подсказк\w+)\s+в\s+скобках\b|"
+                r"\bв\s+скобках\s+(?:указан\w*|написан\w*|описан\w*|отмечен\w*|дана?)\b"
+            ),
+            flags = re.IGNORECASE,
+        ),
+    ),
 )
 
 # ---------------------------------------------------------------- Layer 2 词表
@@ -256,16 +320,44 @@ _TIER_B_SOURCE_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
         re.compile(
             pattern = (
                 r"你听到的内容\s*[：:]|"
+                r"你听到的声音\s*[（(][^）)\n]{1,80}[）)]\s*[：:]|"
                 r"\bwhat\s+you\s+heard\s*:|"
                 r"あなたが聞いた内容\s*[：:]|"
+                r"聞こえた声\s*[（(][^）)\n]{1,80}[）)]\s*[：:]|"
                 r"あなた听到的内容|"
                 r"당신이\s*들은\s*내용\s*:|"
+                r"방금\s*들은\s*목소리\s*[（(][^）)\n]{1,80}[）)]\s*[：:]|"
                 r"\bwas\s+du\s+gehört\s+hast\s*:|"
                 r"\bce\s+que\s+tu\s+as\s+entendu\s*:|"
                 r"\bто,\s*что\s+вы\s+услышали\s*:|"
                 r"\bo\s+que\s+você\s+ouviu\s*:|"
                 r"\blo\s+que\s+escuchaste\s*:|"
-                r"\bciò\s+che\s+hai\s+sentito\s*:"
+                r"\bciò\s+che\s+hai\s+sentito\s*:|"
+                r"\b(?:what\s+you\s+heard|was\s+du\s+gehört\s+hast|ce\s+que\s+tu\s+as\s+entendu|"
+                r"то,\s*что\s+вы\s+услышали|o\s+que\s+você\s+ouviu|lo\s+que\s+escuchaste|"
+                r"ciò\s+che\s+hai\s+sentito)\s*\([^)\n]{1,80}\)\s*:"
+            ),
+            flags = re.IGNORECASE,
+        ),
+    ),
+    (
+        "paralinguistic_source",
+        re.compile(
+            pattern = (
+                r"(?:根据|从|按|由)?(?:声学|声音|音频|语音|副语言)标签(?:显示|说明|表明|指出|可知|来看|中|里)?|"
+                r"(?:根据|从|按|由)(?:情感|情绪|风格)标签|"
+                r"(?:情感|情绪|风格)标签(?:显示|说明|表明|指出|写着|注明|标注)|"
+                r"(?:声学|音频|副语言)(?:描述|提示|标注|元数据)|语音合成指令|"
+                r"\b(?:voice|tts)\s+instruct\b|"
+                r"\btts\s+instructions?\b|"
+                r"\b(?:acoustic|audio|voice|style|emotion|paralinguistic)\s+(?:tags?|labels?|metadata|descriptors?)\b|"
+                r"(?:音響|音声|スタイル|感情)タグ|(?:音響|音声)(?:ラベル|メタデータ|記述タグ)|ボイスインストラクト|"
+                r"(?:음향|오디오|음성|스타일|감정)\s*(?:태그|라벨|레이블|메타데이터)|"
+                r"\b(?:akustik|audio|stimmen|stil)-?(?:tags?|labels?|metadaten)\b|"
+                r"\b(?:balises?|[eé]tiquettes?)\s+(?:acoustiques?|audio|vocales?|de\s+style)\b|"
+                r"\b(?:etiquetas?|metadatos?)\s+(?:ac[uú]stic[oa]s?|de\s+audio|de\s+voz|de\s+estilo)\b|"
+                r"\b(?:etichett[ae]|metadati)\s+(?:acustic[oaie]|audio|vocal[ei]|di\s+stile)\b|"
+                r"\b(?:акустическ\w+|аудио|голосовы\w+|стилев\w+)\s*(?:тег\w*|метк\w*|метаданн\w*)\b"
             ),
             flags = re.IGNORECASE,
         ),

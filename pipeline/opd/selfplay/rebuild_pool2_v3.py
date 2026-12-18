@@ -30,6 +30,7 @@ import sys
 import tarfile
 import unicodedata
 from collections import Counter, defaultdict
+from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
@@ -53,12 +54,15 @@ SOURCE_KIND_ALIASES = {
     "tts_stem_oral_v3": "tts_stem_oral",
     "v2b_real": "v2b_real",
     "v2b_real_v3": "v2b_real",
+    "tts_paralinguistic": "tts_paralinguistic",
+    "tts_paralinguistic_v3": "tts_paralinguistic",
 }
 
 JOB_GROUP_BY_SOURCE_KIND = {
     "tts_free_chat": "tts_free_chat_v3",
     "tts_stem_oral": "tts_stem_oral_v3",
     "v2b_real": "v2b_real_v3",
+    "tts_paralinguistic": "tts_paralinguistic_v3",
 }
 
 # 29 个日常口语生活/工作/文化/旅行/科普/沟通主题（复用 meta_prompts 中已核对的 18 语种本地化名称，
@@ -2482,17 +2486,24 @@ def make_tts_jobs(
     selected_jsonl: Path,
     out_jsonl: Path,
     seed: int = DEFAULT_SEED,
+    qwen3_out_jsonl: Path | None = None,
 ) -> dict:
-    """从审洗选定的 JSONL 筛选需 TTS 合成的样本，写出 pipeline.tts.omnivoice 兼容任务 JSONL。"""
+    """从审洗选定的 JSONL 筛选需 TTS 合成的样本，按引擎写出 OmniVoice / Qwen3-TTS 兼容任务 JSONL。"""
     rows = read_jsonl(path = selected_jsonl)
-    tts_jobs: list[dict] = []
+    out_path = Path(out_jsonl)
+    omnivoice_jobs: list[dict] = []
+    qwen3_jobs: list[dict] = []
     seen_ids: set[str] = set()
     by_lang: Counter = Counter()
     by_source_kind: Counter = Counter()
 
     for row in rows:
         sk = _normalize_source_kind(source_kind = row.get("source_kind"))
-        needs_tts = bool(row.get("needs_tts", False)) or sk in ("tts_free_chat", "tts_stem_oral")
+        needs_tts = bool(row.get("needs_tts", False)) or sk in (
+            "tts_free_chat",
+            "tts_stem_oral",
+            "tts_paralinguistic",
+        )
         if not needs_tts:
             continue
         sid = _row_sample_id(row = row)
@@ -2502,9 +2513,6 @@ def make_tts_jobs(
             raise ValueError(f"重复的 sample_id：{sid}")
         seen_ids.add(sid)
 
-        text = _row_question_text(row = row)
-        if not text:
-            raise ValueError(f"TTS 样本 {sid} 缺少文本 question/text")
         lang = str(row.get("lang") or "").strip()
         if lang not in selfplay.TARGET_LANGS_18:
             raise ValueError(f"TTS 样本 {sid} 语言不受支持：{lang!r}")
@@ -2514,23 +2522,83 @@ def make_tts_jobs(
             if row.get("seed") is not None
             else _stable_item_seed(sample_id = sid, base_seed = int(seed))
         )
-        tts_jobs.append({
-            "sample_id": sid,
-            "text": text,
-            "lang": lang,
-            "seed": item_seed,
-            "source_kind": sk,
-            "thinking": bool(row.get("thinking", False)),
-        })
+
+        if sk == "tts_paralinguistic":
+            script = str(row.get("script") or row.get("transcript") or "").strip()
+            if not script:
+                raise ValueError(f"tts_paralinguistic 样本 {sid} 缺少朗读文本 script/transcript")
+            engine = str(row.get("tts_engine") or "omnivoice").strip()
+            slot_id = str(row.get("slot_id") or sid).strip()
+            category = row.get("paralinguistic_category")
+            tts_instruct = str(row.get("tts_instruct") or row.get("instruct") or "").strip()
+            if engine == "qwen3_tts":
+                if not tts_instruct:
+                    raise ValueError(f"tts_paralinguistic (qwen3_tts) 样本 {sid} 缺少 tts_instruct")
+                qwen3_jobs.append({
+                    "sample_id": sid,
+                    "slot_id": slot_id,
+                    "source_kind": sk,
+                    "paralinguistic_category": category,
+                    "lang": lang,
+                    "text": script,
+                    "mode": "voice_design",
+                    "instruct": tts_instruct,
+                    "seed": item_seed,
+                    "thinking": bool(row.get("thinking", False)),
+                })
+            elif engine == "omnivoice":
+                omni_job: dict = {
+                    "sample_id": sid,
+                    "slot_id": slot_id,
+                    "source_kind": sk,
+                    "paralinguistic_category": category,
+                    "lang": lang,
+                    "text": script,
+                    "seed": item_seed,
+                    "thinking": bool(row.get("thinking", False)),
+                }
+                if tts_instruct:
+                    omni_job["instruct"] = tts_instruct
+                tts_speed = row.get("tts_speed") if row.get("tts_speed") is not None else row.get("speed")
+                if tts_speed is not None:
+                    omni_job["speed"] = float(tts_speed)
+                omnivoice_jobs.append(omni_job)
+            else:
+                raise ValueError(f"tts_paralinguistic 样本 {sid} 不支持的 tts_engine：{engine!r}")
+        else:
+            text = _row_question_text(row = row)
+            if not text:
+                raise ValueError(f"TTS 样本 {sid} 缺少文本 question/text")
+            omnivoice_jobs.append({
+                "sample_id": sid,
+                "text": text,
+                "lang": lang,
+                "seed": item_seed,
+                "source_kind": sk,
+                "thinking": bool(row.get("thinking", False)),
+            })
+
         by_lang[lang] += 1
         by_source_kind[sk] += 1
 
-    write_jsonl(path = out_jsonl, rows = tts_jobs)
+    write_jsonl(path = out_path, rows = omnivoice_jobs)
+
+    resolved_qwen3_out: Path | None = Path(qwen3_out_jsonl) if qwen3_out_jsonl is not None else None
+    if qwen3_jobs and resolved_qwen3_out is None:
+        resolved_qwen3_out = out_path.parent / "qwen3_tts_jobs_v3.jsonl"
+    if resolved_qwen3_out is not None:
+        write_jsonl(path = resolved_qwen3_out, rows = qwen3_jobs)
+
+    total_tts_jobs = len(omnivoice_jobs) + len(qwen3_jobs)
     return {
         "selected_jsonl": str(selected_jsonl),
-        "out_jsonl": str(out_jsonl),
+        "out_jsonl": str(out_path),
+        "qwen3_out_jsonl": str(resolved_qwen3_out) if resolved_qwen3_out is not None else None,
         "total_selected": len(rows),
-        "tts_jobs": len(tts_jobs),
+        "tts_jobs": total_tts_jobs,
+        "n_jobs": total_tts_jobs,
+        "omnivoice_jobs": len(omnivoice_jobs),
+        "qwen3_tts_jobs": len(qwen3_jobs),
         "by_source_kind": dict(sorted(by_source_kind.items())),
         "by_lang": dict(sorted(by_lang.items())),
     }
@@ -2575,17 +2643,24 @@ def _resolve_v2b_audio_path(row: dict, v2b_audio_root: Path | None) -> Path:
 def build_extra_manifest(
     selected_jsonl: Path,
     out_jsonl: Path,
-    tts_results_jsonl: Path | None = None,
+    tts_results_jsonl: Path | str | Sequence[Path | str] | None = None,
     v2b_audio_root: Path | None = None,
 ) -> dict:
-    """将审洗选定样本与 OmniVoice 合成结果、v2b 音频组装为与 prepare_t88.py 完全兼容的 Pool 2 清单。"""
+    """将审洗选定样本与 OmniVoice/Qwen3-TTS 合成结果、v2b 音频组装为与 prepare_t88.py 完全兼容的 Pool 2 清单。"""
     selected_rows = read_jsonl(path = selected_jsonl)
-    tts_by_sid: dict[str, dict] = {}
-    tts_base_dir = Path(tts_results_jsonl).resolve().parent if tts_results_jsonl is not None else None
+    tts_result_paths: list[Path] = []
     if tts_results_jsonl is not None:
-        for row in read_jsonl(path = tts_results_jsonl):
+        if isinstance(tts_results_jsonl, (Path, str)):
+            tts_result_paths = [Path(tts_results_jsonl)]
+        else:
+            tts_result_paths = [Path(p) for p in tts_results_jsonl if p is not None]
+
+    tts_by_sid: dict[str, tuple[dict, Path]] = {}
+    for res_path in tts_result_paths:
+        res_base_dir = res_path.resolve().parent
+        for row in read_jsonl(path = res_path):
             if row.get("status") == "ok" and row.get("sample_id"):
-                tts_by_sid[str(row["sample_id"])] = row
+                tts_by_sid[str(row["sample_id"])] = (row, res_base_dir)
 
     manifest_rows: list[dict] = []
     seen_ids: set[str] = set()
@@ -2610,19 +2685,22 @@ def build_extra_manifest(
             raise ValueError(f"样本 {sid} 语言不受支持：{lang!r}")
 
         sk = _normalize_source_kind(source_kind = row.get("source_kind"))
-        if sk not in ("tts_free_chat", "tts_stem_oral", "v2b_real"):
+        if sk not in ("tts_free_chat", "tts_stem_oral", "v2b_real", "tts_paralinguistic"):
             raise ValueError(f"样本 {sid} 的 source_kind 无法识别：{row.get('source_kind')!r}")
 
         thinking = bool(row.get("thinking", False))
-        needs_tts = sk in ("tts_free_chat", "tts_stem_oral") or bool(row.get("needs_tts", False))
+        needs_tts = sk in ("tts_free_chat", "tts_stem_oral", "tts_paralinguistic") or bool(row.get("needs_tts", False))
 
         if needs_tts:
-            tts_row = tts_by_sid.get(sid)
-            if tts_row is None:
+            tts_entry = tts_by_sid.get(sid)
+            if tts_entry is None:
                 raise ValueError(f"TTS 样本 {sid} 在 tts_results_jsonl 中缺失或状态非 ok")
+            tts_row, tts_base_dir = tts_entry
             raw_audio = Path(str(tts_row.get("audio_path") or ""))
-            if not raw_audio.is_file() and tts_base_dir is not None and not raw_audio.is_absolute():
-                raw_audio = tts_base_dir / raw_audio
+            if not raw_audio.is_absolute():
+                rel_candidate = tts_base_dir / raw_audio
+                if rel_candidate.is_file():
+                    raw_audio = rel_candidate
             if not raw_audio.is_file():
                 raise FileNotFoundError(f"TTS 音频文件不存在：{raw_audio}（sample_id={sid}）")
             audio_path = raw_audio.resolve()
@@ -2634,13 +2712,28 @@ def build_extra_manifest(
             )
             if duration_s <= 0.5:
                 raise ValueError(f"样本 {sid} 音频时长过短：{duration_s:.3f}s <= 0.5s")
-            transcript = question
-            student_content = [
-                {"type": "audio", "path": str(audio_path), "duration": round(number = duration_s, ndigits = 3)},
-            ]
-            teacher_content = [
-                {"type": "text", "text": question},
-            ]
+            audio_part = {
+                "type": "audio",
+                "path": str(audio_path),
+                "duration": round(number = duration_s, ndigits = 3),
+            }
+            if sk == "tts_paralinguistic":
+                transcript = str(row.get("script") or row.get("transcript") or "").strip()
+                if not transcript:
+                    raise ValueError(f"tts_paralinguistic 样本 {sid} 缺少 script/transcript")
+                student_content = [
+                    audio_part,
+                    {"type": "text", "text": question},
+                ]
+                teacher_content = [
+                    {"type": "text", "text": f"{transcript}\n\n{question}"},
+                ]
+            else:
+                transcript = question
+                student_content = [audio_part]
+                teacher_content = [
+                    {"type": "text", "text": question},
+                ]
         else:
             audio_path = _resolve_v2b_audio_path(row = row, v2b_audio_root = v2b_audio_root)
             dur_val = row.get("duration_s")
@@ -2698,6 +2791,11 @@ def build_extra_manifest(
             "everyday_domain",
             "oral_style",
             "listener_context",
+            "acoustic_desc",
+            "paralinguistic_category",
+            "tts_engine",
+            "tts_instruct",
+            "tts_speed",
         ):
             if row.get(meta_key) is not None:
                 out_row[meta_key] = row[meta_key]
@@ -2809,7 +2907,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     # 3. make-tts-jobs
     p_tts = sub.add_parser(
         name = "make-tts-jobs",
-        help = "将审洗选定的 TTS 样本转为 pipeline.tts.omnivoice 兼容输入 JSONL",
+        help = "将审洗选定的 TTS 样本按引擎转为 OmniVoice / Qwen3-TTS 兼容输入 JSONL",
     )
     p_tts.add_argument(
         "--selected-jsonl",
@@ -2821,7 +2919,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--out-jsonl",
         required = True,
         type = Path,
-        help = "输出 tts_jobs_v3.jsonl",
+        help = "输出 OmniVoice 任务 JSONL（如 tts_jobs_v3.jsonl）",
+    )
+    p_tts.add_argument(
+        "--qwen3-out-jsonl",
+        default = None,
+        type = Path,
+        help = "可选输出 Qwen3-TTS 任务 JSONL（存在 qwen3_tts 样本且未指定时默认写到 out_jsonl 同目录的 qwen3_tts_jobs_v3.jsonl）",
     )
     p_tts.add_argument("--seed", type = int, default = DEFAULT_SEED)
 
@@ -2838,9 +2942,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p_build.add_argument(
         "--tts-results-jsonl",
+        action = "append",
         default = None,
         type = Path,
-        help = "OmniVoice 输出的 results.jsonl",
+        help = "TTS 输出的 results.jsonl（可重复传入多次以合并 OmniVoice 与 Qwen3-TTS 合成结果）",
     )
     p_build.add_argument(
         "--v2b-audio-root",
@@ -2900,6 +3005,7 @@ def main(argv: list[str] | None = None) -> int:
             selected_jsonl = args.selected_jsonl,
             out_jsonl = args.out_jsonl,
             seed = int(args.seed),
+            qwen3_out_jsonl = args.qwen3_out_jsonl,
         )
         print(json.dumps(obj = res, ensure_ascii = False, indent = 2), flush = True)
         return 0
