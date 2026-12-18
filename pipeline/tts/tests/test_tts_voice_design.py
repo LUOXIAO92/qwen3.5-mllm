@@ -129,7 +129,7 @@ class Qwen3TTSVoiceDesignTest(unittest.TestCase):
         bi_limit = qwen3_tts.max_new_tokens_for(batch = bi_batch)
         self.assertEqual(
             vd_limit,
-            int(math.ceil(qwen3_tts.CODEC_TOKENS_PER_SECOND * (3.0 * longest + 4.0))),
+            int(math.ceil(qwen3_tts.CODEC_TOKENS_PER_SECOND * (3.0 * longest + 6.0))),
         )
         self.assertEqual(
             bi_limit,
@@ -238,10 +238,28 @@ class Qwen3TTSVoiceDesignTest(unittest.TestCase):
             "seed": 2026,
         }
         segs = qwen3_tts.build_job_segments(job = long_job, job_index = 0)
-        self.assertEqual(len(segs), 2)
-        for idx, seg in enumerate(segs):
-            self.assertEqual(seg["instruct"], long_job["instruct"])
-            self.assertEqual(seg["seed"], 2026)
+        # voice_design 在 MAX_VOICE_DESIGN_CHARS 内整段一次合成，避免句间切换音色
+        self.assertEqual(len(segs), 1)
+        self.assertEqual(segs[0]["text"], long_job["text"])
+        self.assertEqual(segs[0]["instruct"], long_job["instruct"])
+        self.assertEqual(segs[0]["seed"], 2026)
+        self.assertEqual(segs[0]["part_index"], 0)
+
+        # builtin 模式仍按句切分，且保留 instruct / seed
+        bi_multi = {
+            "sample_id": "bi-zh-multi",
+            "lang": "zh",
+            "text": "第一句话结束了。第二句话也紧接着开始。",
+            "mode": "builtin",
+            "builtin_name": "Vivian",
+            "instruct": "温和自然",
+            "seed": 123,
+        }
+        bi_segs = qwen3_tts.build_job_segments(job = bi_multi, job_index = 1)
+        self.assertEqual(len(bi_segs), 2)
+        for idx, seg in enumerate(bi_segs):
+            self.assertEqual(seg["instruct"], "温和自然")
+            self.assertEqual(seg["seed"], 123)
             self.assertEqual(seg["part_index"], idx)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -306,7 +324,7 @@ class Qwen3TTSVoiceDesignTest(unittest.TestCase):
                 )
 
             self.assertEqual(len(vd_batches), 1)
-            self.assertEqual(len(vd_batches[0]), 2)
+            self.assertEqual(len(vd_batches[0]), 1)
             self.assertEqual(len(bi_batches), 1)
             self.assertEqual(len(fake_sf.writes), 2)
             for write_rec in fake_sf.writes:
@@ -325,8 +343,8 @@ class Qwen3TTSVoiceDesignTest(unittest.TestCase):
             self.assertEqual(by_id["para-zh-001"]["tts_model"], "qwen3_tts")
             self.assertEqual(by_id["para-zh-001"]["instruct"], long_job["instruct"])
             self.assertEqual(by_id["para-zh-001"]["slot_id"], "slot-001")
-            # 2 段各 1.0s + 0.25s 句间静音 = 2.25s
-            self.assertAlmostEqual(by_id["para-zh-001"]["duration_s"], 2.25, places = 2)
+            # voice_design 整段一次生成 1.0s
+            self.assertAlmostEqual(by_id["para-zh-001"]["duration_s"], 1.0, places = 2)
             self.assertEqual(by_id["bi-en-002"]["status"], "ok")
             self.assertEqual(by_id["bi-en-002"]["tts_model"], "qwen3_tts")
             self.assertEqual(by_id["bad-vd-003"]["status"], "failed")

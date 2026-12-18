@@ -50,6 +50,8 @@ OUTPUT_SR = 16000
 SENTENCE_GAP_S = 0.25
 # 单个句子超过该字符数时，在逗号等处继续切分
 MAX_SEGMENT_CHARS = 120
+# voice_design 无固定说话人 ID，短于该长度的多句文本整段一次生成以保持全程音色与情绪一致
+MAX_VOICE_DESIGN_CHARS = 320
 
 LANG_NAMES = {
     "zh": "Chinese",
@@ -114,9 +116,18 @@ def split_text(text: str, max_chars: int = MAX_SEGMENT_CHARS) -> list:
 
 
 def build_job_segments(job: dict, job_index: int) -> list[dict]:
-    """将单条任务按句切分为片段列表，并完整保留原任务的 instruct、seed 等字段。"""
+    """将单条任务转为片段列表，并完整保留原任务的 instruct、seed 等字段。
+
+    voice_design 模式没有固定音色 ID，若拆句多次采样会在句间跳变说话人；
+    因此不超过 MAX_VOICE_DESIGN_CHARS 的 voice_design 文本整段一次生成。
+    """
+    raw_text = job["text"].strip()
+    if job.get("mode") == "voice_design" and len(raw_text) <= MAX_VOICE_DESIGN_CHARS:
+        pieces = [raw_text]
+    else:
+        pieces = split_text(text = raw_text)
     segments = []
-    for part_index, text in enumerate(split_text(text = job["text"])):
+    for part_index, text in enumerate(pieces):
         segments.append({
             **job,
             "text": text,
@@ -171,7 +182,7 @@ def max_new_tokens_for(batch: list) -> int:
         for seg in batch
     )
     if batch[0].get("mode") == "voice_design":
-        return int(math.ceil(CODEC_TOKENS_PER_SECOND * (3.0 * longest + 4.0)))
+        return int(math.ceil(CODEC_TOKENS_PER_SECOND * (3.0 * longest + 6.0)))
     return int(math.ceil(CODEC_TOKENS_PER_SECOND * (2.0 * longest + 3.0)))
 
 
