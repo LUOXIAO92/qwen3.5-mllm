@@ -197,9 +197,23 @@ def prepare_opd_rounds(
             if all_present:
                 return existing
 
-    rows = read_jsonl(path = Path(opd_pool_jsonl))
-    if not rows:
+    raw_rows = read_jsonl(path = Path(opd_pool_jsonl))
+    if not raw_rows:
         raise ValueError(f"OPD 提示池为空：{opd_pool_jsonl}")
+
+    # 按 sample_id 去重（剔除历史拼接可能带入的完全重复条目），保证提示池内 sample_id 100% 唯一
+    seen_sids: set[str] = set()
+    rows: list[dict] = []
+    dropped_dups = 0
+    for row in raw_rows:
+        sid = str(row.get("sample_id") or "")
+        if not sid or sid in seen_sids:
+            dropped_dups += 1
+            continue
+        seen_sids.add(sid)
+        rows.append(row)
+    if not rows:
+        raise ValueError(f"OPD 提示池去重后为空：{opd_pool_jsonl}")
 
     buckets: dict[str, list[dict]] = defaultdict(list)
     for row in rows:
@@ -237,7 +251,19 @@ def prepare_opd_rounds(
 
     round_stats: list[dict] = []
     for r_idx in range(1, int(num_rounds) + 1):
-        round_rows = _draw_slice(count = int(prompts_per_round))
+        drawn_rows = _draw_slice(count = int(prompts_per_round))
+        # 单小轮内确保 sample_id 严格唯一（仅当单轮抽取数超过总池大小时附加轮内序号后缀）
+        round_seen: Counter = Counter()
+        round_rows: list[dict] = []
+        for item in drawn_rows:
+            base_sid = str(item["sample_id"])
+            round_seen[base_sid] += 1
+            if round_seen[base_sid] == 1:
+                round_rows.append(item)
+            else:
+                copied = dict(item)
+                copied["sample_id"] = f"{base_sid}__dup{round_seen[base_sid]}"
+                round_rows.append(copied)
         round_rng = random.Random(x = int(seed) * 1009 + r_idx)
         round_rng.shuffle(x = round_rows)
         mpath = rounds_dir / f"round_{r_idx:02d}" / "manifest.jsonl"
@@ -257,6 +283,8 @@ def prepare_opd_rounds(
 
     summary = {
         "opd_pool": str(opd_pool_jsonl),
+        "raw_pool_rows": len(raw_rows),
+        "dropped_duplicate_rows": dropped_dups,
         "total_pool_rows": len(rows),
         "num_rounds": int(num_rounds),
         "prompts_per_round": int(prompts_per_round),
