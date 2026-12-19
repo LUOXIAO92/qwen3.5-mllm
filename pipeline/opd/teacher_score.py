@@ -22,8 +22,8 @@ import torch
 import torch.nn.functional as F
 
 from pipeline.opd.media import build_teacher_inputs, content_has_vision, model_hidden_states, move_multimodal_inputs
-from pipeline.opd.store import MemmapReader, read_jsonl
-from pipeline.replay.teacher import BYTES_PER_TOKEN, SUFFIXES, TOP, teacher_paths
+from pipeline.opd.store import MemmapReader, read_jsonl, teacher_suffixes_for_k
+from pipeline.replay.teacher import TOP, teacher_paths
 from pipeline.tokenizer_fix import check_tokenizer
 
 
@@ -99,12 +99,20 @@ def score_trajectories(
     dtype: torch.dtype = torch.bfloat16,
     head_chunk: int = 4096,
     model_name: str = "teacher",
+    top_k: int = TOP,
 ) -> dict:
-    """对 opd_dir/trajectories.jsonl 中的干净轨迹计算特权教师 Top-32，写出 teacher/ 分片。"""
+    """对 opd_dir/trajectories.jsonl 中的干净轨迹计算参考教师 Top-K（默认 32，支持 64），写出 teacher/ 分片。"""
     opd_dir = Path(opd_dir)
     rows = read_jsonl(path = opd_dir / "trajectories.jsonl")
     if not rows:
         raise SystemExit(f"{opd_dir / 'trajectories.jsonl'} 中没有轨迹可打分。")
+
+    resolved_k = int(top_k)
+    suffixes = teacher_suffixes_for_k(top_k = resolved_k)
+    bytes_per_token = sum(
+        int(width) * int(np.dtype(np_dtype).itemsize)
+        for _, np_dtype, width in suffixes.values()
+    )
 
     teacher_dir = opd_dir / "teacher"
     teacher_dir.mkdir(parents = True, exist_ok = True)
@@ -114,7 +122,7 @@ def score_trajectories(
         raw_path = raw_dir / f"shard-{number:05d}.ids.i32"
         n_tokens = raw_path.stat().st_size // 4
         for name, path in teacher_paths(teacher_dir = teacher_dir, number = number).items():
-            _, np_dtype, width = SUFFIXES[name]
+            _, np_dtype, width = suffixes[name]
             size = n_tokens * width * np.dtype(np_dtype).itemsize
             with open(file = path, mode = "wb") as handle:
                 handle.truncate(size)
@@ -124,18 +132,18 @@ def score_trajectories(
     for number in shards:
         arrays = {}
         for name, path in teacher_paths(teacher_dir = teacher_dir, number = number).items():
-            _, np_dtype, width = SUFFIXES[name]
+            _, np_dtype, width = suffixes[name]
             data = np.memmap(filename = path, dtype = np_dtype, mode = "r+")
             arrays[name] = data.reshape(-1, width) if width > 1 else data
         outputs[number] = arrays
 
     meta = {
-        "top_k": TOP,
+        "top_k": resolved_k,
         "files": {
             name: {"suffix": suffix, "dtype": np.dtype(np_dtype).name, "width": width}
-            for name, (suffix, np_dtype, width) in SUFFIXES.items()
+            for name, (suffix, np_dtype, width) in suffixes.items()
         },
-        "bytes_per_token": BYTES_PER_TOKEN,
+        "bytes_per_token": bytes_per_token,
         "top_lp": "logit - lse，按概率从高到低",
         "model": model_name,
         "dtype": "bfloat16 前向，输出层 bfloat16 输入、float32 输出",
@@ -168,6 +176,7 @@ def score_trajectories(
                 targets = loss_targets.to(device = device),
                 weight = model.lm_head.weight,
                 head_chunk = head_chunk,
+                top_k = resolved_k,
             )
             arrays = outputs[shard]
             arrays["top_ids"][offset: offset + length] = top_ids
@@ -208,6 +217,17 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
         default = 4096,
         help = "输出层分块位置数",
     )
+    parser.add_argument(
+        "--top-k",
+        type = int,
+        default = TOP,
+        help = "教师保存的 Top-K logits 宽度（默认 32，#85 在线蒸馏用 64）",
+    )
+    parser.add_argument(
+        "--device",
+        default = "cuda",
+        choices = ("cuda", "cpu"),
+    )
     return parser.parse_args(args = argv)
 
 
@@ -215,22 +235,25 @@ def main(argv: list | None = None) -> int:
     args = parse_args(argv = argv)
     rows = read_jsonl(path = args.opd_dir / "trajectories.jsonl")
     need_vision = any(content_has_vision(content = row["teacher_content"]) for row in rows)
+    run_dtype = torch.bfloat16 if args.device == "cuda" else torch.float32
     start = time.perf_counter()
     model, processor = load_teacher_model(
         model_dir = args.teacher_model,
-        device = "cuda",
-        dtype = torch.bfloat16,
+        device = args.device,
+        dtype = run_dtype,
         need_vision = need_vision,
     )
     stats = score_trajectories(
         opd_dir = args.opd_dir,
         model = model,
         processor = processor,
-        device = "cuda",
-        dtype = torch.bfloat16,
+        device = args.device,
+        dtype = run_dtype,
         head_chunk = args.head_chunk,
         model_name = args.teacher_model.name,
+        top_k = int(args.top_k),
     )
+    stats["top_k"] = int(args.top_k)
     stats["seconds"] = round(number = time.perf_counter() - start, ndigits = 2)
     print(json.dumps(obj = stats, ensure_ascii = False), flush = True)
     return 0

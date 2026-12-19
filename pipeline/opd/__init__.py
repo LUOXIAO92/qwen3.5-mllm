@@ -8,7 +8,13 @@
 - train：OPD（rkl32 带尾部桶）与抗重复 DPO 联合小轮次训练（支持检查点续训与主机卸载）。
 """
 
-OPD_LOSSES = ("rkl32", "kl32", "ntp")
+OPD_LOSSES = ("rkl32", "rkl64", "kl32", "kl64", "ntp")
+OPD_LOSS_TO_TOPK = {
+    "rkl32": 32,
+    "rkl64": 64,
+    "kl32": 32,
+    "kl64": 64,
+}
 DPO_PATHS = ("A", "B", "C")
 STUDENT_MODALITIES = ("text", "audio", "image", "video", "av")
 TEACHER_MODALITIES = ("text", "image", "video")

@@ -13,8 +13,21 @@ from pathlib import Path
 
 import numpy as np
 
-from pipeline.replay.teacher import SUFFIXES as TEACHER_SUFFIXES
+from pipeline.replay.teacher import TOP as DEFAULT_TEACHER_TOP
 from pipeline.replay.teacher import teacher_paths
+
+
+def teacher_suffixes_for_k(top_k: int = DEFAULT_TEACHER_TOP) -> dict:
+    """按指定的 Top-K 宽度生成 teacher 分片文件后缀与数据类型描述（兼容 Top-32 与 Top-64）。"""
+    width = int(top_k)
+    if width <= 0:
+        raise ValueError(f"top_k 必须为正整数，实际为 {top_k}")
+    return {
+        "top_ids": (".top_ids.i32", np.int32, width),
+        "top_lp": (".top_lp.f16", np.float16, width),
+        "lse": (".lse.f32", np.float32, 1),
+        "lp": (".lp.f32", np.float32, 1),
+    }
 
 
 def write_jsonl(path: Path, rows: list) -> None:
@@ -99,21 +112,54 @@ class MemmapReader:
             self._raw[shard] = np.memmap(filename = path, dtype = np.int32, mode = "r")
         return self._raw[shard][int(offset): int(offset) + int(length)].tolist()
 
-    def teacher_slice(self, shard: int, offset: int, length: int) -> dict:
+    def _detect_teacher_top_k(self, teacher_dir: Path, shard: int) -> int:
+        meta_path = teacher_dir / "meta.json"
+        if meta_path.is_file():
+            meta = json.loads(s = meta_path.read_text(encoding = "utf-8"))
+            if isinstance(meta, dict) and meta.get("top_k") is not None:
+                return int(meta["top_k"])
+        paths = teacher_paths(teacher_dir = teacher_dir, number = shard)
+        lse_tokens = paths["lse"].stat().st_size // 4
+        if lse_tokens > 0:
+            return int((paths["top_ids"].stat().st_size // 4) // lse_tokens)
+        return int(DEFAULT_TEACHER_TOP)
+
+    def teacher_slice(
+        self,
+        shard: int,
+        offset: int,
+        length: int,
+        top_k: int | None = None,
+    ) -> dict:
         shard = int(shard)
         if shard not in self._teacher:
             arrays = {}
             teacher_dir = self.root / "teacher"
+            stored_k = self._detect_teacher_top_k(teacher_dir = teacher_dir, shard = shard)
+            suffixes = teacher_suffixes_for_k(top_k = stored_k)
             for name, path in teacher_paths(teacher_dir = teacher_dir, number = shard).items():
-                _, dtype, width = TEACHER_SUFFIXES[name]
+                _, dtype, width = suffixes[name]
                 data = np.memmap(filename = path, dtype = dtype, mode = "r")
                 arrays[name] = data.reshape(-1, width) if width > 1 else data
+            arrays["_top_k"] = stored_k
             self._teacher[shard] = arrays
         rows = slice(int(offset), int(offset) + int(length))
         arrays = self._teacher[shard]
+        stored_k = int(arrays["_top_k"])
+        top_ids_view = arrays["top_ids"][rows]
+        top_lp_view = arrays["top_lp"][rows]
+        if top_k is not None:
+            req_k = int(top_k)
+            if req_k > stored_k:
+                raise ValueError(
+                    f"请求的 teacher top_k = {req_k} 超过分片实际保存的 top_k = {stored_k}",
+                )
+            if req_k < stored_k:
+                top_ids_view = top_ids_view[:, :req_k]
+                top_lp_view = top_lp_view[:, :req_k]
         return {
-            "top_ids": np.asarray(a = arrays["top_ids"][rows], dtype = np.int64),
-            "top_lp": np.asarray(a = arrays["top_lp"][rows], dtype = np.float32),
+            "top_ids": np.asarray(a = top_ids_view, dtype = np.int64),
+            "top_lp": np.asarray(a = top_lp_view, dtype = np.float32),
             "lse": np.asarray(a = arrays["lse"][rows], dtype = np.float32),
             "lp": np.asarray(a = arrays["lp"][rows], dtype = np.float32),
         }

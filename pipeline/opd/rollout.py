@@ -780,11 +780,17 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--docker-home",
-        required = True,
+        default = None,
         type = Path,
-        help = "vLLM 容器 HOME 缓存目录",
+        help = "vLLM 容器 HOME 缓存目录（使用 --vllm-python 原生模式时可省略）",
     )
     parser.add_argument("--image", default = "vllm/vllm-openai:nightly-x86_64", help = "vLLM Docker 镜像")
+    parser.add_argument(
+        "--vllm-python",
+        default = None,
+        type = Path,
+        help = "可选原生 vLLM 虚拟环境 Python 路径（如 Colab $WORK_DIR/envs/mllm-vllm/bin/python，传入时跳过 Docker）",
+    )
     parser.add_argument("--keep-export", action = "store_true", help = "完成后保留导出目录")
     parser.add_argument("--keep-job", action = "store_true", help = "完成后保留任务目录")
     parser.add_argument(
@@ -994,12 +1000,17 @@ def run_rollout(args: argparse.Namespace, log = print) -> dict:
                 settings["llm_repeat"] = {"start": args.llm_start, "every": args.llm_every}
             round_job_dir = Path(args.job_dir) / f"round-{round_idx}"
             round_job_dir.parent.mkdir(parents = True, exist_ok = True)
+            docker_home = (
+                Path(args.docker_home)
+                if args.docker_home is not None
+                else (Path(args.job_dir) / "vllm-home")
+            )
             results, _ = mm_vllm.run_mm_job(
                 model_path = export_dir,
                 requests = requests,
                 settings = settings,
                 job_dir = round_job_dir,
-                home = args.docker_home,
+                home = docker_home,
                 mounts = mounts,
                 kind = f"opd-r{round_idx}",
                 label = "student",
@@ -1007,6 +1018,7 @@ def run_rollout(args: argparse.Namespace, log = print) -> dict:
                 image = args.image,
                 keep_job = args.keep_job,
                 llm_bridge = llm_bridge,
+                vllm_python = args.vllm_python,
             )
             by_sid = {req["sample_id"]: results[req["index"]] for req in requests}
             state_machine.step(results_by_sample_id = by_sid)

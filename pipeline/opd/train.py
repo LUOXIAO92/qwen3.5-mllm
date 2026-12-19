@@ -26,7 +26,7 @@ import numpy as np
 import torch
 
 from pipeline.audio_anchor import resolve_audio_timestamp_interval
-from pipeline.opd import OPD_LOSSES
+from pipeline.opd import OPD_LOSSES, OPD_LOSS_TO_TOPK
 from pipeline.opd.dpo import build_dpo_labels, dpo_dual_microbatch_step, pair_mask_prefixes, validate_fork_pair
 from pipeline.opd.media import (
     build_student_inputs,
@@ -75,13 +75,16 @@ from pipeline.train.train import (
 
 RESUME_KEYS = (
     "opd_dir",
+    "ce_dir",
     "dpo_dir",
     "opd_loss",
     "opd_kl_tail",
     "opd_weight",
+    "ce_weight",
     "dpo_beta",
     "dpo_weight",
     "opd_batch_size",
+    "ce_batch_size",
     "dpo_per_step",
     "lr",
     "language_model_lr",
@@ -95,14 +98,37 @@ RESUME_KEYS = (
     *precision.KEYS,
     *muon.KEYS,
 )
+_OPTIONAL_RESUME_DEFAULTS = {
+    "ce_dir": None,
+    "ce_weight": 1.0,
+    "ce_batch_size": 0,
+}
 NEW_ROUND_SKIP_RESUME_KEYS = frozenset({"opd_dir", "dpo_dir", "dpo_per_step"})
-RUN_ONLY_KEYS = ("resume", "new_round", "stop_after_minutes", "stop_at_step", "device")
+RUN_ONLY_KEYS = (
+    "resume",
+    "new_round",
+    "stop_after_minutes",
+    "stop_at_step",
+    "device",
+    "ce_eval_dir",
+    "eval_every",
+)
 
 
 def validate_resume_config(saved_cfg: dict, config: dict, new_round: bool = False) -> list:
-    """核对续训配置；开启 --new-round 时跳过 opd_dir、dpo_dir、dpo_per_step 三项。"""
+    """核对续训配置；开启 --new-round 时跳过 opd_dir、dpo_dir、dpo_per_step 三项（保留固定 ce_dir 连续遍历）。"""
     skip = NEW_ROUND_SKIP_RESUME_KEYS if new_round else frozenset()
-    return [key for key in RESUME_KEYS if key not in skip and saved_cfg.get(key) != config.get(key)]
+    mismatches = []
+    for key in RESUME_KEYS:
+        if key in skip:
+            continue
+        if key in _OPTIONAL_RESUME_DEFAULTS and key not in saved_cfg:
+            saved_val = _OPTIONAL_RESUME_DEFAULTS[key]
+        else:
+            saved_val = saved_cfg.get(key)
+        if saved_val != config.get(key):
+            mismatches.append(key)
+    return mismatches
 
 
 def build_round_samplers(
@@ -125,6 +151,18 @@ def build_round_samplers(
         opd_sampler.load_state_dict(state = trainer_state["opd_sampler"])
         dpo_sampler.load_state_dict(state = trainer_state["dpo_sampler"])
     return opd_sampler, dpo_sampler
+
+
+def build_ce_sampler(
+    ce_size: int,
+    seed: int,
+    trainer_state: dict | None,
+) -> CursorSampler:
+    """构造离线硬标签 CE 抽样游标；即使跨 --new-round 续训也保持 epoch/cursor 连续无放回遍历。"""
+    ce_sampler = CursorSampler(size = ce_size, seed = seed, stream_id = 833)
+    if trainer_state is not None and "ce_sampler" in trainer_state and ce_size > 0:
+        ce_sampler.load_state_dict(state = trainer_state["ce_sampler"])
+    return ce_sampler
 
 
 class CursorSampler:
@@ -169,26 +207,38 @@ class CursorSampler:
         self._order = None
 
 
-class OPDDPODataset:
-    """按需从磁盘分片或 JSONL 轨迹清单读取 OPD/CE 样本（及可选教师 Top-32）和 DPO 偏好对。"""
+def _load_trajectory_source(source: Path | None) -> tuple[Path | None, list[dict], MemmapReader | None]:
+    if source is None:
+        return None, [], None
+    src_path = Path(source)
+    if src_path.is_file():
+        root_dir = src_path.parent
+        rows = read_jsonl(path = src_path)
+    else:
+        root_dir = src_path
+        traj_path = root_dir / "trajectories.jsonl"
+        rollout_path = root_dir / "rollout.jsonl"
+        if traj_path.is_file():
+            rows = read_jsonl(path = traj_path)
+        else:
+            rows = read_jsonl(path = rollout_path)
+    return root_dir, rows, MemmapReader(root = root_dir)
 
-    def __init__(self, opd_dir: Path | None, dpo_dir: Path | None, opd_loss: str):
-        self.opd_rows = []
-        self.opd_reader = None
-        if opd_dir is not None:
-            opd_path = Path(opd_dir)
-            if opd_path.is_file():
-                self.opd_dir = opd_path.parent
-                self.opd_rows = read_jsonl(path = opd_path)
-            else:
-                self.opd_dir = opd_path
-                traj_path = self.opd_dir / "trajectories.jsonl"
-                rollout_path = self.opd_dir / "rollout.jsonl"
-                if traj_path.is_file():
-                    self.opd_rows = read_jsonl(path = traj_path)
-                else:
-                    self.opd_rows = read_jsonl(path = rollout_path)
-            self.opd_reader = MemmapReader(root = self.opd_dir)
+
+class OPDDPODataset:
+    """按需从磁盘分片或 JSONL 轨迹清单读取在线 OPD（含 Top-32/Top-64）、离线硬标签 CE 与 DPO 偏好对。"""
+
+    def __init__(
+        self,
+        opd_dir: Path | None,
+        dpo_dir: Path | None,
+        opd_loss: str,
+        ce_dir: Path | None = None,
+        ce_eval_dir: Path | None = None,
+    ):
+        self.opd_dir, self.opd_rows, self.opd_reader = _load_trajectory_source(source = opd_dir)
+        self.ce_dir, self.ce_rows, self.ce_reader = _load_trajectory_source(source = ce_dir)
+        self.ce_eval_dir, self.ce_eval_rows, self.ce_eval_reader = _load_trajectory_source(source = ce_eval_dir)
         self.dpo_rows = []
         self.dpo_reader = None
         if dpo_dir is not None:
@@ -198,37 +248,53 @@ class OPDDPODataset:
         self.opd_loss = opd_loss
 
     def has_vision(self) -> bool:
-        opd_vis = any(content_has_vision(content = row["student_content"]) for row in self.opd_rows)
-        dpo_vis = any(content_has_vision(content = row["student_content"]) for row in self.dpo_rows)
-        return opd_vis or dpo_vis
+        for group in (self.opd_rows, self.ce_rows, self.ce_eval_rows, self.dpo_rows):
+            if any(content_has_vision(content = row["student_content"]) for row in group):
+                return True
+        return False
 
-    def get_opd(self, index: int) -> dict:
-        row = self.opd_rows[index]
+    @staticmethod
+    def _extract_base_item(row: dict, reader: MemmapReader | None) -> dict:
         if row.get("gen_ids") is not None:
             gen_ids = [int(token) for token in row["gen_ids"]]
         else:
-            gen_ids = self.opd_reader.raw_ids(
+            assert reader is not None
+            gen_ids = reader.raw_ids(
                 shard = row["shard"],
                 offset = row["offset"],
                 length = row["length"],
             )
-        item = {
+        return {
             "sample_id": row["sample_id"],
+            "modality": str(row.get("modality") or ""),
             "thinking": bool(row.get("thinking", False)),
             "student_content": row["student_content"],
             "system": row.get("system"),
             "prompt_format": str(row.get("prompt_format") or "chat"),
             "gen_ids": gen_ids,
         }
-        if self.opd_loss in ("rkl32", "kl32"):
+
+    def get_opd(self, index: int) -> dict:
+        row = self.opd_rows[index]
+        item = self._extract_base_item(row = row, reader = self.opd_reader)
+        if self.opd_loss in OPD_LOSS_TO_TOPK:
+            assert self.opd_reader is not None
+            req_k = OPD_LOSS_TO_TOPK[self.opd_loss]
             teacher = self.opd_reader.teacher_slice(
                 shard = row["shard"],
                 offset = row["offset"],
                 length = row["length"],
+                top_k = req_k,
             )
             item["teacher_ids"] = teacher["top_ids"]
             item["teacher_lp"] = teacher["top_lp"]
         return item
+
+    def get_ce(self, index: int) -> dict:
+        return self._extract_base_item(row = self.ce_rows[index], reader = self.ce_reader)
+
+    def get_ce_eval(self, index: int) -> dict:
+        return self._extract_base_item(row = self.ce_eval_rows[index], reader = self.ce_eval_reader)
 
     def get_dpo(self, index: int) -> dict:
         row = self.dpo_rows[index]
@@ -303,7 +369,7 @@ def compute_opd_item_loss(
                 impl = loss_impl,
             )
             return losses, losses.detach(), correct
-        if opd_loss == "kl32":
+        if opd_loss in ("kl32", "kl64"):
             return linear_top_kl(
                 hidden_states = flat,
                 weight = weight,
@@ -313,7 +379,7 @@ def compute_opd_item_loss(
                 tail = kl_tail,
                 chunk_size = chunk_size,
             )
-        if opd_loss == "rkl32":
+        if opd_loss in ("rkl32", "rkl64"):
             return linear_reverse_top_kl(
                 hidden_states = flat,
                 weight = weight,
@@ -359,6 +425,18 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
         help = "OPD/CE 轨迹目录或 JSONL 文件（含 trajectories.jsonl、raw/，或含内联 gen_ids 的 rollout.jsonl）",
     )
     parser.add_argument(
+        "--ce-dir",
+        default = None,
+        type = Path,
+        help = "可选独立离线硬标签 CE 轨迹目录或 rollout.jsonl（与 --opd-dir 同训时按 ntp 计算交叉熵，跨 --new-round 保持连续无放回遍历）",
+    )
+    parser.add_argument(
+        "--ce-eval-dir",
+        default = None,
+        type = Path,
+        help = "可选离线 CE 验证集目录或 rollout.jsonl（按 --eval-every 评估 ce_eval_loss 并写入 eval_log.jsonl）",
+    )
+    parser.add_argument(
         "--dpo-dir",
         default = None,
         type = Path,
@@ -375,19 +453,32 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
     parser.add_argument("--opd-loss", choices = OPD_LOSSES, default = "rkl32")
     parser.add_argument("--opd-kl-tail", action = argparse.BooleanOptionalAction, default = True)
     parser.add_argument("--opd-weight", type = float, default = 1.0)
+    parser.add_argument("--ce-weight", type = float, default = 1.0)
     parser.add_argument("--dpo-beta", type = float, default = 0.1)
     parser.add_argument("--dpo-weight", type = float, default = 1.0)
     parser.add_argument(
         "--opd-batch-size",
         type = int,
         default = 1,
-        help = "每步参与 OPD 的轨迹条数",
+        help = "每步参与在线 OPD 的轨迹条数",
+    )
+    parser.add_argument(
+        "--ce-batch-size",
+        type = int,
+        default = 0,
+        help = "每步配入的离线硬标签 CE 轨迹条数（默认 0）",
     )
     parser.add_argument(
         "--dpo-per-step",
         type = int,
         default = 0,
         help = "每步配入的 DPO 对数",
+    )
+    parser.add_argument(
+        "--eval-every",
+        type = int,
+        default = 0,
+        help = "提供 --ce-eval-dir 时每隔多少步运行一次离线 CE 验证评估（默认 0 表示不自动评估）",
     )
     parser.add_argument("--max-steps", required = True, type = int)
     parser.add_argument(
@@ -466,10 +557,12 @@ def main(argv: list | None = None) -> int:
     except ValueError as error:
         raise SystemExit(str(error)) from error
 
-    if args.opd_batch_size <= 0 and args.dpo_per_step <= 0:
-        raise SystemExit("--opd-batch-size 与 --dpo-per-step 不能同时为 0。")
+    if args.opd_batch_size <= 0 and args.ce_batch_size <= 0 and args.dpo_per_step <= 0:
+        raise SystemExit("--opd-batch-size、--ce-batch-size 与 --dpo-per-step 不能同时为 0。")
     if args.opd_batch_size > 0 and args.opd_dir is None:
         raise SystemExit("--opd-batch-size > 0 时必须给出 --opd-dir。")
+    if args.ce_batch_size > 0 and args.ce_dir is None:
+        raise SystemExit("--ce-batch-size > 0 时必须给出 --ce-dir。")
     if args.dpo_per_step > 0 and args.dpo_dir is None:
         raise SystemExit("--dpo-per-step > 0 时必须给出 --dpo-dir。")
 
@@ -495,12 +588,16 @@ def main(argv: list | None = None) -> int:
     config = _config_dict(args = args)
 
     dataset = OPDDPODataset(
-        opd_dir = args.opd_dir,
+        opd_dir = args.opd_dir if args.opd_batch_size > 0 else None,
         dpo_dir = args.dpo_dir if args.dpo_per_step > 0 else None,
         opd_loss = args.opd_loss,
+        ce_dir = args.ce_dir if args.ce_batch_size > 0 else None,
+        ce_eval_dir = args.ce_eval_dir,
     )
     if args.opd_batch_size > 0 and not dataset.opd_rows:
         raise SystemExit("OPD 轨迹列表为空。")
+    if args.ce_batch_size > 0 and not dataset.ce_rows:
+        raise SystemExit("离线 CE 轨迹列表为空。")
     if args.dpo_per_step > 0 and not dataset.dpo_rows:
         raise SystemExit("DPO 偏好对列表为空。")
 
@@ -623,7 +720,12 @@ def main(argv: list | None = None) -> int:
             new_round = bool(args.new_round),
             trainer_state = trainer_state,
         )
-        mode_note = "（新小轮重置游标）" if args.new_round else ""
+        ce_sampler = build_ce_sampler(
+            ce_size = len(dataset.ce_rows),
+            seed = args.seed,
+            trainer_state = trainer_state,
+        )
+        mode_note = "（新小轮重置 OPD/DPO 游标，保留 CE 游标）" if args.new_round else ""
         print(f"从 {resume_dir.name} 续训{mode_note}：第 {step} 步。", flush = True)
     else:
         opd_sampler, dpo_sampler = build_round_samplers(
@@ -632,6 +734,11 @@ def main(argv: list | None = None) -> int:
             seed = args.seed,
             step = 0,
             new_round = False,
+            trainer_state = None,
+        )
+        ce_sampler = build_ce_sampler(
+            ce_size = len(dataset.ce_rows),
+            seed = args.seed,
             trainer_state = None,
         )
         (output_dir / "train_config.json").write_text(
@@ -678,6 +785,7 @@ def main(argv: list | None = None) -> int:
             "rng": rng_state(),
             "config": config,
             "opd_sampler": opd_sampler.state_dict(),
+            "ce_sampler": ce_sampler.state_dict(),
             "dpo_sampler": dpo_sampler.state_dict(),
             "wall_seconds": progress.elapsed(),
         }
@@ -702,11 +810,14 @@ def main(argv: list | None = None) -> int:
         print(f"已保存 {directory}", flush = True)
         return directory
 
-    def attempt_step(opd_items: list, dpo_items: list) -> dict:
+    def attempt_step(opd_items: list, ce_items: list, dpo_items: list) -> dict:
         opd_total_tokens = sum(len(item["gen_ids"]) for item in opd_items)
         opd_loss_sum = 0.0
         opd_nll_sum = 0.0
         opd_correct = 0
+        ce_total_tokens = sum(len(item["gen_ids"]) for item in ce_items)
+        ce_loss_sum = 0.0
+        ce_correct = 0
         dpo_losses = []
         dpo_deltas = []
         dpo_rho_pos = []
@@ -740,6 +851,33 @@ def main(argv: list | None = None) -> int:
             opd_nll_sum += float(nll.sum())
             opd_correct += int(correct.sum())
             del moved, inputs, losses, nll, correct
+
+        for item in ce_items:
+            inputs, prompt_len = build_student_inputs(
+                processor = processor,
+                content = item["student_content"],
+                thinking = item["thinking"],
+                gen_ids = item["gen_ids"],
+                system = item["system"],
+                prompt_format = str(item.get("prompt_format") or "chat"),
+            )
+            moved = move_multimodal_inputs(inputs = inputs, device = device, float_dtype = torch.bfloat16)
+            losses, _, correct = compute_opd_item_loss(
+                model = model,
+                moved_inputs = moved,
+                prompt_len = prompt_len,
+                gen_ids = item["gen_ids"],
+                opd_loss = "ntp",
+                kl_tail = False,
+                chunk_size = args.loss_chunk_size,
+                loss_impl = args.loss_impl,
+                forward_context = optimized.forward_context,
+            )
+            (float(args.ce_weight) * losses.sum() / ce_total_tokens).backward()
+            language.end_micro_batch()
+            ce_loss_sum += float(losses.detach().sum())
+            ce_correct += int(correct.sum())
+            del moved, inputs, losses, correct
 
         per_pair_weight = float(args.dpo_weight) / len(dpo_items) if dpo_items else 0.0
         for pair in dpo_items:
@@ -792,7 +930,7 @@ def main(argv: list | None = None) -> int:
             dpo_rho_neg.append(dpo_stats["rho_neg"])
             del pos_moved, neg_moved, pos_inputs, neg_inputs
 
-        return {
+        out_stats = {
             "opd_tokens": opd_total_tokens,
             "opd_loss": (opd_loss_sum / opd_total_tokens) if opd_total_tokens > 0 else None,
             "opd_nll": (opd_nll_sum / opd_total_tokens) if opd_total_tokens > 0 else None,
@@ -803,13 +941,22 @@ def main(argv: list | None = None) -> int:
             "dpo_rho_pos": (sum(dpo_rho_pos) / len(dpo_rho_pos)) if dpo_rho_pos else None,
             "dpo_rho_neg": (sum(dpo_rho_neg) / len(dpo_rho_neg)) if dpo_rho_neg else None,
         }
+        if ce_items:
+            out_stats["ce_tokens"] = ce_total_tokens
+            out_stats["ce_loss"] = (ce_loss_sum / ce_total_tokens) if ce_total_tokens > 0 else None
+            out_stats["ce_acc"] = (ce_correct / ce_total_tokens) if ce_total_tokens > 0 else None
+        return out_stats
 
-    def run_step(opd_items: list, dpo_items: list) -> dict:
-        total_micro_batches = len(opd_items) + 2 * len(dpo_items)
+    def run_step(opd_items: list, ce_items: list, dpo_items: list) -> dict:
+        total_micro_batches = len(opd_items) + len(ce_items) + 2 * len(dpo_items)
         while True:
             language.begin_step(micro_batches = total_micro_batches)
             try:
-                stats = attempt_step(opd_items = opd_items, dpo_items = dpo_items)
+                stats = attempt_step(
+                    opd_items = opd_items,
+                    ce_items = ce_items,
+                    dpo_items = dpo_items,
+                )
             except torch.OutOfMemoryError:
                 stats = None
             if stats is not None:
@@ -824,15 +971,109 @@ def main(argv: list | None = None) -> int:
                 language.rebuild()
             print(f"第 {step + 1} 步显存不足，改为 {change}，重试同一步。", flush = True)
 
+    eval_log_path = output_dir / "eval_log.jsonl"
+    last_eval_record: dict | None = None
+
+    def run_ce_eval(current_step: int) -> dict | None:
+        nonlocal last_eval_record
+        if not dataset.ce_eval_rows:
+            return None
+        eval_start = time.perf_counter()
+        prev_modes = {name: mod.training for name, mod in model.named_modules()}
+        model.eval()
+        total_tok = 0
+        total_loss = 0.0
+        total_corr = 0
+        by_mod_tok: dict[str, int] = {}
+        by_mod_loss: dict[str, float] = {}
+        try:
+            with torch.no_grad():
+                for idx in range(len(dataset.ce_eval_rows)):
+                    item = dataset.get_ce_eval(index = idx)
+                    inputs, prompt_len = build_student_inputs(
+                        processor = processor,
+                        content = item["student_content"],
+                        thinking = item["thinking"],
+                        gen_ids = item["gen_ids"],
+                        system = item["system"],
+                        prompt_format = str(item.get("prompt_format") or "chat"),
+                    )
+                    moved = move_multimodal_inputs(
+                        inputs = inputs,
+                        device = device,
+                        float_dtype = torch.bfloat16,
+                    )
+                    losses, _, correct = compute_opd_item_loss(
+                        model = model,
+                        moved_inputs = moved,
+                        prompt_len = prompt_len,
+                        gen_ids = item["gen_ids"],
+                        opd_loss = "ntp",
+                        kl_tail = False,
+                        chunk_size = args.loss_chunk_size,
+                        loss_impl = args.loss_impl,
+                        forward_context = optimized.forward_context,
+                    )
+                    n_tok = len(item["gen_ids"])
+                    l_sum = float(losses.detach().sum())
+                    total_tok += n_tok
+                    total_loss += l_sum
+                    total_corr += int(correct.sum())
+                    mod_tag = str(item.get("modality") or "other")
+                    by_mod_tok[mod_tag] = by_mod_tok.get(mod_tag, 0) + n_tok
+                    by_mod_loss[mod_tag] = by_mod_loss.get(mod_tag, 0.0) + l_sum
+                    del moved, inputs, losses, correct
+        finally:
+            for name, mod in model.named_modules():
+                if name in prev_modes:
+                    mod.train(mode = prev_modes[name])
+
+        ce_epoch_now = (
+            round(number = ce_sampler.epoch + (ce_sampler.cursor / ce_sampler.size), ndigits = 4)
+            if ce_sampler.size > 0
+            else None
+        )
+        eval_record = {
+            "event": "eval",
+            "step": current_step,
+            "ce_epoch": ce_epoch_now,
+            "eval_items": len(dataset.ce_eval_rows),
+            "ce_eval_tokens": total_tok,
+            "ce_eval_loss": round(number = total_loss / total_tok, ndigits = 6) if total_tok > 0 else None,
+            "ce_eval_acc": round(number = total_corr / total_tok, ndigits = 6) if total_tok > 0 else None,
+            "ce_eval_by_modality": {
+                m: round(number = by_mod_loss[m] / by_mod_tok[m], ndigits = 6)
+                for m in sorted(by_mod_tok)
+                if by_mod_tok[m] > 0
+            },
+            "eval_seconds": round(number = time.perf_counter() - eval_start, ndigits = 2),
+        }
+        with open(file = eval_log_path, mode = "a", encoding = "utf-8") as handle:
+            handle.write(json.dumps(obj = eval_record, ensure_ascii = False) + "\n")
+        print(json.dumps(obj = eval_record, ensure_ascii = False), flush = True)
+        last_eval_record = eval_record
+        return eval_record
+
     log_path = output_dir / "train_log.jsonl"
     try:
         while step < args.max_steps:
             opd_indices = opd_sampler.next_indices(count = args.opd_batch_size)
+            ce_indices = ce_sampler.next_indices(count = args.ce_batch_size)
             dpo_indices = dpo_sampler.next_indices(count = args.dpo_per_step)
             opd_items = [dataset.get_opd(index = idx) for idx in opd_indices]
+            ce_items = [dataset.get_ce(index = idx) for idx in ce_indices]
             dpo_items = [dataset.get_dpo(index = idx) for idx in dpo_indices]
 
-            stats = run_step(opd_items = opd_items, dpo_items = dpo_items)
+            stats = run_step(
+                opd_items = opd_items,
+                ce_items = ce_items,
+                dpo_items = dpo_items,
+            )
+            if ce_sampler.size > 0 and args.ce_batch_size > 0:
+                stats["ce_epoch"] = round(
+                    number = ce_sampler.epoch + (ce_sampler.cursor / ce_sampler.size),
+                    ndigits = 5,
+                )
             grad_norm = language.clip_grad_norm(max_norm = args.max_grad_norm)
             if not torch.isfinite(input = grad_norm):
                 optimizer.zero_grad(set_to_none = True)
@@ -869,6 +1110,9 @@ def main(argv: list | None = None) -> int:
                 progress.mark(step = step)
                 progress.write(step = step, status = "running", max_mem_gb = round(number = max_mem_gib, ndigits = 3))
 
+            if dataset.ce_eval_rows and args.eval_every > 0 and step % args.eval_every == 0:
+                run_ce_eval(current_step = step)
+
             if args.save_every and step % args.save_every == 0:
                 save(current_step = step)
                 last_saved = step
@@ -899,6 +1143,7 @@ def main(argv: list | None = None) -> int:
             "steps": step,
             "max_memory_allocated_gib": round(number = max_mem_gib, ndigits = 3),
             "frozen_check": frozen_check,
+            "last_eval": last_eval_record,
         }
         (output_dir / "summary.json").write_text(
             data = json.dumps(obj = summary, ensure_ascii = False, indent = 2) + "\n",
