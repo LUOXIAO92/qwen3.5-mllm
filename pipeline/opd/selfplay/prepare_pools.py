@@ -780,6 +780,7 @@ def _prepare_av_clip(
     out_stem: Path,
     model_dir: Path,
     tmp_dir: Path,
+    fps: float | None = None,
 ) -> dict | None:
     """调用 mm_media.prepare_av 预处理音视频，并另存 16 kHz 单声道 FLAC 供 #81 ASR/打轴使用。"""
     if not video_path.exists() or not audio_path.exists():
@@ -806,7 +807,12 @@ def _prepare_av_clip(
         source_for_av = mux_tmp
 
     try:
-        meta = mm_media.prepare_av(video_path = source_for_av, out_stem = out_stem, model_dir = model_dir)
+        meta = mm_media.prepare_av(
+            video_path = source_for_av,
+            out_stem = out_stem,
+            model_dir = model_dir,
+            fps = fps,
+        )
         wave = np.load(file = meta["audio"])
         flac_path = out_stem.with_suffix(".flac")
         mm_media.write_waveform(wave = wave, sample_rate = SAMPLING_RATE, out_path = flac_path)

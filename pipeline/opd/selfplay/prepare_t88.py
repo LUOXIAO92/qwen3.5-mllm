@@ -1003,12 +1003,23 @@ def run_sample_teacher(args: argparse.Namespace) -> dict:
         base_prompt_ids[sid] = prompter.ids(text = rendered)
 
     requests: list[dict] = []
+    max_prompt = 0
+    has_any_image = False
+    has_any_video = False
     for req_idx, (item, cand_idx, c_seed, samp) in enumerate(pending_jobs):
         sid = str(item["sample_id"])
         prefix_ids = seed_prefixes.get(sid) or []
         prompt_ids = base_prompt_ids[sid] + prefix_ids
+        t_content = item["teacher_content"]
+        base_len = (
+            prompter.expected_len(ids = base_prompt_ids[sid], content = t_content)
+            if hasattr(prompter, "expected_len")
+            else len(base_prompt_ids[sid])
+        )
+        expanded_len = base_len + len(prefix_ids)
+        max_prompt = max(max_prompt, expanded_len)
         req_max_tokens = max(1, int(samp["max_tokens"]) - len(prefix_ids))
-        requests.append({
+        req_obj: dict = {
             "index": req_idx,
             "sample_id": sid,
             "candidate_index": cand_idx,
@@ -1021,21 +1032,39 @@ def run_sample_teacher(args: argparse.Namespace) -> dict:
             "min_p": samp["min_p"],
             "presence_penalty": samp["presence_penalty"],
             "repetition_penalty": samp["repetition_penalty"],
-        })
+        }
+        img_paths = [part["path"] for part in t_content if part.get("type") == "image"]
+        if img_paths:
+            req_obj["images"] = img_paths
+            has_any_image = True
+        vid_parts = [part for part in t_content if part.get("type") == "video"]
+        if vid_parts:
+            vp = vid_parts[0]
+            req_obj["video"] = {
+                "frames": vp["frames"],
+                "meta": mm_media.vllm_video_metadata(meta = vp["meta"]),
+            }
+            has_any_video = True
+        requests.append(req_obj)
 
-    max_prompt = max(len(req["prompt_token_ids"]) for req in requests)
+    mounts = generate_questions._collect_mounts(jobs = [{"content": it["teacher_content"]} for it, _, _, _ in pending_jobs])
     settings = {
         "max_tokens": int(args.max_tokens),
         "stop_token_ids": stop_ids,
         "gpu_memory_utilization": float(args.gpu_memory_utilization),
-        "max_model_len": min(262144, max_prompt + int(args.max_tokens) + 32),
+        "max_model_len": min(262144, max_prompt + int(args.max_tokens) + 64),
         "max_num_seqs": int(args.max_num_seqs),
         "max_num_batched_tokens": int(args.max_num_batched_tokens),
         "inflight_factor": 1.25,
         "max_inflight": int(args.max_inflight),
         "seed": int(args.seed),
         "log_every": 30.0,
-        "limit_mm_per_prompt": {"image": 0, "video": 0, "audio": 1, "av": 0},
+        "limit_mm_per_prompt": {
+            "image": 1 if has_any_image else 0,
+            "video": 1 if has_any_video else 0,
+            "audio": 0 if (has_any_image or has_any_video) else 1,
+            "av": 0,
+        },
         "mm_processor_kwargs": {},
         "skip_mm_profiling": True,
         "return_prompt_ids": False,
@@ -1077,7 +1106,7 @@ def run_sample_teacher(args: argparse.Namespace) -> dict:
                 settings = settings,
                 job_dir = Path(args.job_dir),
                 home = Path(docker_home),
-                mounts = [],
+                mounts = mounts,
                 kind = "t88-teacher",
                 label = "ref",
                 log = print,
@@ -1189,15 +1218,16 @@ def evaluate_candidate(
     if loop_onset(ids = gen_ids) is not None:
         return {"passed": False, "failed_gate": "gate1", "reason": "gate1:exact_ngram_loop", "exempted_hits": []}
 
+    modality_str = str(prompt_row.get("modality") or "audio")
     leak_res = leak_filter.check_response(
         raw_text = raw_text,
         thinking = thinking,
         source_transcript = source_transcript,
         task_group = task_group,
         lang = lang,
-        modality = str(prompt_row.get("modality") or "audio"),
+        modality = modality_str,
         reject_meta_in_think = reject_meta_in_think,
-        allow_visual_subtitles = allow_visual_subtitles,
+        allow_visual_subtitles = bool(allow_visual_subtitles) or (modality_str in ("av", "video", "image")),
         require_nonempty_think = True,
     )
     struct_fails = [r for r in leak_res["reasons"] if r in _GATE1_STRUCTURE_REASONS]
@@ -1409,7 +1439,7 @@ def filter_replay(
                 "pool": prompt_row.get("pool"),
                 "task_group": prompt_row.get("task_group"),
                 "lang": lang_key,
-                "modality": "audio",
+                "modality": str(prompt_row.get("modality") or "audio"),
                 "prompt_format": "chat",
                 "thinking": bool(prompt_row.get("thinking", False)),
                 "system": prompt_row.get("system"),

@@ -207,7 +207,12 @@ def fused_module(processor, name: str):
     return importlib.import_module(name = f"{module.__package__}.{name}")
 
 
-def prepare_av(video_path: Path, out_stem: Path, model_dir: Path) -> dict:
+def prepare_av(
+    video_path: Path,
+    out_stem: Path,
+    model_dir: Path,
+    fps: float | None = None,
+) -> dict:
     """音视频混合：按融合模型 media_io.load_audio_video 的规则从同一个文件读出画面与音轨，帧缩放后存盘。
 
     与 load_audio_video 相同的部分：torchcodec 解码（视频 NHWC、音频 16 kHz 单声道）、先用 _check_audio_timeline 检查音轨
@@ -235,7 +240,7 @@ def prepare_av(video_path: Path, out_stem: Path, model_dir: Path) -> dict:
         duration = video_decoder.metadata.duration_seconds,
         video_backend = "torchcodec",
     )
-    indices = [int(index) for index in processor.video_processor.sample_frames(metadata = metadata, fps = None, num_frames = None)]
+    indices = [int(index) for index in processor.video_processor.sample_frames(metadata = metadata, fps = fps, num_frames = None)]
     height, width = int(metadata.height), int(metadata.width)
     target_height, target_width = video_target_size(frame_count = len(indices), height = height, width = width)
     out_stem = Path(out_stem)
@@ -280,6 +285,7 @@ def prepare_av(video_path: Path, out_stem: Path, model_dir: Path) -> dict:
         "audio_samples": int(wave.shape[0]),
         "frames": str(frames_path),
         "audio": str(audio_path),
+        "sampled_fps": float(fps) if fps is not None else 2.0,
     }
     write_json(path = out_stem.with_suffix(".json"), data = meta)
     decoded = load_av(prepared = {"frames": str(frames_path), "audio": str(audio_path), "meta": meta})
