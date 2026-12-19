@@ -16,6 +16,7 @@
 | `bench_storage.py` | Colab：比较 Drive、存储桶和本地磁盘的顺序复制与随机读取速度 |
 | `replay_topup.py`、`replay_parts.py`、`requirements-vllm.txt`、`requirements-langid.txt` | Colab：为一整轮的训练补充生成回放数据（#71），生成的同时分批压缩上传到 Drive，见第 7 节 |
 | `t88_bundle.py` | 本机与 Colab：打包 #88 纯音频训练题池、v2b cpt 锚点池与核心音频评测集，在 Colab 一键解包重写路径并核验，见第 8 节 |
+| `setup_t85.sh`、`t85_bundle.py` | 本机与 Colab：打包 #85 全模态零穿帮离线 CE 数据集（纯音频 `ce_audio`、有声视频 `ce_av`）、零重合同输入在线 OPD 提示池（`opd_pool`）与 #75 `eval_av_180` 多语种有声视频评测集，在 Colab 一键解包到 `/content/t85`、改写全部清单与 `.json` 元数据路径并实测六模态 `1.0s` 锚点 `AutoProcessor` 加载，见第 9 节 |
 
 下文的 `<工作目录>` 是本机的工作目录（环境变量 `WORK_DIR`），`$DATASET` 是本机的数据集目录。命令都在仓库根目录运行，本机用 `<工作目录>/envs/mllm-train/bin/python`。
 
@@ -794,4 +795,77 @@ CUDA_VISIBLE_DEVICES="" "$PY" -m pipeline.opd.run_t88 \
     --save-every <SAVE_EVERY> \
     --audio-timestamp-interval 1.0 \
     --dry-run
+```
+
+## 9. #85 全模态自回放 CE 与同输入在线 OPD 数据集打包及 Colab 加载
+
+`t85_bundle.py` 将 #85 第一阶段定稿并经全量独立盲审确认零穿帮的离线硬标签 CE 数据集（3,002 训练 + 159 分层验证 = 3,161 条，覆盖 11 个模块化子池）、零重合同输入在线 OPD 提示池（3,838 条 `text` / `image` / 无声 `video`，严格满足 `x_T = x_S`，不含 Agent 题）以及三套独立隔离评测集（#75 `eval_av_180`、#88 `eval_42`、#88 未见副语言探针 `probe_13`）整理成 4 份多线程压缩的 `.tar.gz` 文件。所有清单与音视频 `.json` 元数据在打包时统一改写为包内相对路径并清理本机绝对路径残留；上传到 Google Drive 后，Colab 运行 `setup_t85.sh` 即可单遍流式解包到本地 SSD `/content/t85`（连同 `/content/t88_eval` 公共音频评测集共占约 78 GB，留出约 130 GB 本地余量）、自动改写全部清单与 `.json` 元数据为当前虚拟机绝对路径、同步 #87 的 `1.0s` 音频时间锚点代码，并在 `1.0s` 锚点下实测跑通纯音频 `chat`、纯音频 `cpt`、有声视频 `av`、OPD `text`、OPD `image`、OPD `video` 六种模式的 `AutoProcessor` 输入张量构造。
+
+### 9.1 Drive 目录布局与本机打包
+
+#85 直接复用 Drive 上已有的 `qwen3.5-2b-mllm` 模型目录、`wheels/` 与 `wheels-vllm/` 轮子缓存、`upload/t88/` 中的公共评测包（`t88-eval-mm.tar`、`t88-eval-fleurs-test.tar`）以及候选起点检查点（`#80@317483` 或 `#88@000400`），新增 `$DRIVE_DIR/upload/t85/` 存放 4 份压缩数据包与校验清单：
+
+| 位置 | 内容 |
+| --- | --- |
+| `$DRIVE_DIR/upload/t85/t85-ce-audio.tar.gz` | #85 纯音频离线 CE（2,271 训练 + 120 验证 = 2,391 条，含双引擎 TTS 问答 1,261 条、v2b 真人语音 444 条、18 语种 `cpt` 499 条、纯音频 `5A/5B` 187 条）及 #88 `eval_42`（42 条）、`probe_13`（13 条）去重 FLAC |
+| `$DRIVE_DIR/upload/t85/t85-ce-av.tar.gz` | #85 有声视频离线 CE（731 训练 + 39 验证 = 770 条，含 18 语种与 YouTube 完整长片段 Pool 4 633 条、Pool 5 `av` 137 条）及预处理 `.frames.npy`、`.audio.npy`、`.json` |
+| `$DRIVE_DIR/upload/t85/t85-opd-pool.tar.gz` | #85 零重合同输入在线 OPD 提示池（3,838 条：原生文本/STEM/系统约束 1,918 条、图像 1,344 条、无声视频 576 条）及图像与视频帧张量 |
+| `$DRIVE_DIR/upload/t85/t85-eval-av-180.tar.gz` | #75 零重叠 180 题多语种有声视频迁移评测集（`eval_av_180`）及预处理 `.frames.npy`、`.audio.npy`、`.json` |
+| `$DRIVE_DIR/upload/t85/checksums.json`、`bundle_summary.json` | 4 份压缩包的大小、MD5、SHA-256、文件数与子池统计，供上传核对与 Colab 解包前校验使用 |
+
+在本机纯 CPU 打包到 F 盘暂存目录并上传至 `$DRIVE_DIR/upload/t85/`：
+
+```bash
+CUDA_VISIBLE_DEVICES="" python -m pipeline.colab.t85_bundle pack \
+    --out-dir /mnt/f/models/qwen3.5-asr/bundles/t85 \
+    --t85-root /mnt/virtualDisk/data/T85 \
+    --eval-av-180 /mnt/virtualDisk/data/T84/eval_av_180.jsonl \
+    --pigz-threads 16
+```
+
+### 9.2 Colab 单元格
+
+每个新的 Colab 会话（CPU 节点与 GPU 节点通用）依次运行以下 Jupyter 单元格。`setup_t85.sh` 会自动安装 `ffmpeg` 与 `pigz`、从 `$DRIVE_DIR/wheels/` 恢复 Python 3.13 训练环境 `mllm-train`（GPU 节点自动从 `$DRIVE_DIR/wheels-vllm/` 恢复原生推理环境 `mllm-vllm`）、复制 2B 融合模型并校验分词器、将 `$T85_DRIVE` 解包至 `/content/t85`（同时按默认 `UNPACK_T88_EVAL=1` 将 `$DRIVE_DIR/upload/t88` 中的 `eval_mm,eval_fleurs` 解包至 `/content/t88_eval`），最后调用 `t85_bundle.py verify-local` 完成零宿主路径扫描与六模态 `1.0s` 时间锚点 `AutoProcessor` 前向核验。
+
+**单元格 1：挂载 Google Drive 并设置路径。**
+
+```python
+import os
+from google.colab import drive
+
+drive.mount(mountpoint = "/content/drive")
+
+os.environ["DRIVE_DIR"] = "/content/drive/MyDrive/qwen3.5-asr"
+os.environ["WORK_DIR"] = "/content/work"
+os.environ["REPO"] = "/content/qwen3.5-asr"
+os.environ["T85_DRIVE"] = os.environ["DRIVE_DIR"] + "/upload/t85"
+os.environ["T85_LOCAL"] = "/content/t85"
+os.environ["T88_EVAL_LOCAL"] = "/content/t88_eval"
+os.environ["MODEL_NAME"] = "qwen3.5-2b-mllm"
+os.environ["MODEL_DIR"] = os.environ["REPO"] + "/" + os.environ["MODEL_NAME"]
+os.environ["PY"] = os.environ["WORK_DIR"] + "/envs/mllm-train/bin/python"
+os.environ["VLLM_PY"] = os.environ["WORK_DIR"] + "/envs/mllm-vllm/bin/python"
+```
+
+**单元格 2：拉取 `exp/v2` 分支并运行 `setup_t85.sh` 一键解包与六模态核验。** 需要按需只解包部分数据包时可在运行前设置 `T85_ONLY=ce_audio,opd_pool`；不需要顺带解包 `#88` 公共音频评测集时设 `UNPACK_T88_EVAL=0`。
+
+```bash
+%%bash
+set -euo pipefail
+if [ ! -d "$REPO/.git" ]; then
+  git clone -b exp/v2 https://github.com/LUOXIAO92/qwen3.5-mllm "$REPO"
+else
+  git -C "$REPO" pull --ff-only
+fi
+bash "$REPO/pipeline/colab/setup_t85.sh"
+```
+
+**单元格 3：查看本地就绪清单路径并运行打包解包单元测试。** 解包完成后，`/content/t85/final_dataset/`（`replay_train/rollout.jsonl`、`replay_eval/rollout.jsonl`、`dataset_summary.json`）、`/content/t85/pools/*.jsonl`（11 个模块化离线 CE 子池）、`/content/t85/opd_pools/opd_{all_built,text,image,video}.jsonl` 与 `/content/t85/benchmarks/{eval_av_180,t88_eval_42,t88_probe_13}.jsonl` 均已就绪；正式开训前需先确认起点检查点、各子池抽样配比、Top-64 在线 OPD 参数及学习率日程。
+
+```bash
+%%bash
+set -euo pipefail
+cd "$REPO"
+cat "$T85_LOCAL/unpack_summary.json"
+CUDA_VISIBLE_DEVICES="" "$PY" -m unittest pipeline.colab.tests.test_t85_bundle
 ```
