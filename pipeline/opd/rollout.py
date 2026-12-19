@@ -290,7 +290,7 @@ class RolloutStateMachine:
             reason = row.get("finish_reason")
             self.near_loop_exemptions[sample_id] = self.near_loop_exemptions.get(sample_id, 0) + int(row.get("near_loop_exemptions") or 0)
 
-            if reason == "stop":
+            if reason == "stop" and len(full_ids) > 0:
                 self.clean[sample_id] = {
                     "sample_id": sample_id,
                     "gen_ids": full_ids,
@@ -301,23 +301,29 @@ class RolloutStateMachine:
                 }
                 if sample_id in self.active_neg:
                     neg = self.active_neg[sample_id]
-                    if neg["path"] == "A":
+                    pair_path = neg["path"]
+                    pair_t_fork = neg["t_fork"]
+                    if pair_path == "A" and len(full_ids) <= pair_t_fork:
+                        # 极端情形：分叉前缀后 0 新增 token 即停止，退化为整段路径 B 避免空监督区间
+                        pair_path = "B"
+                        pair_t_fork = 0
+                    if pair_path == "A":
                         validate_fork_pair(
                             pos_ids = full_ids,
                             neg_ids = neg["neg_ids"],
-                            t_fork = neg["t_fork"],
+                            t_fork = pair_t_fork,
                         )
                     self.dpo_pairs[sample_id] = {
                         "sample_id": sample_id,
-                        "path": neg["path"],
-                        "t_fork": neg["t_fork"],
+                        "path": pair_path,
+                        "t_fork": pair_t_fork,
                         "prev_clean_tokens": neg["prev_clean_tokens"],
                         "pos_ids": full_ids,
                         "neg_ids": neg["neg_ids"],
                     }
                 continue
 
-            if reason == "loop":
+            if reason == "loop" and len(full_ids) > 0:
                 loop_kind = row.get("loop_kind")
                 raw_onset = row.get("loop_onset")
                 adjusted_onset = (len(prefix_ids) + int(raw_onset)) if raw_onset is not None else None
@@ -343,6 +349,10 @@ class RolloutStateMachine:
                     if classified["t_fork"] <= prev_neg["t_fork"]:
                         classified["t_fork"] = prev_neg["t_fork"]
                         classified["prefix_ids"] = list(prefix_ids)
+                if classified["path"] == "A" and classified["t_fork"] >= len(full_ids):
+                    classified["path"] = "B"
+                    classified["t_fork"] = 0
+                    classified["prefix_ids"] = []
                 self.active_neg[sample_id] = {
                     "path": classified["path"],
                     "t_fork": classified["t_fork"],
@@ -368,10 +378,14 @@ class RolloutStateMachine:
                 }
                 continue
 
-            # finish_reason == "length" 或其他非 stop 状态：在允许重采次数内从头（含引导前缀）再试，不构造循环负例
+            # finish_reason == "length" 或空输出等非 stop 状态：在允许重采次数内从头（含引导前缀）再试；
+            # 若此前记有路径 A 分叉负例，因下一轮不再沿用 t_fork 前缀，须降级为整段路径 B 以保持前后缀自洽
             if self.attempt[sample_id] >= self.max_resamples:
                 self.dropped[sample_id] = f"max_resamples:{reason}"
                 continue
+            if sample_id in self.active_neg and self.active_neg[sample_id]["path"] == "A":
+                self.active_neg[sample_id]["path"] = "B"
+                self.active_neg[sample_id]["t_fork"] = 0
             self.attempt[sample_id] += 1
             next_pending[sample_id] = {
                 "prefix_ids": list(seed_ids),

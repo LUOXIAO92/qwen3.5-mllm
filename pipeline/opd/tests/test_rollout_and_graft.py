@@ -218,6 +218,85 @@ class RolloutStateMachineTest(unittest.TestCase):
         self.assertEqual(sp_nothink.kwargs["temperature"], 0.7)
         self.assertEqual(sp_nothink.kwargs["top_p"], 0.8)
         self.assertEqual(sp_nothink.kwargs["top_k"], 20)
+
+    def test_path_a_followed_by_length_downgrades_to_path_b(self):
+        """回归测试：第 0 轮触发 exact 分叉（路径 A），第 1 轮触发 length 回到从头重采，第 2 轮短回答 stop 时须降级为路径 B。"""
+        items = [
+            {
+                "sample_id": "s-a-len-stop",
+                "modality": "text",
+                "thinking": True,
+                "student_content": [{"type": "text", "text": "Solve hard math."}],
+                "teacher_content": [{"type": "text", "text": "Solve hard math."}],
+            },
+            {
+                "sample_id": "s-a-zero-cont",
+                "modality": "text",
+                "thinking": True,
+                "student_content": [{"type": "text", "text": "Zero continuation."}],
+                "teacher_content": [{"type": "text", "text": "Zero continuation."}],
+            },
+        ]
+        sm = RolloutStateMachine(
+            items = items,
+            base_prompt_ids = {"s-a-len-stop": [10, 11], "s-a-zero-cont": [10, 12]},
+            max_tokens = 81920,
+            max_resamples = 2,
+            rollback_tokens = 32,
+            seed_base = 85,
+            seed_step = 100,
+        )
+
+        # 第 0 轮：两条均触发 16-gram 原样循环（路径 A）
+        sm.step(results_by_sample_id = {
+            "s-a-len-stop": {
+                "token_ids": list(range(24064)),
+                "finish_reason": "loop",
+                "loop_kind": "exact",
+                "loop_onset": 23600,
+            },
+            "s-a-zero-cont": {
+                "token_ids": list(range(100, 200)),
+                "finish_reason": "loop",
+                "loop_kind": "exact",
+                "loop_onset": 60,
+            },
+        })
+        reqs_1 = {req["sample_id"]: req for req in sm.current_requests()}
+        self.assertEqual(len(reqs_1["s-a-len-stop"]["prompt_token_ids"]), 2 + 23568)
+        self.assertEqual(len(reqs_1["s-a-zero-cont"]["prompt_token_ids"]), 2 + 28)
+
+        # 第 1 轮：s-a-len-stop 跑满上限（finish_reason == "length"）；s-a-zero-cont 0 新增 token 即 stop
+        sm.step(results_by_sample_id = {
+            "s-a-len-stop": {
+                "token_ids": [999] * 58352,
+                "finish_reason": "length",
+            },
+            "s-a-zero-cont": {
+                "token_ids": [],
+                "finish_reason": "stop",
+            },
+        })
+        reqs_2 = {req["sample_id"]: req for req in sm.current_requests()}
+        self.assertEqual(reqs_2["s-a-len-stop"]["prompt_token_ids"], [10, 11])
+        self.assertEqual(sm.dpo_pairs["s-a-zero-cont"]["path"], "B")
+        self.assertEqual(sm.dpo_pairs["s-a-zero-cont"]["t_fork"], 0)
+
+        # 第 2 轮：s-a-len-stop 从头重采在 3012 token 正常结束，不抛 Fork-DPO 越界异常，降级为路径 B
+        sm.step(results_by_sample_id = {
+            "s-a-len-stop": {
+                "token_ids": list(range(5000, 5000 + 3012)),
+                "finish_reason": "stop",
+            },
+        })
+        self.assertFalse(sm.has_pending())
+        self.assertIn("s-a-len-stop", sm.clean)
+        self.assertEqual(len(sm.clean["s-a-len-stop"]["gen_ids"]), 3012)
+        pair = sm.dpo_pairs["s-a-len-stop"]
+        self.assertEqual(pair["path"], "B")
+        self.assertEqual(pair["t_fork"], 0)
+        self.assertEqual(len(pair["pos_ids"]), 3012)
+        self.assertEqual(len(pair["neg_ids"]), 24064)
         sp_override = sampling_params(
             SamplingParams = FakeSamplingParams,
             final_only = "DELTA",
