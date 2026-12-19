@@ -218,6 +218,33 @@ class RolloutStateMachineTest(unittest.TestCase):
         self.assertEqual(sp_nothink.kwargs["temperature"], 0.7)
         self.assertEqual(sp_nothink.kwargs["top_p"], 0.8)
         self.assertEqual(sp_nothink.kwargs["top_k"], 20)
+        sp_override = sampling_params(
+            SamplingParams = FakeSamplingParams,
+            final_only = "DELTA",
+            job = job,
+            seed = 2,
+            request = {
+                "top_k": 40,
+                "min_p": 0.05,
+                "presence_penalty": 2.0,
+                "repetition_penalty": 1.1,
+            },
+        )
+        self.assertEqual(sp_override.kwargs["temperature"], 1.0)
+        self.assertEqual(sp_override.kwargs["top_p"], 0.95)
+        self.assertEqual(sp_override.kwargs["top_k"], 40)
+        self.assertEqual(sp_override.kwargs["min_p"], 0.05)
+        self.assertEqual(sp_override.kwargs["presence_penalty"], 2.0)
+        self.assertEqual(sp_override.kwargs["repetition_penalty"], 1.1)
+
+        # 触发重采后仍保持各自模式下的采样参数
+        sm.step(results_by_sample_id = {
+            "m-nothink": {"token_ids": [1, 2, 3], "finish_reason": "loop", "loop_kind": "near", "loop_onset": 1},
+            "m-think": {"token_ids": [4, 5, 248046], "finish_reason": "stop"},
+        })
+        reqs_1 = {req["sample_id"]: req for req in sm.current_requests()}
+        self.assertEqual(reqs_1["m-nothink"]["temperature"], 0.7)
+        self.assertEqual(reqs_1["m-nothink"]["top_p"], 0.8)
 
     def test_path_a_followed_by_length_downgrades_to_path_b(self):
         """回归测试：第 0 轮触发 exact 分叉（路径 A），第 1 轮触发 length 回到从头重采，第 2 轮短回答 stop 时须降级为路径 B。"""
@@ -297,33 +324,6 @@ class RolloutStateMachineTest(unittest.TestCase):
         self.assertEqual(pair["t_fork"], 0)
         self.assertEqual(len(pair["pos_ids"]), 3012)
         self.assertEqual(len(pair["neg_ids"]), 24064)
-        sp_override = sampling_params(
-            SamplingParams = FakeSamplingParams,
-            final_only = "DELTA",
-            job = job,
-            seed = 2,
-            request = {
-                "top_k": 40,
-                "min_p": 0.05,
-                "presence_penalty": 2.0,
-                "repetition_penalty": 1.1,
-            },
-        )
-        self.assertEqual(sp_override.kwargs["temperature"], 1.0)
-        self.assertEqual(sp_override.kwargs["top_p"], 0.95)
-        self.assertEqual(sp_override.kwargs["top_k"], 40)
-        self.assertEqual(sp_override.kwargs["min_p"], 0.05)
-        self.assertEqual(sp_override.kwargs["presence_penalty"], 2.0)
-        self.assertEqual(sp_override.kwargs["repetition_penalty"], 1.1)
-
-        # 触发重采后仍保持各自模式下的采样参数
-        sm.step(results_by_sample_id = {
-            "m-nothink": {"token_ids": [1, 2, 3], "finish_reason": "loop", "loop_kind": "near", "loop_onset": 1},
-            "m-think": {"token_ids": [4, 5, 248046], "finish_reason": "stop"},
-        })
-        reqs_1 = {req["sample_id"]: req for req in sm.current_requests()}
-        self.assertEqual(reqs_1["m-nothink"]["temperature"], 0.7)
-        self.assertEqual(reqs_1["m-nothink"]["top_p"], 0.8)
 
 
 @unittest.skipUnless((MODEL_DIR / "config.json").exists(), "需要阶段 1 模型目录中的代码与配置")
