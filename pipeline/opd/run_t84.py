@@ -636,7 +636,11 @@ def _run_eval_av180_vllm(
         av_part = next(p for p in content if p["type"] == "av")
         if av_part.get("tokens") is None and item.get("av_tokens") is not None:
             av_part = {**av_part, "tokens": int(item["av_tokens"])}
-        exp_len = prompter.expected_len(ids = ids, content = [av_part if p["type"] == "av" else p for p in content])
+        exp_len = prompter.expected_len(
+            ids = ids,
+            content = [av_part if p["type"] == "av" else p for p in content],
+            audio_timestamp_interval = getattr(args, "audio_timestamp_interval", None),
+        )
         max_prompt = max(max_prompt, exp_len + 64)
         for key in ("frames", "audio"):
             if av_part.get("prep") and key in av_part["prep"]:
@@ -694,6 +698,7 @@ def _run_eval_av180_vllm(
                 export_dir = export_dir,
                 language_model = lm_path if lm_path.is_file() else None,
                 projector = proj_path if proj_path.is_file() else None,
+                audio_timestamp_interval = getattr(args, "audio_timestamp_interval", None),
                 log = print,
             )
             try:
@@ -709,6 +714,7 @@ def _run_eval_av180_vllm(
                     log = print,
                     image = args.image,
                     llm_bridge = llm_bridge,
+                    vllm_python = getattr(args, "vllm_python", None),
                 )
             finally:
                 if not args.keep_export and Path(prepared_export).exists():
@@ -743,7 +749,14 @@ def run_eval_av180(args: argparse.Namespace) -> dict:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents = True, exist_ok = True)
 
-    prompter = None if args.summary_only else mm_local.Prompter(model_dir = args.model_dir)
+    prompter = (
+        None
+        if args.summary_only
+        else mm_local.Prompter(
+            model_dir = args.model_dir,
+            audio_timestamp_interval = getattr(args, "audio_timestamp_interval", None),
+        )
+    )
     judge_fn = None
     if args.judge_base_url and args.judge_model:
         api_key = os.environ.get(args.judge_api_key_env) if args.judge_api_key_env else None
@@ -841,6 +854,8 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
     p_eval.add_argument("--keep-export", action = "store_true")
     p_eval.add_argument("--summary-only", action = "store_true")
     p_eval.add_argument("--overwrite", action = "store_true")
+    p_eval.add_argument("--audio-timestamp-interval", default = None, type = float)
+    p_eval.add_argument("--vllm-python", default = None, type = Path)
     p_eval.add_argument("--judge-base-url", default = None)
     p_eval.add_argument("--judge-model", default = None)
     p_eval.add_argument("--judge-api-key-env", default = None)
