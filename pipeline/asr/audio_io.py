@@ -1,6 +1,8 @@
 """音频与视频音轨读取、文本清理与通用批处理工具（CPU）。"""
 
+import io
 import json
+import resource
 import unicodedata
 from pathlib import Path
 
@@ -9,6 +11,17 @@ import torch
 
 SAMPLE_RATE = 16000
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v"}
+
+
+def raise_nofile(target: int = 65536) -> None:
+    """将当前进程可打开文件描述符软上限提升至 65536，防止多线程并发读 16,384 条音频触发 Errno 24。"""
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        wanted = target if hard == resource.RLIM_INFINITY else min(hard, target)
+        if soft != resource.RLIM_INFINITY and soft < wanted:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
+    except (ValueError, OSError):
+        pass
 
 
 def read_jsonl(path: Path) -> list[dict]:
@@ -92,12 +105,16 @@ def _load_with_torchcodec(
 
 
 def load_audio(
-    path: Path,
+    path: str | Path,
     offset_s: float | None = None,
     duration_s: float | None = None,
     sample_rate: int = SAMPLE_RATE,
 ) -> np.ndarray:
-    """读取音频或视频音轨，转为单声道 float32；支持 offset_s / duration_s 内存虚拟截取。"""
+    """读取音频或视频音轨，转为单声道 float32；支持 offset_s / duration_s 内存虚拟截取。
+
+    对常规音频先用 read_bytes 一次性整块读入内存再交给 soundfile 解码，避免 WSL 9P/NTFS 上
+    libsndfile 逐帧随机寻址导致的十倍延迟。
+    """
     path = Path(path)
     if offset_s is not None and duration_s is None:
         raise ValueError(f"提供 offset_s ({offset_s}) 时必须同时提供 duration_s")
@@ -113,19 +130,23 @@ def load_audio(
     try:
         import soundfile as sf
 
+        buf = io.BytesIO(path.read_bytes())
         if offset_s is None:
-            data, sr = sf.read(file = str(path), dtype = "float32", always_2d = True)
+            data, sr = sf.read(file = buf, dtype = "float32", always_2d = True)
             if duration_s is not None:
                 data = data[: round(float(duration_s) * sr)]
         else:
-            sr = sf.info(file = str(path)).samplerate
+            sr = sf.info(file = buf).samplerate
+            buf.seek(0)
             data, sr = sf.read(
-                file = str(path),
+                file = buf,
                 start = round(float(offset_s) * sr),
                 frames = round(float(duration_s) * sr),
                 dtype = "float32",
                 always_2d = True,
             )
+    except FileNotFoundError:
+        raise
     except Exception:
         return _load_with_torchcodec(
             path = path,
@@ -136,13 +157,23 @@ def load_audio(
 
     mono = data.mean(axis = 1)
     if sr != sample_rate:
-        import torchaudio
+        try:
+            import soxr
 
-        wave = torch.from_numpy(mono).unsqueeze(dim = 0)
-        wave = torchaudio.functional.resample(
-            waveform = wave,
-            orig_freq = sr,
-            new_freq = sample_rate,
-        )
-        mono = wave.squeeze(dim = 0).numpy()
-    return mono.astype(dtype = np.float32, copy = False)
+            mono = soxr.resample(mono, sr, sample_rate)
+        except ImportError:
+            try:
+                import torchaudio
+
+                wave = torch.from_numpy(mono).unsqueeze(dim = 0)
+                wave = torchaudio.functional.resample(
+                    waveform = wave,
+                    orig_freq = sr,
+                    new_freq = sample_rate,
+                )
+                mono = wave.squeeze(dim = 0).numpy()
+            except ImportError:
+                import librosa
+
+                mono = librosa.resample(y = mono, orig_sr = sr, target_sr = sample_rate)
+    return np.ascontiguousarray(mono, dtype = np.float32)

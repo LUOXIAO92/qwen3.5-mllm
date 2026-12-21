@@ -36,6 +36,7 @@ from pipeline.asr.audio_io import (
     SAMPLE_RATE,
     duration_batches,
     load_audio,
+    raise_nofile,
     read_jsonl,
     resolve_audio_path,
 )
@@ -45,6 +46,7 @@ ASR_MODEL_NAME = "qwen3-asr-1.7b"
 
 
 def main() -> None:
+    raise_nofile()
     parser = argparse.ArgumentParser(description = "Qwen3-ASR-1.7B 批量转写")
     parser.add_argument("--input", required = True, help = "含 sample_id、audio_path、lang 的 JSONL")
     parser.add_argument("--output", required = True, help = "识别结果 JSONL")
@@ -80,7 +82,7 @@ def main() -> None:
             duration_s = row.get("duration_s"),
         )
 
-    with ThreadPoolExecutor(max_workers = 32) as pool:
+    with ThreadPoolExecutor(max_workers = 64) as pool:
         futs = {i: pool.submit(_read_idx, i) for i in range(len(rows))}
         for i, fut in futs.items():
             try:

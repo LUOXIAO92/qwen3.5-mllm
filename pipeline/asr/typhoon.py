@@ -31,6 +31,8 @@ import numpy as np
 import soundfile
 import torch
 
+from pipeline.asr.audio_io import load_audio as _load_audio_fast, raise_nofile
+
 SAMPLE_RATE = 16000
 SUPPORTED_LANGS = {"th"}
 ASR_MODEL = "typhoon-asr-qwen-1.7b-ctx"
@@ -52,25 +54,12 @@ def load_audio(
     duration_s: float | None = None,
 ) -> np.ndarray:
     """读取音频，转单声道、16 kHz、float32；支持 offset_s / duration_s 虚拟截取。"""
-    if offset_s is None:
-        wav, sr = soundfile.read(file = path, dtype = "float32", always_2d = True)
-        if duration_s is not None:
-            wav = wav[: round(float(duration_s) * sr)]
-    else:
-        sr = soundfile.info(file = path).samplerate
-        wav, sr = soundfile.read(
-            file = path,
-            start = round(float(offset_s) * sr),
-            frames = round(float(duration_s) * sr),
-            dtype = "float32",
-            always_2d = True,
-        )
-    wav = wav.mean(axis = 1)
-    if sr != SAMPLE_RATE:
-        import soxr
-
-        wav = soxr.resample(wav, sr, SAMPLE_RATE)
-    return np.ascontiguousarray(wav, dtype = np.float32)
+    return _load_audio_fast(
+        path = path,
+        offset_s = offset_s,
+        duration_s = duration_s,
+        sample_rate = SAMPLE_RATE,
+    )
 
 
 def duration_batches(order: list, seconds: list, max_items: int, max_seconds: float) -> list:
@@ -88,6 +77,7 @@ def duration_batches(order: list, seconds: list, max_items: int, max_seconds: fl
 
 
 def main() -> None:
+    raise_nofile()
     parser = argparse.ArgumentParser(description = "Typhoon ASR 泰语识别")
     parser.add_argument("--input", required = True)
     parser.add_argument("--output", required = True)
@@ -123,7 +113,7 @@ def main() -> None:
             duration_s = row.get("duration_s"),
         )
 
-    with ThreadPoolExecutor(max_workers = 32) as pool:
+    with ThreadPoolExecutor(max_workers = 64) as pool:
         audios = list(pool.map(_read_row, rows))
     total_seconds = sum(len(a) for a in audios) / SAMPLE_RATE
     order = sorted(range(len(rows)), key = lambda i: len(audios[i]))

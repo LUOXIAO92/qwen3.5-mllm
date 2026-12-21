@@ -47,6 +47,8 @@ import soundfile as sf
 import torch
 import torchaudio
 
+from pipeline.asr.audio_io import load_audio as _load_audio_fast, raise_nofile
+
 DEFAULT_MODEL = "CohereLabs/cohere-transcribe-03-2026"
 SAMPLE_RATE = 16000
 
@@ -63,25 +65,12 @@ def load_audio(
     duration_s: float | None = None,
 ) -> np.ndarray:
     """读取音频，转为 16 kHz 单声道 float32；支持 offset_s / duration_s 虚拟截取。"""
-    if offset_s is None:
-        data, sr = sf.read(file = str(path), dtype = "float32", always_2d = True)
-        if duration_s is not None:
-            data = data[: round(float(duration_s) * sr)]
-    else:
-        sr = sf.info(file = str(path)).samplerate
-        data, sr = sf.read(
-            file = str(path),
-            start = round(float(offset_s) * sr),
-            frames = round(float(duration_s) * sr),
-            dtype = "float32",
-            always_2d = True,
-        )
-    data = data.mean(axis = 1)
-    if sr != SAMPLE_RATE:
-        wave = torch.from_numpy(data).unsqueeze(0)
-        wave = torchaudio.functional.resample(waveform = wave, orig_freq = sr, new_freq = SAMPLE_RATE)
-        data = wave.squeeze(0).numpy()
-    return data
+    return _load_audio_fast(
+        path = path,
+        offset_s = offset_s,
+        duration_s = duration_s,
+        sample_rate = SAMPLE_RATE,
+    )
 
 
 def read_jsonl(path: Path) -> list[dict]:
@@ -95,6 +84,7 @@ def resolve_audio_path(audio_path: str, audio_root: Path) -> Path:
 
 
 def main() -> None:
+    raise_nofile()
     parser = argparse.ArgumentParser(description = "Cohere Transcribe 批量转写")
     parser.add_argument("--input", required = True, help = "含 sample_id、audio_path、lang 的 JSONL")
     parser.add_argument("--output", required = True, help = "识别结果 JSONL")
@@ -138,7 +128,7 @@ def main() -> None:
             duration_s = row.get("duration_s"),
         )
 
-    with ThreadPoolExecutor(max_workers = 32) as pool:
+    with ThreadPoolExecutor(max_workers = 64) as pool:
         futs = {i: pool.submit(_read_idx, i) for i in valid_indices}
         for i, fut in futs.items():
             try:

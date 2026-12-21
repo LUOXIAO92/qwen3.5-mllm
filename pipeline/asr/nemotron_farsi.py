@@ -43,7 +43,11 @@ import numpy as np
 import soundfile as sf
 import torch
 
-from pipeline.asr.audio_io import duration_batches
+from pipeline.asr.audio_io import (
+    duration_batches,
+    load_audio as _load_audio_fast,
+    raise_nofile,
+)
 
 DEFAULT_MODEL = "mehdi-hf/nemotron-asr-streaming-farsi"
 TARGET_SR = 16000
@@ -57,29 +61,12 @@ def load_audio(
     duration_s: float | None = None,
 ) -> np.ndarray:
     """读取音频，转单声道，必要时重采样到 16 kHz，返回 float32 数组；支持 offset_s / duration_s 虚拟截取。"""
-    if offset_s is None:
-        audio, sr = sf.read(file = str(path), dtype = "float32", always_2d = True)
-        if duration_s is not None:
-            audio = audio[: round(float(duration_s) * sr)]
-    else:
-        sr = sf.info(file = str(path)).samplerate
-        audio, sr = sf.read(
-            file = str(path),
-            start = round(float(offset_s) * sr),
-            frames = round(float(duration_s) * sr),
-            dtype = "float32",
-            always_2d = True,
-        )
-    audio = audio.mean(axis = 1)
-    if sr != TARGET_SR:
-        import torchaudio
-
-        audio = torchaudio.functional.resample(
-            waveform = torch.from_numpy(audio),
-            orig_freq = sr,
-            new_freq = TARGET_SR,
-        ).numpy()
-    return audio
+    return _load_audio_fast(
+        path = path,
+        offset_s = offset_s,
+        duration_s = duration_s,
+        sample_rate = TARGET_SR,
+    )
 
 
 def read_rows(input_path: Path) -> list:
@@ -92,6 +79,7 @@ def read_rows(input_path: Path) -> list:
 
 
 def main() -> None:
+    raise_nofile()
     parser = argparse.ArgumentParser(description = "波斯语 ASR：nemotron-asr-streaming-farsi")
     parser.add_argument("--input", required = True, type = Path)
     parser.add_argument("--output", required = True, type = Path)
@@ -133,7 +121,7 @@ def main() -> None:
             duration_s = row.get("duration_s"),
         )
 
-    with ThreadPoolExecutor(max_workers = 32) as pool:
+    with ThreadPoolExecutor(max_workers = 64) as pool:
         audios = list(pool.map(_read_row, rows))
     total_audio_s = sum(len(a) for a in audios) / TARGET_SR
 

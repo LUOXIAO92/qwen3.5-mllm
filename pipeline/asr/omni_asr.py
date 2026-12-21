@@ -42,9 +42,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
-import soundfile as sf
 import torch
-import torchaudio
+
+from pipeline.asr.audio_io import load_audio as _load_audio_fast, raise_nofile
 
 DEFAULT_MODEL = "facebook/omniASR-LLM-7B"
 SAMPLE_RATE = 16000
@@ -75,23 +75,12 @@ LANG_CODES = {
 
 def load_audio(path: Path, offset_s: float | None = None, duration_s: float | None = None) -> np.ndarray:
     """读取音频，转为 16 kHz 单声道 float32。给出 offset_s 时只读从这里开始、长 duration_s 秒的一段（虚拟切分的片段）。"""
-    if offset_s is None:
-        data, sr = sf.read(file = str(path), dtype = "float32", always_2d = True)
-    else:
-        sr = sf.info(file = str(path)).samplerate
-        data, sr = sf.read(
-            file = str(path),
-            start = round(offset_s * sr),
-            frames = round(duration_s * sr),
-            dtype = "float32",
-            always_2d = True,
-        )
-    data = data.mean(axis = 1)
-    if sr != SAMPLE_RATE:
-        wave = torch.from_numpy(data).unsqueeze(0)
-        wave = torchaudio.functional.resample(waveform = wave, orig_freq = sr, new_freq = SAMPLE_RATE)
-        data = wave.squeeze(0).numpy()
-    return data
+    return _load_audio_fast(
+        path = path,
+        offset_s = offset_s,
+        duration_s = duration_s,
+        sample_rate = SAMPLE_RATE,
+    )
 
 
 def read_jsonl(path: Path) -> list[dict]:
@@ -174,6 +163,7 @@ def duration_batches(order: list, seconds: dict, max_items: int, max_seconds: fl
 
 
 def main() -> None:
+    raise_nofile()
     parser = argparse.ArgumentParser(description = "omniASR-LLM 批量转写")
     parser.add_argument("--input", required = True, help = "含 sample_id、audio_path、lang 的 JSONL")
     parser.add_argument("--output", required = True, help = "识别结果 JSONL")
@@ -219,7 +209,7 @@ def main() -> None:
             duration_s = row.get("duration_s"),
         )
 
-    with ThreadPoolExecutor(max_workers = 32) as pool:
+    with ThreadPoolExecutor(max_workers = 64) as pool:
         futs = {i: pool.submit(_read_idx, i) for i in valid_indices}
         for i, fut in futs.items():
             try:

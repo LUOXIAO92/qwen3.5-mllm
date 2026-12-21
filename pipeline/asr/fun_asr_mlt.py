@@ -53,12 +53,12 @@ from pathlib import Path
 import torch
 from torch.nn.utils.rnn import pad_sequence
 
-from pipeline.asr.audio_io import load_audio as load_sliced_audio
+from pipeline.asr.audio_io import load_audio as load_sliced_audio, raise_nofile
 
 DEFAULT_MODEL = "FunAudioLLM/Fun-ASR-MLT-Nano-2512"
 ASR_MODEL_NAME = "fun-asr-mlt-nano-2512"
 SYSTEM_PROMPT = "You are a helpful assistant."
-LOAD_WORKERS = 32  # 读音频的线程数
+LOAD_WORKERS = 64  # 读音频的线程数
 
 # 项目语言码 -> 提示词中的语言名
 LANG_NAMES = {
@@ -156,6 +156,7 @@ def transcribe_batch(asr, tokenizer, feats: list, prefix: list, suffix: list, ma
 
 
 def main() -> None:
+    raise_nofile()
     parser = argparse.ArgumentParser(description = "Fun-ASR-MLT-Nano-2512 批量转写")
     parser.add_argument("--input", required = True, help = "含 sample_id、audio_path、lang 的 JSONL")
     parser.add_argument("--output", required = True, help = "识别结果 JSONL")
@@ -175,7 +176,7 @@ def main() -> None:
     src = Path(args.funasr_src).resolve()
     sys.path.insert(0, str(src))  # model.py 会 import 同目录的 ctc、tools
     from funasr import AutoModel
-    from funasr.utils.load_utils import extract_fbank, load_audio_text_image_video
+    from funasr.utils.load_utils import extract_fbank
 
     input_path = Path(args.input)
     audio_root = Path(args.audio_root) if args.audio_root else input_path.resolve().parent
@@ -211,40 +212,34 @@ def main() -> None:
     # 读音频（解码、重采样）在线程池中并行。fbank 带 dither：每帧加一点随机噪声，噪声取自 torch 的全局随机数，
     # 所以在主线程按输入顺序逐条计算。模型加载后随机数状态固定（funasr 设种子 0），于是每条的特征与逐条封装
     # 按同样顺序处理时逐位相同，同一输入重复运行结果也相同。
-    def _load_one(index: int, path: Path):
+    def _load_one(index: int, path: Path) -> torch.Tensor:
         row = rows[index]
-        if row.get("offset_s") is not None or row.get("duration_s") is not None:
-            arr = load_sliced_audio(
-                path = path,
-                offset_s = row.get("offset_s"),
-                duration_s = row.get("duration_s"),
-                sample_rate = frontend.fs,
-            )
-            return load_audio_text_image_video(
-                data_or_path_or_list = arr,
-                fs = frontend.fs,
-                audio_fs = frontend.fs,
-            )
-        return load_audio_text_image_video(data_or_path_or_list = str(path), fs = frontend.fs)
+        arr = load_sliced_audio(
+            path = path,
+            offset_s = row.get("offset_s"),
+            duration_s = row.get("duration_s"),
+            sample_rate = frontend.fs,
+        )
+        return torch.from_numpy(arr)
 
+    path_items = list(paths.items())
     with ThreadPoolExecutor(max_workers = LOAD_WORKERS) as pool:
-        loaded = {
-            i: pool.submit(_load_one, index = i, path = path)
-            for i, path in paths.items()
-        }
-        for i in paths:
-            try:
-                data = loaded.pop(i).result()
-                speech, _ = extract_fbank(
-                    data = data,
-                    data_type = "sound",
-                    frontend = frontend,
-                    is_final = True,
-                )
-                feats[i] = speech[0]
-                seconds[i] = data.shape[-1] / frontend.fs
-            except Exception as e:  # 读取失败只标记该条
-                errors[i] = f"load_failed: {e}"
+        for start in range(0, len(path_items), 512):
+            window = path_items[start : start + 512]
+            loaded = {i: pool.submit(_load_one, index = i, path = path) for i, path in window}
+            for i, _ in window:
+                try:
+                    data = loaded.pop(i).result()
+                    speech, _ = extract_fbank(
+                        data = data,
+                        data_type = "sound",
+                        frontend = frontend,
+                        is_final = True,
+                    )
+                    feats[i] = speech[0]
+                    seconds[i] = data.shape[-1] / frontend.fs
+                except Exception as e:  # 读取失败只标记该条
+                    errors[i] = f"load_failed: {e}"
 
     # 按语言分组、组内按时长排序，批内长度接近，补零少；输出仍按输入顺序写出
     hyps: dict[int, str] = {}
