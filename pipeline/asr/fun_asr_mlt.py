@@ -58,7 +58,7 @@ from pipeline.asr.audio_io import load_audio as load_sliced_audio
 DEFAULT_MODEL = "FunAudioLLM/Fun-ASR-MLT-Nano-2512"
 ASR_MODEL_NAME = "fun-asr-mlt-nano-2512"
 SYSTEM_PROMPT = "You are a helpful assistant."
-LOAD_WORKERS = 8  # 读音频的线程数
+LOAD_WORKERS = 32  # 读音频的线程数
 
 # 项目语言码 -> 提示词中的语言名
 LANG_NAMES = {

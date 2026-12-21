@@ -5,6 +5,11 @@
 # 4. 10–30 秒中长片段采用 match_max_cer: 0.05（且严禁原文外数字），兼顾双模型一致性与长片段留存率。
 extends: config_real.yaml
 
+asr_models:
+  nemotron_farsi:
+    batch_size: 64
+    args: ["--dtype", "bfloat16", "--max-batch-seconds", "320"]
+
 langs:
   zh: {sec_per_char: null, asr: qwen3_asr, cross_asr: fun_asr, match_max_cer: 0.05}
   en: {sec_per_char: null, asr: qwen3_asr, cross_asr: parakeet_v3, match_max_cer: 0.05}

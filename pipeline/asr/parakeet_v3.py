@@ -29,6 +29,7 @@ import argparse
 import json
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -95,19 +96,29 @@ def main() -> None:
 
     audios: dict[int, np.ndarray] = {}
     errors: dict[int, str] = {}
+    valid_indices = []
     for i, row in enumerate(rows):
         if row["lang"] not in SUPPORTED_LANGS:
             errors[i] = f"unsupported_lang: {row['lang']}"
-            continue
+        else:
+            valid_indices.append(i)
+
+    def _read_idx(i: int):
+        row = rows[i]
         p = Path(row["audio_path"])
-        try:
-            audios[i] = load_audio(
-                path = p if p.is_absolute() else audio_root / p,
-                offset_s = row.get("offset_s"),
-                duration_s = row.get("duration_s"),
-            )
-        except Exception as e:  # 读取失败只标记该条
-            errors[i] = f"load_failed: {e}"
+        return load_audio(
+            path = p if p.is_absolute() else audio_root / p,
+            offset_s = row.get("offset_s"),
+            duration_s = row.get("duration_s"),
+        )
+
+    with ThreadPoolExecutor(max_workers = 32) as pool:
+        futs = {i: pool.submit(_read_idx, i) for i in valid_indices}
+        for i, fut in futs.items():
+            try:
+                audios[i] = fut.result()
+            except Exception as e:  # 读取失败只标记该条
+                errors[i] = f"load_failed: {e}"
 
     model = nemo_asr.models.ASRModel.from_pretrained(model_name = args.model)
     model = model.to(dtype = torch.bfloat16).to(device = "cuda").eval()

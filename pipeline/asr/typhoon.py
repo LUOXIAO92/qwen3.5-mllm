@@ -25,6 +25,7 @@ import json
 import os
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import soundfile
@@ -115,14 +116,15 @@ def main() -> None:
     ).eval()
 
     torch.cuda.reset_peak_memory_stats()
-    audios = [
-        load_audio(
+    def _read_row(row: dict) -> np.ndarray:
+        return load_audio(
             path = row["audio_path"] if os.path.isabs(row["audio_path"]) else os.path.join(root, row["audio_path"]),
             offset_s = row.get("offset_s"),
             duration_s = row.get("duration_s"),
         )
-        for row in rows
-    ]
+
+    with ThreadPoolExecutor(max_workers = 32) as pool:
+        audios = list(pool.map(_read_row, rows))
     total_seconds = sum(len(a) for a in audios) / SAMPLE_RATE
     order = sorted(range(len(rows)), key = lambda i: len(audios[i]))
     hyps = [""] * len(rows)

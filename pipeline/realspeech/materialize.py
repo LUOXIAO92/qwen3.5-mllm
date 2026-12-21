@@ -146,31 +146,115 @@ def write_group(job: tuple) -> list:
                         break
             for item in wanted.values():
                 yield item, None, KeyError(f"{item['audio']['member']} not in archive")
-    else:
-        if kind == "parquet":
+    elif kind == "parquet":
+        def waves():
             import pyarrow.parquet as pq
 
-            audio_column = pq.read_table(source = path, columns = ["audio"]).column(0).to_pylist()
-            load = lambda item: decode(source = audio_column[item["audio"]["row"]]["bytes"])
-        elif kind == "segment":
+            wanted = defaultdict(list)
+            for item in pending:
+                wanted[int(item["audio"]["row"])].append(item)
+            pf = pq.ParquetFile(source = path)
+            offset = 0
+            for batch in pf.iter_batches(batch_size = 256, columns = ["audio"]):
+                cells = batch.column(0).to_pylist()
+                for local_idx, cell in enumerate(cells):
+                    targets = wanted.pop(offset + local_idx, None)
+                    if targets is None:
+                        continue
+                    for item in targets:
+                        try:
+                            yield item, decode(source = cell["bytes"]), None
+                        except Exception as error:
+                            yield item, None, error
+                offset += len(cells)
+                if not wanted:
+                    break
+            for rest in wanted.values():
+                for item in rest:
+                    yield item, None, IndexError(f"row {item['audio']['row']} out of range in {path}")
+    elif kind == "joined" and path:
+        def waves():
+            import pyarrow.parquet as pq
+
+            # 流式按行批次读取大 parquet（如 3.2 GB 的 VoxPopuli 分片），只缓存尚未凑齐的待拼接子片段
+            row_to_items = defaultdict(list)
+            remaining = {}
+            for idx, item in enumerate(pending):
+                p_rows = [int(sub["row"]) for sub in item["audio"]["items"] if sub["kind"] == "parquet"]
+                remaining[idx] = set(p_rows)
+                for r in set(p_rows):
+                    row_to_items[r].append(idx)
+
+            ready_no_parquet = [idx for idx, rem in remaining.items() if not rem]
+            raw_cache: dict[int, bytes] = {}
+            raw_refcount: dict[int, int] = {r: len(idxs) for r, idxs in row_to_items.items()}
+
+            def assemble(idx: int):
+                item = pending[idx]
+                pause = np.zeros(
+                    shape = int(round(float(item["audio"].get("pause_s", 0.18)) * SAMPLING_RATE)),
+                    dtype = np.float32,
+                )
+                parts = []
+                for sub_i, sub in enumerate(item["audio"]["items"]):
+                    if sub["kind"] == "parquet":
+                        r = int(sub["row"])
+                        wave = decode(source = raw_cache[r])
+                    else:
+                        wave = decode(source = sub["path"])
+                    if sub_i > 0 and len(pause) > 0:
+                        parts.append(pause)
+                    parts.append(wave.astype(dtype = np.float32, copy = False))
+                for r in {int(sub["row"]) for sub in item["audio"]["items"] if sub["kind"] == "parquet"}:
+                    raw_refcount[r] -= 1
+                    if raw_refcount[r] <= 0:
+                        raw_cache.pop(r, None)
+                return np.concatenate(parts)
+
+            for idx in ready_no_parquet:
+                remaining.pop(idx, None)
+                try:
+                    yield pending[idx], assemble(idx = idx), None
+                except Exception as error:
+                    yield pending[idx], None, error
+
+            if remaining:
+                pf = pq.ParquetFile(source = path)
+                offset = 0
+                for batch in pf.iter_batches(batch_size = 256, columns = ["audio"]):
+                    cells = batch.column(0).to_pylist()
+                    for local_idx, cell in enumerate(cells):
+                        global_row = offset + local_idx
+                        waiting = row_to_items.get(global_row)
+                        if not waiting:
+                            continue
+                        raw_cache[global_row] = cell["bytes"]
+                        for idx in waiting:
+                            if idx not in remaining:
+                                continue
+                            remaining[idx].discard(global_row)
+                            if not remaining[idx]:
+                                remaining.pop(idx)
+                                try:
+                                    yield pending[idx], assemble(idx = idx), None
+                                except Exception as error:
+                                    yield pending[idx], None, error
+                    offset += len(cells)
+                    if not remaining:
+                        break
+                for idx in list(remaining.keys()):
+                    yield pending[idx], None, IndexError(f"joined rows missing in {path}")
+    else:
+        if kind == "segment":
             # 同一段长录音只解码一次，再按起止时间截取
             full = decode(source = path)
             load = lambda item: full[int(item["audio"]["start"] * SAMPLING_RATE):int(item["audio"]["end"] * SAMPLING_RATE)]
         elif kind == "joined":
-            parquet_audio = None
-            if path:
-                import pyarrow.parquet as pq
-
-                parquet_audio = pq.read_table(source = path, columns = ["audio"]).column(0).to_pylist()
-
             def load(item):
                 pause = np.zeros(shape = int(round(float(item["audio"].get("pause_s", 0.18)) * SAMPLING_RATE)), dtype = np.float32)
                 parts = []
                 for idx, sub in enumerate(item["audio"]["items"]):
-                    if sub["kind"] == "parquet":
-                        wave = decode(source = parquet_audio[sub["row"]]["bytes"])
-                    else:
-                        wave = decode(source = sub["path"])
+                    wave = decode(source = sub["path"])
                     if idx > 0 and len(pause) > 0:
                         parts.append(pause)
                     parts.append(wave.astype(dtype = np.float32, copy = False))

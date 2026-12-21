@@ -57,13 +57,26 @@ def fill_durations(items: list[dict]) -> None:
         import pyarrow.parquet as pq
 
         for parquet_path, group in by_parquet.items():
-            col = pq.read_table(source = parquet_path, columns = ["audio"]).column(0).to_pylist()
+            wanted = defaultdict(list)
             for item in group:
-                raw = col[item["audio"]["row"]]["bytes"]
-                try:
-                    item["duration_s"] = round(sf.info(file = io.BytesIO(initial_bytes = raw)).duration, 3)
-                except Exception:
-                    item["duration_s"] = None
+                wanted[int(item["audio"]["row"])].append(item)
+            pf = pq.ParquetFile(source = parquet_path)
+            offset = 0
+            for batch in pf.iter_batches(batch_size = 256, columns = ["audio"]):
+                cells = batch.column(0).to_pylist()
+                for local_idx, cell in enumerate(cells):
+                    targets = wanted.pop(offset + local_idx, None)
+                    if targets is None:
+                        continue
+                    try:
+                        dur = round(sf.info(file = io.BytesIO(initial_bytes = cell["bytes"])).duration, 3)
+                    except Exception:
+                        dur = None
+                    for item in targets:
+                        item["duration_s"] = dur
+                offset += len(cells)
+                if not wanted:
+                    break
 
 
 def group_key_of(item: dict) -> tuple:

@@ -36,11 +36,14 @@ import argparse
 import json
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
 import soundfile as sf
 import torch
+
+from pipeline.asr.audio_io import duration_batches
 
 DEFAULT_MODEL = "mehdi-hf/nemotron-asr-streaming-farsi"
 TARGET_SR = 16000
@@ -96,6 +99,12 @@ def main() -> None:
     parser.add_argument("--model", default = DEFAULT_MODEL, help = "模型 ID 或本地目录")
     parser.add_argument("--audio-root", type = Path, default = None)
     parser.add_argument("--dtype", choices = ["float32", "bfloat16"], default = "float32")
+    parser.add_argument(
+        "--max-batch-seconds",
+        type = float,
+        default = 0.0,
+        help = "大于 0 时按补零后的总时长组批，--batch-size 为每批条数上限",
+    )
     args = parser.parse_args()
 
     from transformers import AutoModelForRNNT, AutoProcessor
@@ -116,26 +125,31 @@ def main() -> None:
     ).eval()
     processor.set_num_lookahead_tokens(LOOKAHEAD_TOKENS)
 
-    audios = []
-    for row in rows:
+    def _read_row(row: dict) -> np.ndarray:
         path = Path(row["audio_path"])
-        audios.append(
-            load_audio(
-                path = path if path.is_absolute() else audio_root / path,
-                offset_s = row.get("offset_s"),
-                duration_s = row.get("duration_s"),
-            )
+        return load_audio(
+            path = path if path.is_absolute() else audio_root / path,
+            offset_s = row.get("offset_s"),
+            duration_s = row.get("duration_s"),
         )
+
+    with ThreadPoolExecutor(max_workers = 32) as pool:
+        audios = list(pool.map(_read_row, rows))
     total_audio_s = sum(len(a) for a in audios) / TARGET_SR
 
     # 按时长排序后分批，减少补零；结果按原顺序写回
     order = sorted(range(len(rows)), key = lambda i: len(audios[i]))
+    seconds = [len(a) / TARGET_SR for a in audios]
     hypotheses = [""] * len(rows)
     torch.cuda.reset_peak_memory_stats()
     torch.cuda.synchronize()
     start = time.time()
-    for b in range(0, len(order), args.batch_size):
-        idx = order[b : b + args.batch_size]
+    for idx in duration_batches(
+        order = order,
+        seconds = seconds,
+        max_items = args.batch_size,
+        max_seconds = args.max_batch_seconds,
+    ):
         inputs = processor(
             [audios[i] for i in idx],
             sampling_rate = TARGET_SR,
