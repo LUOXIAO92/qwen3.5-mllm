@@ -61,8 +61,9 @@ def fill_durations(items: list[dict]) -> None:
             for item in group:
                 wanted[int(item["audio"]["row"])].append(item)
             pf = pq.ParquetFile(source = parquet_path)
+            audio_col = group[0]["audio"].get("column", "audio")
             offset = 0
-            for batch in pf.iter_batches(batch_size = 256, columns = ["audio"]):
+            for batch in pf.iter_batches(batch_size = 256, columns = [audio_col]):
                 cells = batch.column(0).to_pylist()
                 for local_idx, cell in enumerate(cells):
                     targets = wanted.pop(offset + local_idx, None)

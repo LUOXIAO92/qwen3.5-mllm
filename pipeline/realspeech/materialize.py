@@ -154,8 +154,9 @@ def write_group(job: tuple) -> list:
             for item in pending:
                 wanted[int(item["audio"]["row"])].append(item)
             pf = pq.ParquetFile(source = path)
+            audio_col = pending[0]["audio"].get("column", "audio")
             offset = 0
-            for batch in pf.iter_batches(batch_size = 256, columns = ["audio"]):
+            for batch in pf.iter_batches(batch_size = 256, columns = [audio_col]):
                 cells = batch.column(0).to_pylist()
                 for local_idx, cell in enumerate(cells):
                     targets = wanted.pop(offset + local_idx, None)
@@ -220,8 +221,17 @@ def write_group(job: tuple) -> list:
 
             if remaining:
                 pf = pq.ParquetFile(source = path)
+                audio_col = next(
+                    (
+                        sub.get("column", "audio")
+                        for item in pending
+                        for sub in item["audio"]["items"]
+                        if sub["kind"] == "parquet"
+                    ),
+                    "audio",
+                )
                 offset = 0
-                for batch in pf.iter_batches(batch_size = 256, columns = ["audio"]):
+                for batch in pf.iter_batches(batch_size = 256, columns = [audio_col]):
                     cells = batch.column(0).to_pylist()
                     for local_idx, cell in enumerate(cells):
                         global_row = offset + local_idx

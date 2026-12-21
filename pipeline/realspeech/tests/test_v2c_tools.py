@@ -155,7 +155,7 @@ class TestV2cTools(unittest.TestCase):
         expected = {
             "vimd", "viet_bud500", "vietmed", "vivos", "neyshekar", "manatts_fa",
             "sada22", "voxpopuli", "zeroth_korean", "porjai_th", "fsc_fil",
-            "tsc_tr", "yodas2", "jsut", "aishell3", "magicdata_ramc",
+            "tsc_tr", "yodas2", "jsut", "aishell3", "magicdata_ramc", "malaya_stt",
         }
         self.assertTrue(expected.issubset(set(SOURCES)))
 

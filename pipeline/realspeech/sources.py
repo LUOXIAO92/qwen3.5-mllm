@@ -952,6 +952,54 @@ def magicdata_ramc(paths: list, lang: str):
                 }
 
 
+_MS_INDONESIAN_LEX = re.compile(
+    pattern = (
+        r"\b(karena|tidak\s+bisa|enggak|nggak|banget|gimana|kayak|udah|sama\s+sekali|"
+        r"pemerintah\s+indonesia|jakarta|rupiah|bapak\s+presiden|ibu\s+kota\s+nusantara|"
+        r"kementerian\s+keuangan\s+republik|kabupaten|provinsi|kelurahan|kecamatan|"
+        r"rumah\s+sakit|sepeda\s+motor|kantor\s+polisi)\b"
+    ),
+    flags = re.IGNORECASE,
+)
+
+
+def malaya_stt(paths: list, lang: str):
+    """mesolitica/malaya-speech-malay-stt 的 data/train-*.parquet：马来西亚本土马来语语音（音频列 filename，文本列 Y）。"""
+    import pyarrow.parquet as pq
+
+    for path in map(Path, paths):
+        resolved = str(path.resolve())
+        pf = pq.ParquetFile(source = path)
+        offset = 0
+        for batch in pf.iter_batches(batch_size = 4096, columns = ["Y"]):
+            texts = batch.column(0).to_pylist()
+            for local_idx, raw_text in enumerate(texts):
+                row_index = offset + local_idx
+                text = (raw_text or "").strip()
+                if len(text) < 36 or len(text.split()) < 6:
+                    continue
+                if _MS_INDONESIAN_LEX.search(string = text):
+                    continue
+                yield {
+                    "uid": f"{path.stem[:18]}-{row_index:06d}",
+                    "lang": lang,
+                    "transcript": text,
+                    "source": "Malaya-Speech-Malay-STT",
+                    "source_license": "MIT (Malaya-Speech)",
+                    "source_ref": f"{path.name}:{row_index}",
+                    "speaker": "",
+                    "duration_s": None,
+                    "audio": {
+                        "kind": "parquet",
+                        "path": resolved,
+                        "row": row_index,
+                        "column": "filename",
+                    },
+                    "extra": {},
+                }
+            offset += len(texts)
+
+
 SOURCES = {
     "emilia": emilia_tar,
     "makesense_emilia": makesense_emilia,
@@ -981,4 +1029,5 @@ SOURCES = {
     "jsut": jsut,
     "aishell3": aishell3,
     "magicdata_ramc": magicdata_ramc,
+    "malaya_stt": malaya_stt,
 }
