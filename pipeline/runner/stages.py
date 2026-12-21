@@ -558,12 +558,13 @@ def _asr_chunk(
         if job_dir.exists():
             shutil.rmtree(job_dir)
         job_dir.mkdir(parents = True)
+        out_resolved = layout.out.resolve()
         write_jsonl_atomic(
             path = job_dir / "audio.jsonl",
             rows = [
                 {
                     "sample_id": task["sample_id"],
-                    "audio_path": str((layout.out / record["audio_path"]).resolve()),
+                    "audio_path": os.path.normpath(str(out_resolved / record["audio_path"])),
                     "lang": task["lang"],
                     # 虚拟切分的片段：整段文件中的起点和片段时长，ASR 读取时截取
                     **({"offset_s": record["offset_s"], "duration_s": record["duration_s"]} if record.get("offset_s") is not None else {}),
