@@ -15,6 +15,7 @@ import json
 import random
 import tarfile
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -33,6 +34,26 @@ def _write_jsonl(path: Path, rows: list[dict]) -> None:
         for row in rows:
             handle.write(json.dumps(obj = row, ensure_ascii = False) + "\n")
     tmp.replace(path)
+
+
+def _encode_flac_bytes(wave: np.ndarray) -> bytes:
+    buf = io.BytesIO()
+    sf.write(file = buf, data = wave, samplerate = SAMPLING_RATE, format = "FLAC")
+    return buf.getvalue()
+
+
+def _parallel_write_files(items: list[tuple[Path, bytes]]) -> None:
+    """并发写入一批小文件，缓解 WSL /mnt/f（NTFS 9P）单线程建文件的元数据延迟。"""
+    if not items:
+        return
+
+    def _one(pair: tuple[Path, bytes]) -> None:
+        dst, data = pair
+        if not dst.exists():
+            dst.write_bytes(data = data)
+
+    with ThreadPoolExecutor(max_workers = 16) as pool:
+        list(pool.map(_one, items))
 
 
 def extract_anchors(
@@ -98,15 +119,20 @@ def extract_anchors(
                     with_loc.append((loc, row))
             with_loc.sort(key = lambda pair: (pair[0][0], pair[0][1]))
             out_rows = []
+            batch_writes = []
             for loc, row in with_loc:
                 fname = Path(row["audio_path"]).name
                 dst = audio_dir / fname
                 if not dst.exists():
-                    data = reader.read(location = loc)
-                    dst.write_bytes(data = data)
+                    batch_writes.append((dst, reader.read(location = loc)))
+                    if len(batch_writes) >= 512:
+                        _parallel_write_files(items = batch_writes)
+                        batch_writes = []
                 new_row = dict(row)
                 new_row["audio_path"] = f"audio/{fname}"
                 out_rows.append(new_row)
+            if batch_writes:
+                _parallel_write_files(items = batch_writes)
             if lang != "pt":
                 _write_jsonl(path = lang_dir / "manifest.jsonl", rows = out_rows)
                 hrs = sum(float(r["duration_s"]) for r in out_rows) / 3600
@@ -186,6 +212,14 @@ def extract_human_surplus(
     acc_s = 0.0
     limit_s = max_hours * 3600.0 if max_hours > 0 else None
     joined_count = 0
+    write_queue: list[tuple[Path, bytes]] = []
+
+    def queue_flac(dst: Path, wave: np.ndarray) -> None:
+        if not dst.exists():
+            write_queue.append((dst, _encode_flac_bytes(wave = wave)))
+            if len(write_queue) >= 512:
+                _parallel_write_files(items = write_queue)
+                write_queue.clear()
 
     def flush_speaker(spk: str) -> None:
         nonlocal acc_s, joined_count
@@ -196,9 +230,7 @@ def extract_human_surplus(
         if len(items) == 1:
             row, wave = items[0]
             fname = Path(row["audio_path"]).name
-            dst = audio_dir / fname
-            if not dst.exists():
-                sf.write(file = str(dst), data = wave, samplerate = SAMPLING_RATE, format = "FLAC")
+            queue_flac(dst = audio_dir / fname, wave = wave)
             new_row = dict(row)
             new_row["audio_path"] = f"audio/{fname}"
             new_row["duration_s"] = round(len(wave) / SAMPLING_RATE, 3)
@@ -215,9 +247,7 @@ def extract_human_surplus(
         merged_wave = np.concatenate(parts)
         new_id = f"{first_row['sample_id']}_j{len(items):02d}"
         fname = f"{new_id}.flac"
-        dst = audio_dir / fname
-        if not dst.exists():
-            sf.write(file = str(dst), data = merged_wave, samplerate = SAMPLING_RATE, format = "FLAC")
+        queue_flac(dst = audio_dir / fname, wave = merged_wave)
         joined_text = join_transcripts(texts = [r["original"] for r, _ in items], lang = lang)
         joined_script = join_transcripts(texts = [r.get("script") or r["original"] for r, _ in items], lang = lang)
         dur = round(len(merged_wave) / SAMPLING_RATE, 3)
@@ -258,9 +288,7 @@ def extract_human_surplus(
             spk = str(row.get("voice_id") or "")
             if not spk or dur >= join_min_s:
                 out_fname = fname
-                dst = audio_dir / out_fname
-                if not dst.exists():
-                    sf.write(file = str(dst), data = wave, samplerate = SAMPLING_RATE, format = "FLAC")
+                queue_flac(dst = audio_dir / out_fname, wave = wave)
                 new_row = dict(row)
                 new_row["audio_path"] = f"audio/{out_fname}"
                 new_row["duration_s"] = round(dur, 3)
@@ -283,6 +311,9 @@ def extract_human_surplus(
         if limit_s is not None and acc_s >= limit_s:
             break
         flush_speaker(spk = spk)
+    if write_queue:
+        _parallel_write_files(items = write_queue)
+        write_queue.clear()
 
     _write_jsonl(path = out_dir / "manifest.jsonl", rows = out_rows)
     return {
@@ -314,6 +345,7 @@ def stage_worldspeech_dual(
     wanted_ids = set()
     acc_s = 0.0
     limit_s = max_hours * 3600.0
+    batch_writes = []
     with tarfile.open(name = surplus_tar, mode = "r") as tar:
         for member in tar:
             if not member.isfile() or not member.name.endswith(".flac"):
@@ -324,13 +356,18 @@ def stage_worldspeech_dual(
                 continue
             dst = audio_dir / fname
             if not dst.exists():
-                dst.write_bytes(data = tar.extractfile(member = member).read())
+                batch_writes.append((dst, tar.extractfile(member = member).read()))
+                if len(batch_writes) >= 512:
+                    _parallel_write_files(items = batch_writes)
+                    batch_writes = []
             extracted_files.add(fname)
             for srow in srows:
                 wanted_ids.add(srow["sample_id"])
                 acc_s += float(srow.get("duration_s") or 0.0)
             if acc_s >= limit_s:
                 break
+    if batch_writes:
+        _parallel_write_files(items = batch_writes)
 
     prim_hyps = {}
     with open(file = batch_dir / "asr_primary.jsonl", mode = "r", encoding = "utf-8") as handle:
@@ -406,6 +443,7 @@ def stage_refilter_subtitles(
     shard_index: Path,
     shard_dir: Path,
     out_dir: Path,
+    max_wmer: float = 100.0,
 ) -> dict:
     """从 v2b 分片流式解出 ReazonSpeech 或 MGB-2 全量音频并去掉 human_verified，供 CER <= 10% 重筛。"""
     audio_dir = out_dir / "audio"
@@ -422,6 +460,8 @@ def stage_refilter_subtitles(
             for line in handle:
                 if line.strip():
                     t = json.loads(s = line)
+                    if t.get("mgb2_wmer") is not None and float(t["mgb2_wmer"]) > max_wmer:
+                        continue
                     t.pop("human_verified", None)
                     t["target_from"] = "transcript"
                     tasks_by_id[t["sample_id"]] = t
@@ -446,14 +486,20 @@ def stage_refilter_subtitles(
     to_extract.sort(key = lambda item: (item[0][0], item[0][1]))
     reader = ShardReader(shards = header["shards"], dirs = [shard_dir])
     extracted = 0
+    batch_writes = []
     try:
         for done, (loc, fname, _) in enumerate(to_extract, start = 1):
             dst = audio_dir / fname
             if not dst.exists():
-                dst.write_bytes(data = reader.read(location = loc))
+                batch_writes.append((dst, reader.read(location = loc)))
+                if len(batch_writes) >= 512:
+                    _parallel_write_files(items = batch_writes)
+                    batch_writes = []
             extracted += 1
             if done % 25000 == 0:
                 print(f"[refilter-extract] {out_dir.name}: {done}/{len(to_extract)}", flush = True)
+        if batch_writes:
+            _parallel_write_files(items = batch_writes)
     finally:
         reader.close()
 
@@ -516,6 +562,7 @@ def main() -> None:
     p_ref.add_argument("--shard-index", required = True, type = Path)
     p_ref.add_argument("--shard-dir", required = True, type = Path)
     p_ref.add_argument("--out-dir", required = True, type = Path)
+    p_ref.add_argument("--max-wmer", type = float, default = 100.0)
 
     args = parser.parse_args()
     if args.cmd == "anchors":
@@ -551,6 +598,7 @@ def main() -> None:
             shard_index = args.shard_index,
             shard_dir = args.shard_dir,
             out_dir = args.out_dir,
+            max_wmer = args.max_wmer,
         )
     print(json.dumps(obj = res, ensure_ascii = False, indent = 2))
 

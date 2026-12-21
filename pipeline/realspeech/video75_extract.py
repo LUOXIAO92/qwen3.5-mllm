@@ -12,6 +12,7 @@
 """
 
 import argparse
+import io
 import json
 import re
 from collections import Counter, defaultdict
@@ -129,7 +130,9 @@ def _extract_one(job: tuple) -> tuple:
             if rms_db(wave = wave) < MIN_RMS_DB:
                 return sample_base, [], None
             tmp = whole.with_suffix(".tmp.flac")
-            sf.write(file = str(tmp), data = wave, samplerate = SAMPLING_RATE, format = "FLAC")
+            buf = io.BytesIO()
+            sf.write(file = buf, data = wave, samplerate = SAMPLING_RATE, format = "FLAC")
+            tmp.write_bytes(data = buf.getvalue())
             tmp.replace(whole)
             return sample_base, [(sample_base, round(total_s, 3))], None
 
@@ -143,7 +146,9 @@ def _extract_one(job: tuple) -> tuple:
             name = f"{sample_base}-s{index:03d}" if len(spans) > 1 else sample_base
             target = audio_dir / f"{name}.flac"
             tmp = target.with_suffix(".tmp.flac")
-            sf.write(file = str(tmp), data = seg, samplerate = SAMPLING_RATE, format = "FLAC")
+            buf = io.BytesIO()
+            sf.write(file = buf, data = seg, samplerate = SAMPLING_RATE, format = "FLAC")
+            tmp.write_bytes(data = buf.getvalue())
             tmp.replace(target)
             pieces.append((name, round(seg_s, 3)))
         return sample_base, pieces, None

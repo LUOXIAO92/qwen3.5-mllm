@@ -25,6 +25,7 @@
 """
 
 import argparse
+import io
 import json
 import tarfile
 from collections import defaultdict
@@ -195,7 +196,9 @@ def write_group(job: tuple) -> list:
                 name = f"{item['sample_id']}-p{index:02d}" if max_seconds else item["sample_id"]
                 target = audio_dir / f"{name}.flac"
                 tmp = target.with_suffix(".tmp.flac")
-                sf.write(file = str(tmp), data = wave[begin:end], samplerate = SAMPLING_RATE, format = "FLAC")
+                buf = io.BytesIO()
+                sf.write(file = buf, data = wave[begin:end], samplerate = SAMPLING_RATE, format = "FLAC")
+                tmp.write_bytes(data = buf.getvalue())
                 tmp.replace(target)
                 pieces.append((name, round((end - begin) / SAMPLING_RATE, 3)))
             results.append((item["sample_id"], pieces, None))
