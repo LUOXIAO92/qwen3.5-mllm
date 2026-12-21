@@ -484,6 +484,474 @@ def librispeech(paths: list, lang: str):
             }
 
 
+def vimd(paths: list, lang: str):
+    """nguyendv02/ViMD_Dataset 的 data/train-*.parquet：越南 63 省地方口音人工转写语音。"""
+    import pyarrow.parquet as pq
+
+    columns = ["filename", "text", "speakerID", "province_name", "region"]
+    for path in map(Path, paths):
+        table = pq.read_table(source = path, columns = columns)
+        for row_index, row in enumerate(table.to_pylist()):
+            uid = row.get("filename") or f"{path.stem}-{row_index:05d}"
+            yield {
+                "uid": f"{path.stem}-{Path(str(uid)).stem}-{row_index:05d}",
+                "lang": lang,
+                "transcript": row.get("text") or "",
+                "source": "ViMD",
+                "source_license": "CC-BY-NC-SA-4.0",
+                "source_ref": f"{path.name}:{row_index}",
+                "speaker": str(row.get("speakerID") or ""),
+                "duration_s": None,
+                "audio": {"kind": "parquet", "path": str(path.resolve()), "row": row_index},
+                "extra": {"province": row.get("province_name"), "region": row.get("region")},
+            }
+
+
+def viet_bud500(paths: list, lang: str):
+    """linhtran92/viet_bud500 的 data/train-*.parquet：越南语北中南口音人工转写语音（Apache-2.0）。"""
+    import pyarrow.parquet as pq
+
+    for path in map(Path, paths):
+        table = pq.read_table(source = path, columns = ["transcription"])
+        for row_index, row in enumerate(table.to_pylist()):
+            yield {
+                "uid": f"{path.stem}-{row_index:05d}",
+                "lang": lang,
+                "transcript": row.get("transcription") or "",
+                "source": "Viet_Bud500",
+                "source_license": "Apache-2.0",
+                "source_ref": f"{path.name}:{row_index}",
+                "speaker": "",
+                "duration_s": None,
+                "audio": {"kind": "parquet", "path": str(path.resolve()), "row": row_index},
+                "extra": {},
+            }
+
+
+def vietmed(paths: list, lang: str):
+    """leduckhai/VietMed 的 data/train-*.parquet：越南语医疗口语人工转写数据。"""
+    import pyarrow.parquet as pq
+
+    columns = ["text", "duration", "utterance_id", "speaker_name", "accent"]
+    for path in map(Path, paths):
+        table = pq.read_table(source = path, columns = columns)
+        for row_index, row in enumerate(table.to_pylist()):
+            dur = float(row["duration"]) if row.get("duration") is not None else None
+            uid = row.get("utterance_id") or f"{path.stem}-{row_index:05d}"
+            yield {
+                "uid": str(uid),
+                "lang": lang,
+                "transcript": row.get("text") or "",
+                "source": "VietMed",
+                "source_license": "CC-BY-NC-4.0",
+                "source_ref": f"{path.name}:{row_index}",
+                "speaker": str(row.get("speaker_name") or ""),
+                "duration_s": dur,
+                "audio": {"kind": "parquet", "path": str(path.resolve()), "row": row_index},
+                "extra": {"accent": row.get("accent")},
+            }
+
+
+def vivos(paths: list, lang: str):
+    """AILAB-VNUHCM/vivos 的 vivos.tar.gz（内含 vivos/train/prompts.txt 与 vivos/train/waves/<说话人>/<编号>.wav）。"""
+    for path in map(Path, paths):
+        prompts = {}
+        wav_members = {}
+        with tarfile.open(name = path, mode = "r:gz") as tar:
+            for member in tar:
+                if not member.isfile():
+                    continue
+                if member.name.endswith("train/prompts.txt"):
+                    content = tar.extractfile(member = member).read().decode(encoding = "utf-8")
+                    for line in content.splitlines():
+                        utt_id, _, text = line.strip().partition(" ")
+                        if utt_id and text:
+                            prompts[utt_id] = text
+                elif "/train/waves/" in member.name and member.name.endswith(".wav"):
+                    wav_members[Path(member.name).stem] = member.name
+        for utt_id in sorted(set(prompts) & set(wav_members)):
+            spk = utt_id.split("_", 1)[0]
+            yield {
+                "uid": utt_id,
+                "lang": lang,
+                "transcript": prompts[utt_id],
+                "source": "VIVOS",
+                "source_license": "CC-BY-NC-SA-4.0",
+                "source_ref": f"{path.name}:{wav_members[utt_id]}",
+                "speaker": spk,
+                "duration_s": None,
+                "audio": {"kind": "tar", "path": str(path.resolve()), "member": wav_members[utt_id]},
+                "extra": {},
+            }
+
+
+def neyshekar(paths: list, lang: str):
+    """shekar-ai/Neyshekar 的 data/train-*.parquet：CC0 波斯语众包人工朗读数据集。"""
+    import pyarrow.parquet as pq
+
+    columns = ["id", "text", "duration", "speaker_id"]
+    for path in map(Path, paths):
+        table = pq.read_table(source = path, columns = columns)
+        for row_index, row in enumerate(table.to_pylist()):
+            dur = float(row["duration"]) if row.get("duration") is not None else None
+            yield {
+                "uid": str(row.get("id") or f"{path.stem}-{row_index:05d}"),
+                "lang": lang,
+                "transcript": row.get("text") or "",
+                "source": "Neyshekar",
+                "source_license": "CC0-1.0",
+                "source_ref": f"{path.name}:{row_index}",
+                "speaker": str(row.get("speaker_id") or ""),
+                "duration_s": dur,
+                "audio": {"kind": "parquet", "path": str(path.resolve()), "row": row_index},
+                "extra": {},
+            }
+
+
+def manatts_fa(paths: list, lang: str):
+    """mmahdi-sz/mana-tts-v2-persian 的 audio/audio_part_*.tar，转写取上级目录 train_manatts_v2.jsonl（保留 ZWNJ）。"""
+    paths = [Path(path) for path in paths]
+    jsonl_path = paths[0].parent.parent / "train_manatts_v2.jsonl"
+    meta_by_name = {}
+    with open(file = jsonl_path, mode = "r", encoding = "utf-8") as handle:
+        for line in handle:
+            if line.strip():
+                row = json.loads(s = line)
+                meta_by_name[Path(row["audio_filepath"]).name] = row
+    for path in paths:
+        with tarfile.open(name = path, mode = "r") as tar:
+            members = [m.name for m in tar if m.isfile() and m.name.endswith((".flac", ".wav"))]
+        for member in sorted(members):
+            meta = meta_by_name.get(Path(member).name)
+            if meta is None:
+                continue
+            yield {
+                "uid": str(meta.get("id") or Path(member).stem),
+                "lang": lang,
+                "transcript": meta.get("text") or "",
+                "source": "Mana-TTS v2 Persian",
+                "source_license": "public domain / open radio",
+                "source_ref": f"{path.name}:{member}",
+                "speaker": Path(member).stem.split("-", 1)[0],
+                "duration_s": float(meta["duration"]) if meta.get("duration") is not None else None,
+                "audio": {"kind": "tar", "path": str(path.resolve()), "member": member},
+                "extra": {},
+            }
+
+
+def sada22(paths: list, lang: str):
+    """MohamedRashad/SADA22 的 data/train-*.parquet：阿拉伯语多方言与标准语人工转写数据集。"""
+    import pyarrow.parquet as pq
+
+    columns = ["text", "cleaned_text", "speaker_dialect"]
+    for path in map(Path, paths):
+        table = pq.read_table(source = path, columns = columns)
+        for row_index, row in enumerate(table.to_pylist()):
+            text = row.get("text") or row.get("cleaned_text") or ""
+            yield {
+                "uid": f"{path.stem}-{row_index:05d}",
+                "lang": lang,
+                "transcript": text,
+                "source": "SADA22",
+                "source_license": "SADA22 research license",
+                "source_ref": f"{path.name}:{row_index}",
+                "speaker": "",
+                "duration_s": None,
+                "audio": {"kind": "parquet", "path": str(path.resolve()), "row": row_index},
+                "extra": {"dialect": row.get("speaker_dialect")},
+            }
+
+
+def voxpopuli(paths: list, lang: str):
+    """facebook/voxpopuli 的 <语言>/train-*.parquet：欧洲议会人工速记演讲（CC0），保留 raw_text 标点与大小写。"""
+    import pyarrow.parquet as pq
+
+    columns = ["audio_id", "raw_text", "normalized_text", "speaker_id", "is_gold_transcript"]
+    for path in map(Path, paths):
+        table = pq.read_table(source = path, columns = columns)
+        for row_index, row in enumerate(table.to_pylist()):
+            text = (row.get("raw_text") or "").strip() or (row.get("normalized_text") or "").strip()
+            spk = str(row.get("speaker_id") or "")
+            audio_id = str(row.get("audio_id") or f"{path.stem}-{row_index:05d}")
+            session = audio_id.rsplit("-", 1)[0] if "-" in audio_id else spk
+            yield {
+                "uid": f"{path.stem}-{audio_id}-{row_index:05d}",
+                "lang": lang,
+                "transcript": text,
+                "source": "VoxPopuli",
+                "source_license": "CC0-1.0",
+                "source_ref": f"{path.name}:{row_index}",
+                "speaker": spk,
+                "duration_s": None,
+                "audio": {"kind": "parquet", "path": str(path.resolve()), "row": row_index},
+                "extra": {
+                    "is_gold_transcript": row.get("is_gold_transcript"),
+                    "join_group": f"{session}:{spk}" if spk else "",
+                },
+            }
+
+
+def zeroth_korean(paths: list, lang: str):
+    """kresnik/zeroth_korean 的 data/train-*.parquet：韩语新闻朗读数据集（CC-BY-4.0）。"""
+    import pyarrow.parquet as pq
+
+    columns = ["id", "speaker_id", "chapter_id", "text"]
+    for path in map(Path, paths):
+        table = pq.read_table(source = path, columns = columns)
+        for row_index, row in enumerate(table.to_pylist()):
+            spk = str(row.get("speaker_id") or "")
+            chap = str(row.get("chapter_id") or "")
+            yield {
+                "uid": str(row.get("id") or f"{path.stem}-{row_index:05d}"),
+                "lang": lang,
+                "transcript": row.get("text") or "",
+                "source": "Zeroth-Korean",
+                "source_license": "CC-BY-4.0",
+                "source_ref": f"{path.name}:{row_index}",
+                "speaker": spk,
+                "duration_s": None,
+                "audio": {"kind": "parquet", "path": str(path.resolve()), "row": row_index},
+                "extra": {"join_group": f"{spk}:{chap}" if spk else ""},
+            }
+
+
+def porjai_th(paths: list, lang: str):
+    """CMKL/Porjai-Thai-voice-dataset-central 的 data/train-*.parquet：泰语中部标准口音人工转写语音（CC-BY-SA-4.0）。"""
+    import pyarrow.parquet as pq
+
+    columns = ["sentence"]
+    for path in map(Path, paths):
+        table = pq.read_table(source = path, columns = columns)
+        for row_index, row in enumerate(table.to_pylist()):
+            yield {
+                "uid": f"{path.stem}-{row_index:06d}",
+                "lang": lang,
+                "transcript": row.get("sentence") or "",
+                "source": "Porjai-Thai-Central",
+                "source_license": "CC-BY-SA-4.0",
+                "source_ref": f"{path.name}:{row_index}",
+                "speaker": "",
+                "duration_s": None,
+                "audio": {"kind": "parquet", "path": str(path.resolve()), "row": row_index},
+                "extra": {},
+            }
+
+
+def fsc_fil(paths: list, lang: str):
+    """sapinsapin/filipinospeechcorpus 的 data/train-*.parquet：仅选取词数 >= 4、时长 >= 2.5 秒的菲律宾语完整句。"""
+    import pyarrow.parquet as pq
+
+    columns = ["sentence", "duration", "num_words", "speaker_id", "speech_type", "source_file"]
+    for path in map(Path, paths):
+        table = pq.read_table(source = path, columns = columns)
+        for row_index, row in enumerate(table.to_pylist()):
+            dur = float(row["duration"]) if row.get("duration") is not None else 0.0
+            words = int(row["num_words"]) if row.get("num_words") is not None else len((row.get("sentence") or "").split())
+            if dur < 2.5 or words < 4:
+                continue
+            spk = str(row.get("speaker_id") or "")
+            src_file = str(row.get("source_file") or "")
+            yield {
+                "uid": f"{path.stem}-{row_index:06d}",
+                "lang": lang,
+                "transcript": row.get("sentence") or "",
+                "source": "Filipino Speech Corpus",
+                "source_license": "academic research",
+                "source_ref": f"{path.name}:{row_index}",
+                "speaker": spk,
+                "duration_s": dur,
+                "audio": {"kind": "parquet", "path": str(path.resolve()), "row": row_index},
+                "extra": {
+                    "speech_type": row.get("speech_type"),
+                    "join_group": f"{spk}:{src_file}" if spk else "",
+                },
+            }
+
+
+def tsc_tr(paths: list, lang: str):
+    """KaanAydinli/tsc-tr-filtered-94h-clean 的 data/train-*.parquet：土耳其语清洗版人工转写数据集。"""
+    import pyarrow.parquet as pq
+
+    columns = ["text", "source"]
+    for path in map(Path, paths):
+        table = pq.read_table(source = path, columns = columns)
+        for row_index, row in enumerate(table.to_pylist()):
+            yield {
+                "uid": f"{path.stem}-{row_index:06d}",
+                "lang": lang,
+                "transcript": row.get("text") or "",
+                "source": f"TSC-TR-94h ({row.get('source') or 'clean'})",
+                "source_license": "CC-BY-4.0",
+                "source_ref": f"{path.name}:{row_index}",
+                "speaker": "",
+                "duration_s": None,
+                "audio": {"kind": "parquet", "path": str(path.resolve()), "row": row_index},
+                "extra": {},
+            }
+
+
+def yodas2(paths: list, lang: str):
+    """espnet/yodas2 的 data/<子集>/audio/*.tar.gz，字幕与起止厘秒取自同级 text/<分片>.json（CC-BY-3.0）。"""
+    for path in map(Path, paths):
+        shard_id = path.name.split(".", 1)[0]
+        text_json = path.parent.parent / "text" / f"{shard_id}.json"
+        if not text_json.exists():
+            continue
+        entries = json.loads(s = text_json.read_text(encoding = "utf-8"))
+        for video in entries:
+            for seg_id, text in (video.get("text") or {}).items():
+                if _REAZON_NOTE.search(text):
+                    continue
+                parts = seg_id.rsplit("-", 3)
+                dur = None
+                if len(parts) == 4 and parts[2].isdigit() and parts[3].isdigit():
+                    dur = round((int(parts[3]) - int(parts[2])) / 100.0, 2)
+                yield {
+                    "uid": seg_id,
+                    "lang": lang,
+                    "transcript": text,
+                    "source": "YODAS2",
+                    "source_license": "CC-BY-3.0",
+                    "source_ref": f"{path.name}:{seg_id}.wav",
+                    "speaker": str(video.get("audio_id") or ""),
+                    "duration_s": dur,
+                    "audio": {"kind": "tar", "path": str(path.resolve()), "member": f"{seg_id}.wav"},
+                    "extra": {},
+                }
+
+
+def jsut(paths: list, lang: str):
+    """JSUT v1.1 解压目录：各子集下的 transcript_utf8.txt（编号:转写）与 wav/<编号>.wav（CC-BY-SA-4.0）。"""
+    for root in map(Path, paths):
+        for trans in sorted(root.rglob(pattern = "transcript_utf8.txt")):
+            wav_dir = trans.parent / "wav"
+            subset = trans.parent.name
+            with open(file = trans, mode = "r", encoding = "utf-8") as handle:
+                for line in handle:
+                    utt_id, sep, text = line.strip().partition(":")
+                    if not sep or not utt_id or not text:
+                        continue
+                    wav = wav_dir / f"{utt_id}.wav"
+                    if not wav.exists():
+                        continue
+                    yield {
+                        "uid": f"{subset}-{utt_id}",
+                        "lang": lang,
+                        "transcript": text,
+                        "source": f"JSUT v1.1 ({subset})",
+                        "source_license": "CC-BY-SA-4.0",
+                        "source_ref": f"{subset}/wav/{utt_id}.wav",
+                        "speaker": "jsut_female_01",
+                        "duration_s": None,
+                        "audio": {"kind": "file", "path": str(wav.resolve())},
+                        "extra": {"join_group": subset},
+                    }
+
+
+def aishell3(paths: list, lang: str):
+    """AISHELL-3 的 train 目录（含 content.txt 与 wav/<说话人>/<编号>.wav，Apache-2.0）：去掉拼音只留汉字。"""
+    for train_dir in map(Path, paths):
+        content_file = train_dir / "content.txt" if (train_dir / "content.txt").exists() else train_dir / "train" / "content.txt"
+        base_dir = content_file.parent
+        with open(file = content_file, mode = "r", encoding = "utf-8") as handle:
+            for line in handle:
+                wav_name, sep, annotated = line.strip().partition("\t")
+                if not sep or not wav_name:
+                    continue
+                tokens = annotated.split()
+                hanzi = "".join(tokens[0::2])
+                if not hanzi:
+                    continue
+                spk = wav_name[:7]
+                wav_path = base_dir / "wav" / spk / wav_name
+                if not wav_path.exists():
+                    continue
+                yield {
+                    "uid": Path(wav_name).stem,
+                    "lang": lang,
+                    "transcript": hanzi,
+                    "source": "AISHELL-3",
+                    "source_license": "Apache-2.0",
+                    "source_ref": f"train/wav/{spk}/{wav_name}",
+                    "speaker": spk,
+                    "duration_s": None,
+                    "audio": {"kind": "file", "path": str(wav_path.resolve())},
+                    "extra": {"join_group": spk},
+                }
+
+
+_RAMC_TURN = re.compile(pattern = r"^\[(\d+(?:\.\d+)?),(\d+(?:\.\d+)?)\]\t([^\t]+)\t([^\t]+)\t(.*)$")
+_RAMC_NOISE = re.compile(pattern = r"\[\*\]|\[[A-Za-z]+\]")
+
+
+def magicdata_ramc(paths: list, lang: str):
+    """MagicData-RAMC（OpenSLR 123）解压目录：按对话时间轴提取无重叠、无噪声标记的单人轮次，相邻同说话人合并至 10–24 秒。"""
+    for root in map(Path, paths):
+        txt_files = sorted(root.rglob(pattern = "CTS-CN-F2F-*.txt"))
+        wav_by_stem = {w.stem: w for w in root.rglob(pattern = "CTS-CN-F2F-*.wav")}
+        for txt_path in txt_files:
+            wav_path = wav_by_stem.get(txt_path.stem)
+            if wav_path is None:
+                continue
+            raw_turns = []
+            with open(file = txt_path, mode = "r", encoding = "utf-8") as handle:
+                for line in handle:
+                    m = _RAMC_TURN.match(line.rstrip("\n"))
+                    if not m:
+                        continue
+                    start, end = float(m.group(1)), float(m.group(2))
+                    spk, text = m.group(3).strip(), m.group(5).strip()
+                    raw_turns.append((start, end, spk, text))
+            # 找出与他人时间轴重叠的轮次并跳过，避免双人同时抢话污染单句目标
+            clean_turns = []
+            for idx, (s1, e1, spk1, text1) in enumerate(raw_turns):
+                if e1 - s1 < 0.8 or _RAMC_NOISE.search(string = text1) or not text1:
+                    continue
+                overlapped = False
+                for jdx in range(max(0, idx - 5), min(len(raw_turns), idx + 6)):
+                    if idx == jdx:
+                        continue
+                    s2, e2, spk2, _ = raw_turns[jdx]
+                    if spk2 != spk1 and min(e1, e2) - max(s1, s2) > 0.15:
+                        overlapped = True
+                        break
+                if not overlapped:
+                    clean_turns.append((s1, e1, spk1, text1))
+
+            # 同说话人且间隔 <= 0.8s 的相邻短句合并成一个连续时间窗（上限 24s）
+            grouped = []
+            for start, end, spk, text in clean_turns:
+                if (
+                    grouped
+                    and grouped[-1][2] == spk
+                    and 0.0 <= start - grouped[-1][1] <= 0.8
+                    and end - grouped[-1][0] <= 24.0
+                    and (grouped[-1][1] - grouped[-1][0]) < 12.0
+                ):
+                    prev_s, _, _, prev_texts = grouped[-1]
+                    grouped[-1] = (prev_s, end, spk, prev_texts + [text])
+                else:
+                    grouped.append((start, end, spk, [text]))
+
+            resolved_wav = str(wav_path.resolve())
+            for seg_idx, (start, end, spk, texts) in enumerate(grouped):
+                dur = round(end - start, 3)
+                if not 1.2 <= dur <= 28.0:
+                    continue
+                yield {
+                    "uid": f"{txt_path.stem}-{seg_idx:04d}",
+                    "lang": lang,
+                    "transcript": "，".join(t.strip("，。？！,.?!") for t in texts if t.strip()),
+                    "source": "MagicData-RAMC",
+                    "source_license": "CC-BY-NC-ND-4.0",
+                    "source_ref": f"{wav_path.name}:{start:.2f}-{end:.2f}",
+                    "speaker": spk,
+                    "duration_s": dur,
+                    "audio": {"kind": "segment", "path": resolved_wav, "start": start, "end": end},
+                    "extra": {},
+                }
+
+
 SOURCES = {
     "emilia": emilia_tar,
     "makesense_emilia": makesense_emilia,
@@ -497,4 +965,20 @@ SOURCES = {
     "magicdata": magicdata,
     "mgb2": mgb2,
     "librispeech": librispeech,
+    "vimd": vimd,
+    "viet_bud500": viet_bud500,
+    "vietmed": vietmed,
+    "vivos": vivos,
+    "neyshekar": neyshekar,
+    "manatts_fa": manatts_fa,
+    "sada22": sada22,
+    "voxpopuli": voxpopuli,
+    "zeroth_korean": zeroth_korean,
+    "porjai_th": porjai_th,
+    "fsc_fil": fsc_fil,
+    "tsc_tr": tsc_tr,
+    "yodas2": yodas2,
+    "jsut": jsut,
+    "aishell3": aishell3,
+    "magicdata_ramc": magicdata_ramc,
 }

@@ -155,6 +155,25 @@ def write_group(job: tuple) -> list:
             # 同一段长录音只解码一次，再按起止时间截取
             full = decode(source = path)
             load = lambda item: full[int(item["audio"]["start"] * SAMPLING_RATE):int(item["audio"]["end"] * SAMPLING_RATE)]
+        elif kind == "joined":
+            parquet_audio = None
+            if path:
+                import pyarrow.parquet as pq
+
+                parquet_audio = pq.read_table(source = path, columns = ["audio"]).column(0).to_pylist()
+
+            def load(item):
+                pause = np.zeros(shape = int(round(float(item["audio"].get("pause_s", 0.18)) * SAMPLING_RATE)), dtype = np.float32)
+                parts = []
+                for idx, sub in enumerate(item["audio"]["items"]):
+                    if sub["kind"] == "parquet":
+                        wave = decode(source = parquet_audio[sub["row"]]["bytes"])
+                    else:
+                        wave = decode(source = sub["path"])
+                    if idx > 0 and len(pause) > 0:
+                        parts.append(pause)
+                    parts.append(wave.astype(dtype = np.float32, copy = False))
+                return np.concatenate(parts)
         else:
             load = lambda item: decode(source = item["audio"]["path"])
 
@@ -291,7 +310,7 @@ def main() -> None:
     groups = defaultdict(list)
     for item in items:
         audio = item["audio"]
-        key = (audio["kind"], audio["path"]) if audio["kind"] in ("tar", "parquet", "segment") else ("file", "")
+        key = (audio["kind"], audio.get("path", "")) if audio["kind"] in ("tar", "parquet", "segment", "joined") else ("file", "")
         groups[key].append(item)
     # 独立文件按每 500 条一组分给进程
     jobs = []

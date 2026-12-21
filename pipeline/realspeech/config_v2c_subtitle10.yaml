@@ -1,0 +1,8 @@
+# 实验 v2c 电视字幕/弱监督人工转写重筛配置（任务 #89）：
+# 对 ReazonSpeech（ja）与 MGB-2（ar）保留原有带标点字幕作训练目标，仅放行与高精度 ASR 字符错误率 <= 10%
+# 且不含额外数字的单说话人对齐样本，剔除多人对话漏标第二说话人的污染片段。
+extends: config_v2c.yaml
+
+langs:
+  ja: {sec_per_char: null, asr: fun_asr, cross_asr: null, match_max_cer: 0.10}
+  ar: {sec_per_char: null, asr: cohere_ar, cross_asr: null, match_max_cer: 0.10}

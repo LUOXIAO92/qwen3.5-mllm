@@ -48,9 +48,25 @@ LOOKAHEAD_TOKENS = 13  # 前瞻约 1.12 秒，准确率最高
 SUPPORTED_LANGS = {"fa"}
 
 
-def load_audio(path: Path) -> np.ndarray:
-    """读取音频，转单声道，必要时重采样到 16 kHz，返回 float32 数组。"""
-    audio, sr = sf.read(file = str(path), dtype = "float32", always_2d = True)
+def load_audio(
+    path: Path,
+    offset_s: float | None = None,
+    duration_s: float | None = None,
+) -> np.ndarray:
+    """读取音频，转单声道，必要时重采样到 16 kHz，返回 float32 数组；支持 offset_s / duration_s 虚拟截取。"""
+    if offset_s is None:
+        audio, sr = sf.read(file = str(path), dtype = "float32", always_2d = True)
+        if duration_s is not None:
+            audio = audio[: round(float(duration_s) * sr)]
+    else:
+        sr = sf.info(file = str(path)).samplerate
+        audio, sr = sf.read(
+            file = str(path),
+            start = round(float(offset_s) * sr),
+            frames = round(float(duration_s) * sr),
+            dtype = "float32",
+            always_2d = True,
+        )
     audio = audio.mean(axis = 1)
     if sr != TARGET_SR:
         import torchaudio
@@ -103,7 +119,13 @@ def main() -> None:
     audios = []
     for row in rows:
         path = Path(row["audio_path"])
-        audios.append(load_audio(path = path if path.is_absolute() else audio_root / path))
+        audios.append(
+            load_audio(
+                path = path if path.is_absolute() else audio_root / path,
+                offset_s = row.get("offset_s"),
+                duration_s = row.get("duration_s"),
+            )
+        )
     total_audio_s = sum(len(a) for a in audios) / TARGET_SR
 
     # 按时长排序后分批，减少补零；结果按原顺序写回

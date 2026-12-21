@@ -1,0 +1,26 @@
+# 实验 v2c 按比例增量 CPT 的真人语音核对配置：
+# 1. 恢复 ru（GigaAM-CTC）、ko（Fun-ASR）、tr（omniASR）的双模型交叉核对，消除 v2b WorldSpeech 单模型伪标注噪声；
+# 2. 日语主 ASR 改用带原生句读的 Qwen3-ASR（FLEURS ja 5.2%），由 Fun-ASR（1.1%）交叉核对；
+# 3. 阿拉伯语主 ASR 改用带标点、340 倍实时的 Cohere-Arabic（FLEURS ar 3.5%），由 omniASR（4.1%）交叉核对；
+# 4. 10–30 秒中长片段采用 match_max_cer: 0.05（且严禁原文外数字），兼顾双模型一致性与长片段留存率。
+extends: config_real.yaml
+
+langs:
+  zh: {sec_per_char: null, asr: qwen3_asr, cross_asr: fun_asr, match_max_cer: 0.05}
+  en: {sec_per_char: null, asr: qwen3_asr, cross_asr: parakeet_v3, match_max_cer: 0.05}
+  ja: {sec_per_char: null, asr: qwen3_asr, cross_asr: fun_asr, match_max_cer: 0.05}
+  ko: {sec_per_char: null, asr: qwen3_asr, cross_asr: fun_asr, match_max_cer: 0.05}
+  de: {sec_per_char: null, asr: qwen3_asr, cross_asr: parakeet_v3, match_max_cer: 0.05}
+  fr: {sec_per_char: null, asr: qwen3_asr, cross_asr: parakeet_v3, match_max_cer: 0.05}
+  ru: {sec_per_char: null, asr: qwen3_asr, cross_asr: gigaam, match_max_cer: 0.05}
+  pt: {sec_per_char: null, asr: qwen3_asr, cross_asr: parakeet_v3, match_max_cer: 0.05}
+  es: {sec_per_char: null, asr: qwen3_asr, cross_asr: parakeet_v3, match_max_cer: 0.05}
+  it: {sec_per_char: null, asr: qwen3_asr, cross_asr: parakeet_v3, match_max_cer: 0.05}
+  id: {sec_per_char: null, asr: qwen3_asr, cross_asr: fun_asr, match_max_cer: 0.05}
+  ms: {sec_per_char: null, asr: omni_asr, cross_asr: null, match_max_cer: 0.05}
+  th: {sec_per_char: null, asr: typhoon, cross_asr: qwen3_asr, match_max_cer: 0.05}
+  vi: {sec_per_char: null, asr: qwen3_asr, cross_asr: cohere, match_max_cer: 0.05}
+  fil: {sec_per_char: null, asr: omni_asr, cross_asr: null, match_max_cer: 0.05}
+  ar: {sec_per_char: null, asr: cohere_ar, cross_asr: omni_asr, match_max_cer: 0.05}
+  tr: {sec_per_char: null, asr: qwen3_asr, cross_asr: omni_asr, match_max_cer: 0.05}
+  fa: {sec_per_char: null, asr: nemotron_farsi, cross_asr: null, match_max_cer: 0.08}

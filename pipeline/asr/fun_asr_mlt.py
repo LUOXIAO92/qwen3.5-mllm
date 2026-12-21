@@ -53,6 +53,8 @@ from pathlib import Path
 import torch
 from torch.nn.utils.rnn import pad_sequence
 
+from pipeline.asr.audio_io import load_audio as load_sliced_audio
+
 DEFAULT_MODEL = "FunAudioLLM/Fun-ASR-MLT-Nano-2512"
 ASR_MODEL_NAME = "fun-asr-mlt-nano-2512"
 SYSTEM_PROMPT = "You are a helpful assistant."
@@ -209,9 +211,25 @@ def main() -> None:
     # 读音频（解码、重采样）在线程池中并行。fbank 带 dither：每帧加一点随机噪声，噪声取自 torch 的全局随机数，
     # 所以在主线程按输入顺序逐条计算。模型加载后随机数状态固定（funasr 设种子 0），于是每条的特征与逐条封装
     # 按同样顺序处理时逐位相同，同一输入重复运行结果也相同。
+    def _load_one(index: int, path: Path):
+        row = rows[index]
+        if row.get("offset_s") is not None or row.get("duration_s") is not None:
+            arr = load_sliced_audio(
+                path = path,
+                offset_s = row.get("offset_s"),
+                duration_s = row.get("duration_s"),
+                sample_rate = frontend.fs,
+            )
+            return load_audio_text_image_video(
+                data_or_path_or_list = arr,
+                fs = frontend.fs,
+                audio_fs = frontend.fs,
+            )
+        return load_audio_text_image_video(data_or_path_or_list = str(path), fs = frontend.fs)
+
     with ThreadPoolExecutor(max_workers = LOAD_WORKERS) as pool:
         loaded = {
-            i: pool.submit(load_audio_text_image_video, data_or_path_or_list = str(path), fs = frontend.fs)
+            i: pool.submit(_load_one, index = i, path = path)
             for i, path in paths.items()
         }
         for i in paths:

@@ -56,9 +56,25 @@ PROJECT_LANGS = {
 }
 
 
-def load_audio(path: Path) -> np.ndarray:
-    """读取音频，转为 16 kHz 单声道 float32。"""
-    data, sr = sf.read(file = str(path), dtype = "float32", always_2d = True)
+def load_audio(
+    path: Path,
+    offset_s: float | None = None,
+    duration_s: float | None = None,
+) -> np.ndarray:
+    """读取音频，转为 16 kHz 单声道 float32；支持 offset_s / duration_s 虚拟截取。"""
+    if offset_s is None:
+        data, sr = sf.read(file = str(path), dtype = "float32", always_2d = True)
+        if duration_s is not None:
+            data = data[: round(float(duration_s) * sr)]
+    else:
+        sr = sf.info(file = str(path)).samplerate
+        data, sr = sf.read(
+            file = str(path),
+            start = round(float(offset_s) * sr),
+            frames = round(float(duration_s) * sr),
+            dtype = "float32",
+            always_2d = True,
+        )
     data = data.mean(axis = 1)
     if sr != SAMPLE_RATE:
         wave = torch.from_numpy(data).unsqueeze(0)
@@ -111,7 +127,11 @@ def main() -> None:
             errors[i] = f"unsupported_lang: {row['lang']}"
             continue
         try:
-            audios[i] = load_audio(path = resolve_audio_path(audio_path = row["audio_path"], audio_root = audio_root))
+            audios[i] = load_audio(
+                path = resolve_audio_path(audio_path = row["audio_path"], audio_root = audio_root),
+                offset_s = row.get("offset_s"),
+                duration_s = row.get("duration_s"),
+            )
         except Exception as e:  # 读取失败只标记该条
             errors[i] = f"load_failed: {e}"
     # 按语言分组、组内按时长排序，批内长度接近，补零少；输出仍按输入顺序写出

@@ -1,0 +1,209 @@
+"""v2c 数据清洗新增组件的单元测试（CPU）。"""
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+import soundfile as sf
+
+from pipeline.asr import (
+    audio_io,
+    cohere_transcribe,
+    gigaam,
+    jais_asr,
+    nemotron_farsi,
+    parakeet_v3,
+    typhoon,
+)
+from pipeline.realspeech.join_short import coalesce_items, join_transcripts
+from pipeline.realspeech.post_adopt_filter import (
+    check_adopted_text,
+    is_repetitive_hallucination,
+)
+from pipeline.realspeech.sources import SOURCES, aishell3, jsut, magicdata_ramc
+from pipeline.realspeech.video75_extract import is_video_blocked
+
+
+class FakeIdentifier:
+    def __init__(self, mapping: dict[str, tuple[str, float]]):
+        self.mapping = mapping
+
+    def predict(self, text: str) -> tuple[str, float]:
+        for key, val in self.mapping.items():
+            if key in text:
+                return val
+        return ("eng_Latn", 0.99)
+
+
+class TestV2cTools(unittest.TestCase):
+    def test_asr_wrappers_offset_slicing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            flac = Path(tmp) / "tone.flac"
+            sr = 16000
+            # 前 1 秒全 0.1，第 1–2.5 秒全 0.5，第 2.5–4 秒全 -0.3
+            wave = np.concatenate([
+                np.full(shape = sr, fill_value = 0.1, dtype = np.float32),
+                np.full(shape = int(1.5 * sr), fill_value = 0.5, dtype = np.float32),
+                np.full(shape = int(1.5 * sr), fill_value = -0.3, dtype = np.float32),
+            ])
+            sf.write(file = str(flac), data = wave, samplerate = sr, format = "FLAC", subtype = "PCM_16")
+
+            for loader, as_str in [
+                (audio_io.load_audio, False),
+                (cohere_transcribe.load_audio, False),
+                (parakeet_v3.load_audio, False),
+                (nemotron_farsi.load_audio, False),
+                (gigaam.load_audio, True),
+                (typhoon.load_audio, True),
+                (jais_asr.load_audio, True),
+            ]:
+                sliced = loader(
+                    path = str(flac) if as_str else flac,
+                    offset_s = 1.0,
+                    duration_s = 1.5,
+                )
+                self.assertEqual(len(sliced), int(1.5 * sr))
+                self.assertAlmostEqual(float(np.mean(sliced)), 0.5, places = 2)
+
+    def test_post_adopt_filter(self) -> None:
+        lid = FakeIdentifier(mapping = {
+            "Dewan Rakyat": ("zsm_Latn", 0.92),
+            "karena pemerintah indonesia": ("ind_Latn", 0.96),
+            "hari ini kita": ("ind_Latn", 0.80),
+        })
+        exclusion = {"en": {"fleursexactmatch"}}
+
+        self.assertTrue(is_repetitive_hallucination(text = "موسيقى موسيقى موسيقى", lang = "ar"))
+        self.assertTrue(is_repetitive_hallucination(text = "la la la la la la la la", lang = "es"))
+        self.assertFalse(is_repetitive_hallucination(text = "This is a clean natural speech segment.", lang = "en"))
+
+        self.assertEqual(
+            check_adopted_text(text = "Thank you [Music] everyone", lang = "en", identifier = lid, exclusion = exclusion),
+            "noise_or_watermark",
+        )
+        self.assertEqual(
+            check_adopted_text(
+                text = "karena pemerintah indonesia sudah mengumumkan kebijakan baru",
+                lang = "ms",
+                identifier = lid,
+                exclusion = exclusion,
+            ),
+            "ms_indonesian_lexical",
+        )
+        self.assertEqual(
+            check_adopted_text(
+                text = "hari ini kita akan membincangkan perkara tersebut dengan teliti",
+                lang = "ms",
+                identifier = lid,
+                exclusion = exclusion,
+            ),
+            "",
+        )
+        self.assertEqual(
+            check_adopted_text(
+                text = "Ahli Dewan Rakyat telah meluluskan rang undang-undang ini.",
+                lang = "ms",
+                identifier = lid,
+                exclusion = exclusion,
+            ),
+            "",
+        )
+
+    def test_coalesce_short_utterances(self) -> None:
+        items = [
+            {
+                "uid": f"u{i}",
+                "sample_id": f"real-pho-vi-u{i}",
+                "lang": "vi",
+                "transcript": f"câu thứ {i}.",
+                "speaker": "spk1",
+                "duration_s": 4.2,
+                "source": "PhoAudiobook",
+                "source_license": "no-redist",
+                "source_ref": f"p0:{i}",
+                "audio": {"kind": "parquet", "path": "/tmp/a.parquet", "row": i},
+                "extra": {},
+            }
+            for i in range(4)
+        ]
+        merged = coalesce_items(items = items, target_min_s = 10.0, target_max_s = 20.0, pause_s = 0.2)
+        # 前 3 条 4.2*3 + 0.4 = 13.0s 合成一条，第 4 条单独保留
+        self.assertEqual(len(merged), 2)
+        self.assertEqual(merged[0]["audio"]["kind"], "joined")
+        self.assertEqual(len(merged[0]["audio"]["items"]), 3)
+        self.assertAlmostEqual(merged[0]["duration_s"], 13.0, places = 2)
+        self.assertEqual(join_transcripts(texts = ["你好", "世界。"], lang = "zh"), "你好，世界。")
+
+    def test_video_blocklist_matching(self) -> None:
+        blocked = {"5OTUDZMY48s", "dumiVJ8DmHI_86.567_90.000"}
+        self.assertTrue(is_video_blocked(
+            row = {"clip_id": "abc", "video_path": "vi/5OTUDZMY48s.mp4"},
+            blocked = blocked,
+        ))
+        self.assertTrue(is_video_blocked(
+            row = {"clip_id": "x", "audio_path": "clips/ko/dumiVJ8DmHI_86.567_90.000.audio.mp4"},
+            blocked = blocked,
+        ))
+        self.assertFalse(is_video_blocked(
+            row = {"clip_id": "clean_id_999", "video_path": "vi/clean_id_999.mp4"},
+            blocked = blocked,
+        ))
+
+    def test_v2c_sources_registered_and_ramc_aishell_jsut(self) -> None:
+        expected = {
+            "vimd", "viet_bud500", "vietmed", "vivos", "neyshekar", "manatts_fa",
+            "sada22", "voxpopuli", "zeroth_korean", "porjai_th", "fsc_fil",
+            "tsc_tr", "yodas2", "jsut", "aishell3", "magicdata_ramc",
+        }
+        self.assertTrue(expected.issubset(set(SOURCES)))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # AISHELL-3: 去掉拼音保留汉字
+            spk_dir = root / "aishell" / "wav" / "SSB0005"
+            spk_dir.mkdir(parents = True)
+            (spk_dir / "SSB00050001.wav").write_bytes(data = b"RIFF")
+            (root / "aishell" / "content.txt").write_text(
+                data = "SSB00050001.wav\t广 guang3 州 zhou1 大 da4 学 xue2\n",
+                encoding = "utf-8",
+            )
+            rows = list(aishell3(paths = [root / "aishell"], lang = "zh"))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["transcript"], "广州大学")
+
+            # JSUT: 子集 transcript_utf8.txt
+            jsut_wav = root / "jsut" / "basic5000" / "wav"
+            jsut_wav.mkdir(parents = True)
+            (jsut_wav / "BASIC5000_0001.wav").write_bytes(data = b"RIFF")
+            (root / "jsut" / "basic5000" / "transcript_utf8.txt").write_text(
+                data = "BASIC5000_0001:水をマレーシアから買わなくてはならないのです。\n",
+                encoding = "utf-8",
+            )
+            jrows = list(jsut(paths = [root / "jsut"], lang = "ja"))
+            self.assertEqual(len(jrows), 1)
+            self.assertIn("マレーシア", jrows[0]["transcript"])
+
+            # MagicData-RAMC: 跳过重叠与 [*] 噪声，合并相邻同说话人短句
+            ramc_dir = root / "ramc"
+            ramc_dir.mkdir()
+            (ramc_dir / "CTS-CN-F2F-2019-11-15-001.wav").write_bytes(data = b"RIFF")
+            (ramc_dir / "CTS-CN-F2F-2019-11-15-001.txt").write_text(
+                data = (
+                    "[1.00,4.00]\tG0001\tM\t今天天气真不错\n"
+                    "[4.30,8.50]\tG0001\tM\t我们下午去公园走走吧\n"
+                    "[9.00,12.00]\tG0002\tF\t好的呀[*]\n"
+                    "[13.00,17.00]\tG0001\tM\t那两点出发\n"
+                    "[14.00,16.50]\tG0002\tF\t好我现在准备\n"
+                ),
+                encoding = "utf-8",
+            )
+            rrows = list(magicdata_ramc(paths = [ramc_dir], lang = "zh"))
+            self.assertEqual(len(rrows), 1)
+            self.assertEqual(rrows[0]["transcript"], "今天天气真不错，我们下午去公园走走吧")
+            self.assertAlmostEqual(rrows[0]["duration_s"], 7.5, places = 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

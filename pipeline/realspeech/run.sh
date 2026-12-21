@@ -64,12 +64,21 @@ if [ "${HUMAN_VERIFIED:-0}" != 1 ]; then
   step asr-primary "${runner[@]}" asr --role primary "${C[@]}"
   if [ "${RETRANSCRIBE:-0}" = 1 ]; then
     step adopt-asr "$work/envs/runner/bin/python" -m pipeline.realspeech.adopt_asr --out-dir "$out"
+    if [ "${POST_ADOPT_FILTER:-0}" = 1 ]; then
+      step post-adopt-filter "$work/envs/t03/bin/python" -m pipeline.realspeech.post_adopt_filter \
+        --out-dir "$out" --glotlid "$glotlid" --exclusion "$work/data/T02/exclusion.jsonl"
+    fi
   fi
   step compare-1 "${runner[@]}" compare "${C[@]}"
   step asr-cross "${runner[@]}" asr --role cross "${C[@]}"
   step compare-2 "${runner[@]}" compare "${C[@]}"
 fi
 step manifest "${runner[@]}" manifest "${C[@]}"
+if [ -n "${PUNCTUATE_TAGGER_LANGS:-}" ]; then
+  step punctuate-tagger flock "$work/gpu.lock" "$work/envs/mllm-eval/bin/python" -m pipeline.realspeech.punctuate_tagger run \
+    --out-dir "$out" --langs "$PUNCTUATE_TAGGER_LANGS"
+  step manifest-tagger "${runner[@]}" manifest "${C[@]}"
+fi
 if [ -n "${PUNCTUATE_LANGS:-}" ]; then
   step punctuate "$work/envs/runner/bin/python" -m pipeline.realspeech.punctuate run --out-dir "$out" \
     --langs "$PUNCTUATE_LANGS" --endpoint "${PUNCTUATE_ENDPOINT:-http://127.0.0.1:8081/v1}" \

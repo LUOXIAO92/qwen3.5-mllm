@@ -33,7 +33,6 @@ import time
 
 import numpy as np
 import soundfile
-import soxr
 import torch
 
 SAMPLE_RATE = 16000
@@ -50,11 +49,29 @@ def read_jsonl(path: str) -> list[dict]:
     return rows
 
 
-def load_audio(path: str) -> np.ndarray:
-    """读取音频，转单声道、16 kHz、float32。"""
-    wav, sr = soundfile.read(file = path, dtype = "float32", always_2d = True)
+def load_audio(
+    path: str,
+    offset_s: float | None = None,
+    duration_s: float | None = None,
+) -> np.ndarray:
+    """读取音频，转单声道、16 kHz、float32；支持 offset_s / duration_s 虚拟截取。"""
+    if offset_s is None:
+        wav, sr = soundfile.read(file = path, dtype = "float32", always_2d = True)
+        if duration_s is not None:
+            wav = wav[: round(float(duration_s) * sr)]
+    else:
+        sr = soundfile.info(file = path).samplerate
+        wav, sr = soundfile.read(
+            file = path,
+            start = round(float(offset_s) * sr),
+            frames = round(float(duration_s) * sr),
+            dtype = "float32",
+            always_2d = True,
+        )
     wav = wav.mean(axis = 1)
     if sr != SAMPLE_RATE:
+        import soxr
+
         wav = soxr.resample(wav, sr, SAMPLE_RATE)
     return np.ascontiguousarray(wav, dtype = np.float32)
 
@@ -103,7 +120,14 @@ def main() -> None:
     )
 
     torch.cuda.reset_peak_memory_stats()
-    audios = [load_audio(path = os.path.join(root, row["audio_path"])) for row in rows]
+    audios = [
+        load_audio(
+            path = row["audio_path"] if os.path.isabs(row["audio_path"]) else os.path.join(root, row["audio_path"]),
+            offset_s = row.get("offset_s"),
+            duration_s = row.get("duration_s"),
+        )
+        for row in rows
+    ]
     total_seconds = sum(len(a) for a in audios) / SAMPLE_RATE
     order = sorted(range(len(rows)), key = lambda i: len(audios[i]))
     hyps = [""] * len(rows)
