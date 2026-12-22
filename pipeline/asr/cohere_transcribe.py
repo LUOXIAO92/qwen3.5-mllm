@@ -146,6 +146,11 @@ def main() -> None:
         idx = [i for i in order if rows[i]["lang"] == lang]
         for start in range(0, len(idx), args.batch_size):
             chunk = idx[start : start + args.batch_size]
+            max_dur_s = max(len(audios[i]) for i in chunk) / SAMPLE_RATE
+            batch_max_tokens = min(
+                args.max_new_tokens,
+                max(48, int(min(max_dur_s, 35.0) * 12) + 24),
+            )
             try:
                 inputs = processor(
                     audio = [audios[i] for i in chunk],
@@ -160,7 +165,7 @@ def main() -> None:
                 with torch.inference_mode():
                     out = model.generate(
                         **inputs,
-                        max_new_tokens = args.max_new_tokens,
+                        max_new_tokens = batch_max_tokens,
                         do_sample = False,
                     )
                 texts = processor.decode(

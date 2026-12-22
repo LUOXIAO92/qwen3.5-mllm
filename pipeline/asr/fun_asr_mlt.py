@@ -254,6 +254,10 @@ def main() -> None:
             max_seconds = args.max_batch_seconds,
         )
         for chunk in batches:
+            batch_max_tokens = min(
+                args.max_new_tokens,
+                max(48, int(max(seconds[i] for i in chunk) * 12) + 24),
+            )
             try:
                 texts = transcribe_batch(
                     asr = asr,
@@ -261,7 +265,7 @@ def main() -> None:
                     feats = [feats[i] for i in chunk],
                     prefix = prefix,
                     suffix = suffix,
-                    max_new_tokens = args.max_new_tokens,
+                    max_new_tokens = batch_max_tokens,
                 )
                 for i, text in zip(chunk, texts):
                     hyps[i] = text

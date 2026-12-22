@@ -123,6 +123,10 @@ def main() -> None:
     start = time.time()
     seconds = [len(a) / SAMPLE_RATE for a in audios]
     for idx in duration_batches(order = order, seconds = seconds, max_items = args.batch_size, max_seconds = args.max_batch_seconds):
+        batch_max_tokens = min(
+            args.max_new_tokens,
+            max(48, int(max(seconds[i] for i in idx) * 12) + 24),
+        )
         conversations = [
             [
                 {"role": "system", "content": [{"type": "text", "text": "Thai"}]},
@@ -139,7 +143,7 @@ def main() -> None:
             padding = True,
         ).to(model.device, dtype = torch.bfloat16)
         with torch.inference_mode():
-            out = model.generate(**inputs, max_new_tokens = args.max_new_tokens, do_sample = False)
+            out = model.generate(**inputs, max_new_tokens = batch_max_tokens, do_sample = False)
         out = out[:, inputs["input_ids"].shape[1] :]
         texts = processor.decode(out, return_format = "transcription_only")
         for i, text in zip(idx, texts):

@@ -100,6 +100,10 @@ def main() -> None:
         idx = [i for i in order if rows[i]["lang"] == lang]
         seconds = {i: len(audios[i]) / SAMPLE_RATE for i in idx}
         for chunk in duration_batches(order = idx, seconds = seconds, max_items = args.batch_size, max_seconds = args.max_batch_seconds):
+            batch_max_tokens = min(
+                args.max_new_tokens,
+                max(48, int(max(seconds[i] for i in chunk) * 12) + 24),
+            )
             try:
                 inputs = processor.apply_transcription_request(
                     audio = [audios[i] for i in chunk],
@@ -108,7 +112,7 @@ def main() -> None:
                 with torch.inference_mode():
                     out = model.generate(
                         **inputs,
-                        max_new_tokens = args.max_new_tokens,
+                        max_new_tokens = batch_max_tokens,
                         do_sample = False,
                     )
                 new_tokens = out[:, inputs["input_ids"].shape[1] :]
