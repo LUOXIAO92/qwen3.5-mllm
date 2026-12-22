@@ -22,7 +22,8 @@ from pipeline.realspeech.post_adopt_filter import (
     check_adopted_text,
     is_repetitive_hallucination,
 )
-from pipeline.realspeech.sources import SOURCES, aishell3, jsut, magicdata_ramc
+from pipeline.realspeech.sources import SOURCES, aishell3, jsut, magicdata_ramc, yodas2
+from pipeline.realspeech.materialize import write_group
 from pipeline.realspeech.video75_extract import is_video_blocked
 
 
@@ -203,6 +204,50 @@ class TestV2cTools(unittest.TestCase):
             self.assertEqual(len(rrows), 1)
             self.assertEqual(rrows[0]["transcript"], "今天天气真不错，我们下午去公园走走吧")
             self.assertAlmostEqual(rrows[0]["duration_s"], 7.5, places = 2)
+
+            # YODAS2: ./<audio_id>.wav 整段视频音轨 + text/00000000.json 起止厘秒切片与相邻合并
+            import io
+            import tarfile
+
+            y_audio_dir = root / "yodas" / "audio"
+            y_text_dir = root / "yodas" / "text"
+            y_audio_dir.mkdir(parents = True)
+            y_text_dir.mkdir(parents = True)
+            sr = 16000
+            full_wav = np.concatenate([
+                np.full(shape = 2 * sr, fill_value = 0.05, dtype = np.float32),
+                np.full(shape = 4 * sr, fill_value = 0.35, dtype = np.float32),
+                np.full(shape = 4 * sr, fill_value = -0.25, dtype = np.float32),
+            ])
+            wav_buf = io.BytesIO()
+            sf.write(file = wav_buf, data = full_wav, samplerate = sr, format = "WAV", subtype = "PCM_16")
+            wav_bytes = wav_buf.getvalue()
+            tar_gz = y_audio_dir / "00000000.tar.gz"
+            with tarfile.open(name = tar_gz, mode = "w:gz") as tf:
+                ti = tarfile.TarInfo(name = "./TESTVID1234.wav")
+                ti.size = len(wav_bytes)
+                tf.addfile(tarinfo = ti, fileobj = io.BytesIO(wav_bytes))
+            (y_text_dir / "00000000.json").write_text(
+                data = json.dumps([{
+                    "audio_id": "TESTVID1234",
+                    "text": {
+                        "TESTVID1234-00000-00000000-00000180": "Music playing..",
+                        "TESTVID1234-00001-00000200-00000550": "Hari ini kita berbincang",
+                        "TESTVID1234-00002-00000580-00000950": "mengenai teknologi baharu di Malaysia.",
+                    },
+                }]),
+                encoding = "utf-8",
+            )
+            yrows = list(yodas2(paths = [tar_gz], lang = "ms"))
+            self.assertEqual(len(yrows), 1)
+            self.assertAlmostEqual(yrows[0]["duration_s"], 7.5, places = 2)
+            yrows[0]["sample_id"] = "real-yodas2-ms-test0"
+            out_aud = root / "yodas_out"
+            out_aud.mkdir()
+            res = write_group(job = ("tar", str(tar_gz), yrows, str(out_aud), 0.0))
+            self.assertIsNone(res[0][2])
+            self.assertEqual(len(res[0][1]), 1)
+            self.assertAlmostEqual(res[0][1][0][1], 7.5, places = 1)
 
 
 if __name__ == "__main__":

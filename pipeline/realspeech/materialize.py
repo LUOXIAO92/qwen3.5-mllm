@@ -124,28 +124,47 @@ def write_group(job: tuple) -> list:
     if not pending:
         return results
     if kind == "tar":
-        # 按包内顺序读一遍：.tar.gz 不能随机定位，按条目顺序逐个取会让每次读取都从头解压
+        # 按包内顺序读一遍：.tar.gz 不能随机定位，同一录音文件（如 YODAS2 整段 <audio_id>.wav）只解码一次再切出各时间窗
         def waves():
-            wanted = {item["audio"]["member"]: item for item in pending}
+            wanted = defaultdict(list)
+            for item in pending:
+                wanted[item["audio"]["member"].lstrip("./")].append(item)
             with tarfile.open(name = path, mode = "r|*") as tar:
                 for member in tar:
-                    # 有的数据集打包时多一层目录（如 GigaSpeech 2 越南语的 release1/train/），依次去掉开头的目录再找
-                    parts = member.name.split("/")
-                    item = None
+                    if not member.isfile():
+                        continue
+                    # 有的数据集打包时多一层目录（如 GigaSpeech 2 越南语的 release1/train/ 或 YODAS2 的 ./），依次去掉开头的目录再找
+                    clean_name = member.name.lstrip("./")
+                    parts = clean_name.split("/")
+                    targets = None
                     for start in range(len(parts)):
-                        item = wanted.pop("/".join(parts[start:]), None)
-                        if item is not None:
+                        targets = wanted.pop("/".join(parts[start:]), None)
+                        if targets is not None:
                             break
-                    if item is None:
+                    if targets is None:
                         continue
                     try:
-                        yield item, decode(source = tar.extractfile(member = member).read()), None
+                        full_wave = decode(source = tar.extractfile(member = member).read())
                     except Exception as error:
-                        yield item, None, error
+                        for item in targets:
+                            yield item, None, error
+                        continue
+                    for item in targets:
+                        if item["audio"].get("start") is not None:
+                            s_idx = max(0, int(round(float(item["audio"]["start"]) * SAMPLING_RATE)))
+                            e_idx = min(len(full_wave), int(round(float(item["audio"]["end"]) * SAMPLING_RATE)))
+                            seg_wave = full_wave[s_idx:e_idx]
+                            if len(seg_wave) < int(0.8 * SAMPLING_RATE):
+                                yield item, None, ValueError("tar_segment too short after slice")
+                            else:
+                                yield item, seg_wave, None
+                        else:
+                            yield item, full_wave, None
                     if not wanted:
                         break
-            for item in wanted.values():
-                yield item, None, KeyError(f"{item['audio']['member']} not in archive")
+            for rest in wanted.values():
+                for item in rest:
+                    yield item, None, KeyError(f"{item['audio']['member']} not in archive")
     elif kind == "parquet":
         def waves():
             import pyarrow.parquet as pq
@@ -307,7 +326,7 @@ def virtual_cuts(job: tuple) -> tuple:
 
     relative, path, max_seconds = job
     try:
-        wave, rate = sf.read(file = path, dtype = "float32")
+        wave, rate = sf.read(file = io.BytesIO(Path(path).read_bytes()), dtype = "float32")
         if rate != SAMPLING_RATE:
             raise ValueError(f"采样率 {rate}，应为 {SAMPLING_RATE}")
         spans = split_points(wave = wave, max_seconds = max_seconds, allow_hard_cut = False)

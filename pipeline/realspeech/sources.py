@@ -790,32 +790,92 @@ def tsc_tr(paths: list, lang: str):
             }
 
 
+_YODAS_NONSPEECH = re.compile(
+    pattern = r"^\s*(?:music(?:\s+playing)?|applause|laughter|silence|\[[^\]]+\]|\([^\)]+\))[\s.!…]*$",
+    flags = re.IGNORECASE,
+)
+
+
 def yodas2(paths: list, lang: str):
-    """espnet/yodas2 的 data/<子集>/audio/*.tar.gz，字幕与起止厘秒取自同级 text/<分片>.json（CC-BY-3.0）。"""
+    """espnet/yodas2 的 data/<子集>/audio/*.tar.gz（CC-BY-3.0）。
+
+    每个压缩包成员是整段视频音轨 ``./<audio_id>.wav``，同级 ``text/<分片>.json`` 记录各条字幕与起止厘秒；
+    这里先排除评测集视频 ID，再把同一视频紧邻的短字幕合并为 10–25 秒（上限 28 秒）连续时间窗，交由 materialize
+    对每段视频只解码一次并按 start/end 切出。
+    """
+    from pipeline.realspeech.join_short import join_transcripts
+
+    blocked: set[str] = set()
+    default_work = Path("/home/luoxiao/workspace/qwen3.5-asr-work")
+    if default_work.is_dir():
+        try:
+            from pipeline.realspeech.video75_extract import load_blocked_video_ids
+
+            blocked = load_blocked_video_ids(work_dir = default_work)
+        except Exception:
+            blocked = set()
+
     for path in map(Path, paths):
         shard_id = path.name.split(".", 1)[0]
         text_json = path.parent.parent / "text" / f"{shard_id}.json"
         if not text_json.exists():
             continue
+        resolved_tar = str(path.resolve())
         entries = json.loads(s = text_json.read_text(encoding = "utf-8"))
         for video in entries:
-            for seg_id, text in (video.get("text") or {}).items():
-                if _REAZON_NOTE.search(text):
+            audio_id = str(video.get("audio_id") or "").strip()
+            if not audio_id:
+                continue
+            if blocked and (audio_id in blocked or audio_id[1:] in blocked):
+                continue
+            segs = []
+            for seg_id, raw_text in (video.get("text") or {}).items():
+                text = (raw_text or "").strip()
+                if not text or _REAZON_NOTE.search(string = text) or _YODAS_NONSPEECH.match(string = text):
                     continue
                 parts = seg_id.rsplit("-", 3)
-                dur = None
-                if len(parts) == 4 and parts[2].isdigit() and parts[3].isdigit():
-                    dur = round((int(parts[3]) - int(parts[2])) / 100.0, 2)
+                if len(parts) != 4 or not (parts[2].isdigit() and parts[3].isdigit()):
+                    continue
+                start_s = int(parts[2]) / 100.0
+                end_s = int(parts[3]) / 100.0
+                if end_s - start_s < 0.6 or end_s - start_s > 28.0:
+                    continue
+                segs.append((start_s, end_s, text))
+            segs.sort(key = lambda x: (x[0], x[1]))
+
+            grouped = []
+            for start_s, end_s, text in segs:
+                if (
+                    grouped
+                    and 0.0 <= start_s - grouped[-1][1] <= 1.2
+                    and end_s - grouped[-1][0] <= 25.0
+                    and (grouped[-1][1] - grouped[-1][0]) < 14.0
+                ):
+                    g_start, _, g_texts = grouped[-1]
+                    grouped[-1] = (g_start, end_s, g_texts + [text])
+                else:
+                    grouped.append((start_s, end_s, [text]))
+
+            for seg_idx, (start_s, end_s, texts) in enumerate(grouped):
+                dur = round(end_s - start_s, 2)
+                if not 1.5 <= dur <= 28.0:
+                    continue
                 yield {
-                    "uid": seg_id,
+                    "uid": f"{audio_id}-{seg_idx:04d}-{int(round(start_s * 100)):08d}",
                     "lang": lang,
-                    "transcript": text,
+                    "transcript": join_transcripts(texts = texts, lang = lang),
                     "source": "YODAS2",
                     "source_license": "CC-BY-3.0",
-                    "source_ref": f"{path.name}:{seg_id}.wav",
-                    "speaker": str(video.get("audio_id") or ""),
+                    "source_ref": f"{path.name}:{audio_id}.wav:{start_s:.2f}-{end_s:.2f}",
+                    "speaker": audio_id,
                     "duration_s": dur,
-                    "audio": {"kind": "tar", "path": str(path.resolve()), "member": f"{seg_id}.wav"},
+                    "audio": {
+                        "kind": "tar",
+                        "path": resolved_tar,
+                        "member": f"{audio_id}.wav",
+                        "start": round(start_s, 3),
+                        "end": round(end_s, 3),
+                    },
                     "extra": {},
                 }
 
