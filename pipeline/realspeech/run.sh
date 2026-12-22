@@ -60,6 +60,10 @@ if [ "${RETRANSCRIBE:-0}" = 1 ]; then
   step mark-retranscribe "$work/envs/runner/bin/python" -m pipeline.realspeech.adopt_asr --out-dir "$out" --mark
 fi
 step length "${runner[@]}" length "${C[@]}"
+if [ "${AUDIO_LID:-0}" = 1 ]; then
+  step audio-lid flock "$work/gpu.lock" "$work/envs/mllm-eval/bin/python" -m pipeline.realspeech.audio_lid \
+    --out-dir "$out"
+fi
 if [ "${HUMAN_VERIFIED:-0}" != 1 ]; then
   step asr-primary "${runner[@]}" asr --role primary "${C[@]}"
   if [ "${RETRANSCRIBE:-0}" = 1 ]; then

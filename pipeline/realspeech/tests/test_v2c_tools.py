@@ -17,6 +17,7 @@ from pipeline.asr import (
     parakeet_v3,
     typhoon,
 )
+from pipeline.realspeech.audio_lid import judge_audio_lang
 from pipeline.realspeech.join_short import coalesce_items, join_transcripts
 from pipeline.realspeech.post_adopt_filter import (
     check_adopted_text,
@@ -67,6 +68,42 @@ class TestV2cTools(unittest.TestCase):
                 )
                 self.assertEqual(len(sliced), int(1.5 * sr))
                 self.assertAlmostEqual(float(np.mean(sliced)), 0.5, places = 2)
+
+    def test_audio_lid_judgment(self) -> None:
+        ok_fa, reason_fa, _, _, _ = judge_audio_lang(
+            expected_lang = "fa",
+            lang_probs = {"fa": 0.91, "en": 0.05, "ar": 0.04},
+        )
+        self.assertTrue(ok_fa)
+        self.assertEqual(reason_fa, "")
+
+        # YODAS2 fa000 中混入英语录音：声学 LID 直接拦截，防止波斯语单语 ASR 音译成波斯字母
+        bad_fa, reason_bad_fa, _, _, _ = judge_audio_lang(
+            expected_lang = "fa",
+            lang_probs = {"en": 0.88, "fa": 0.07, "ar": 0.05},
+        )
+        self.assertFalse(bad_fa)
+        self.assertTrue(reason_bad_fa.startswith("audio_lid:en:"))
+
+        # 粤语录音混入普通话 zh 时拦截
+        bad_zh, reason_bad_zh, _, _, _ = judge_audio_lang(
+            expected_lang = "zh",
+            lang_probs = {"yue": 0.82, "zh": 0.15, "en": 0.03},
+        )
+        self.assertFalse(bad_zh)
+        self.assertTrue(reason_bad_zh.startswith("audio_lid:yue:"))
+
+        # 马来语：拒绝英语和强印尼语，接受标准马来语
+        ok_ms, _, _, _, _ = judge_audio_lang(
+            expected_lang = "ms",
+            lang_probs = {"ms": 0.72, "id": 0.20, "en": 0.08},
+        )
+        self.assertTrue(ok_ms)
+        bad_ms_id, _, _, _, _ = judge_audio_lang(
+            expected_lang = "ms",
+            lang_probs = {"id": 0.90, "ms": 0.06, "en": 0.04},
+        )
+        self.assertFalse(bad_ms_id)
 
     def test_post_adopt_filter(self) -> None:
         lid = FakeIdentifier(mapping = {
