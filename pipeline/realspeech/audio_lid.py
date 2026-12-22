@@ -143,15 +143,11 @@ def run_audio_lid(
     t0 = time.time()
 
     if todo:
-        from transformers import GenerationConfig, WhisperFeatureExtractor, WhisperForConditionalGeneration
+        from transformers import WhisperFeatureExtractor, WhisperForConditionalGeneration
 
         local_only = not Path(model_name).exists()
         try:
             feat_extractor = WhisperFeatureExtractor.from_pretrained(
-                pretrained_model_name_or_path = model_name,
-                local_files_only = local_only,
-            )
-            gen_cfg = GenerationConfig.from_pretrained(
                 pretrained_model_name_or_path = model_name,
                 local_files_only = local_only,
             )
@@ -163,12 +159,12 @@ def run_audio_lid(
             ).eval()
         except Exception:
             feat_extractor = WhisperFeatureExtractor.from_pretrained(pretrained_model_name_or_path = model_name)
-            gen_cfg = GenerationConfig.from_pretrained(pretrained_model_name_or_path = model_name)
             model = WhisperForConditionalGeneration.from_pretrained(
                 pretrained_model_name_or_path = model_name,
                 dtype = torch.bfloat16,
                 device_map = "cuda",
             ).eval()
+        gen_cfg = model.generation_config
 
         code_id_pairs = sorted(
             [(tok.strip("<|>"), int(tid)) for tok, tid in gen_cfg.lang_to_id.items()],
