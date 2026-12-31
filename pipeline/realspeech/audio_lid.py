@@ -177,9 +177,9 @@ def run_audio_lid(
         def _load_item(item: dict) -> np.ndarray:
             ap = Path(item["audio_path"])
             full_path = ap if ap.is_absolute() else out_resolved / ap
-            # 取前 30 秒足够 Whisper 30s 编码器窗口判断语种
+            # 取前 15 秒足够 Whisper 编码器稳定判别口语语种，且减少一半解码与 STFT 开销
             dur = item.get("duration_s")
-            cap_dur = min(float(dur), 30.0) if dur is not None else 30.0
+            cap_dur = min(float(dur), 15.0) if dur is not None else 15.0
             return load_audio(
                 path = full_path,
                 offset_s = item.get("offset_s"),
@@ -187,12 +187,19 @@ def run_audio_lid(
                 sample_rate = SAMPLE_RATE,
             )
 
+        def _extract_chunk(chunk_waves: list[np.ndarray]) -> torch.Tensor:
+            return feat_extractor(
+                raw_speech = chunk_waves,
+                sampling_rate = SAMPLE_RATE,
+                return_tensors = "pt",
+            ).input_features[:, :, :3000]
+
         lid_cache_path.parent.mkdir(parents = True, exist_ok = True)
         with open(file = lid_cache_path, mode = "a", encoding = "utf-8") as append_f, ThreadPoolExecutor(
             max_workers = LOAD_WORKERS
-        ) as pool:
-            for window_start in range(0, len(todo), 1024):
-                window = todo[window_start : window_start + 1024]
+        ) as pool, ThreadPoolExecutor(max_workers = 16) as stft_pool:
+            for window_start in range(0, len(todo), 4096):
+                window = todo[window_start : window_start + 4096]
                 futs = [pool.submit(_load_item, item) for item in window]
                 waves = []
                 load_errs = {}
@@ -203,14 +210,12 @@ def run_audio_lid(
                         waves.append(np.zeros(shape = SAMPLE_RATE, dtype = np.float32))
                         load_errs[idx] = str(err)
 
-                for b_start in range(0, len(window), batch_size):
+                sub_batches = [waves[s : s + batch_size] for s in range(0, len(window), batch_size)]
+                feat_batches = list(stft_pool.map(_extract_chunk, sub_batches))
+
+                for b_idx, b_start in enumerate(range(0, len(window), batch_size)):
                     b_items = window[b_start : b_start + batch_size]
-                    b_waves = waves[b_start : b_start + batch_size]
-                    feats = feat_extractor(
-                        raw_speech = b_waves,
-                        sampling_rate = SAMPLE_RATE,
-                        return_tensors = "pt",
-                    ).input_features[:, :, :3000].to(device = model.device, dtype = torch.bfloat16)
+                    feats = feat_batches[b_idx].to(device = model.device, dtype = torch.bfloat16)
                     dec_ids = torch.full(
                         size = (len(b_items), 1),
                         fill_value = sot_id,
