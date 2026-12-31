@@ -25,6 +25,7 @@ from pipeline.realspeech.post_adopt_filter import (
 )
 from pipeline.realspeech.sources import SOURCES, aishell3, jsut, magicdata_ramc, yodas2
 from pipeline.realspeech.materialize import write_group
+from pipeline.realspeech.v2c_local_stage import stage_worldspeech_dual
 from pipeline.realspeech.video75_extract import is_video_blocked
 
 
@@ -285,6 +286,69 @@ class TestV2cTools(unittest.TestCase):
             self.assertIsNone(res[0][2])
             self.assertEqual(len(res[0][1]), 1)
             self.assertAlmostEqual(res[0][1][0][1], 7.5, places = 1)
+
+    def test_stage_worldspeech_dual_exclude_dirs(self) -> None:
+        import io
+        import tarfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            batch_dir = root / "batch"
+            batch_dir.mkdir()
+            tasks = [
+                {"sample_id": f"ws-ko-{i}", "lang": "ko", "text": f"원문 {i}", "original": f"원문 {i}"}
+                for i in range(3)
+            ]
+            synths = [
+                {"sample_id": f"ws-ko-{i}", "audio_path": f"audio/ko_{i}.flac", "duration_s": 10.0, "status": "ok"}
+                for i in range(3)
+            ]
+            prims = [
+                {"sample_id": f"ws-ko-{i}", "lang": "ko", "asr_model": "qwen3", "hypothesis": f"전사 {i}"}
+                for i in range(3)
+            ]
+            (batch_dir / "tasks.jsonl").write_text(
+                data = "\n".join(json.dumps(r, ensure_ascii = False) for r in tasks) + "\n",
+                encoding = "utf-8",
+            )
+            (batch_dir / "synth_results.jsonl").write_text(
+                data = "\n".join(json.dumps(r, ensure_ascii = False) for r in synths) + "\n",
+                encoding = "utf-8",
+            )
+            (batch_dir / "asr_primary.jsonl").write_text(
+                data = "\n".join(json.dumps(r, ensure_ascii = False) for r in prims) + "\n",
+                encoding = "utf-8",
+            )
+            tar_path = root / "surplus.tar"
+            with tarfile.open(name = tar_path, mode = "w") as tf:
+                for i in range(3):
+                    data = f"flac-{i}".encode()
+                    ti = tarfile.TarInfo(name = f"audio/ko_{i}.flac")
+                    ti.size = len(data)
+                    tf.addfile(tarinfo = ti, fileobj = io.BytesIO(data))
+
+            out1 = root / "out1"
+            r1 = stage_worldspeech_dual(
+                batch_dir = batch_dir,
+                surplus_tar = tar_path,
+                out_dir = out1,
+                max_hours = 15.0 / 3600.0,
+            )
+            self.assertEqual(r1["samples"], 2)
+
+            out2 = root / "out2"
+            r2 = stage_worldspeech_dual(
+                batch_dir = batch_dir,
+                surplus_tar = tar_path,
+                out_dir = out2,
+                max_hours = 1.0,
+                exclude_dirs = [out1],
+            )
+            self.assertEqual(r2["samples"], 1)
+            ids1 = {json.loads(l)["sample_id"] for l in (out1 / "tasks.jsonl").read_text().splitlines() if l}
+            ids2 = {json.loads(l)["sample_id"] for l in (out2 / "tasks.jsonl").read_text().splitlines() if l}
+            self.assertEqual(ids1 & ids2, set())
+            self.assertEqual(ids2, {"ws-ko-2"})
 
 
 if __name__ == "__main__":

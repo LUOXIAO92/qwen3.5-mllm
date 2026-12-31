@@ -194,6 +194,7 @@ def extract_human_surplus(
     join_min_s: float = 10.0,
     join_max_s: float = 20.0,
     pause_s: float = 0.18,
+    exclude_dirs: list[Path] | None = None,
 ) -> dict:
     """解出未进 v2b 的人工核验余量（cv22-de/fr、magicdata-zh），将同说话人短句合并至 10–20s 并写出 manifest.jsonl。"""
     audio_dir = out_dir / "audio"
@@ -204,6 +205,31 @@ def extract_human_surplus(
             if line.strip():
                 row = json.loads(s = line)
                 by_file[Path(row["audio_path"]).name] = row
+
+    seen_base_ids: set[str] = set()
+    for ex_dir in exclude_dirs or []:
+        mf = ex_dir / "manifest.jsonl"
+        if mf.exists():
+            with open(file = mf, mode = "r", encoding = "utf-8") as handle:
+                for line in handle:
+                    if line.strip():
+                        sid = str(json.loads(s = line).get("sample_id") or "")
+                        seen_base_ids.add(sid)
+                        if "_j" in sid:
+                            seen_base_ids.add(sid.rsplit(sep = "_j", maxsplit = 1)[0])
+
+    skip_until_idx = -1
+    if seen_base_ids:
+        with tarfile.open(name = surplus_tar, mode = "r") as tar:
+            for idx, member in enumerate(tar):
+                if not member.isfile() or not member.name.endswith(".flac"):
+                    continue
+                row = by_file.get(Path(member.name).name)
+                if row is not None and row["sample_id"] in seen_base_ids:
+                    skip_until_idx = idx
+        if skip_until_idx >= 0:
+            # 额外跳过末尾可能残留在说话人缓冲区但未刷出的少量片段，确保零重叠
+            skip_until_idx += 256
 
     pause_wave = np.zeros(shape = int(round(pause_s * SAMPLING_RATE)), dtype = np.float32)
     buffers = defaultdict(list)  # voice_id -> [(row, wave)]
@@ -265,12 +291,14 @@ def extract_human_surplus(
         joined_count += 1
 
     with tarfile.open(name = surplus_tar, mode = "r") as tar:
-        for member in tar:
+        for idx, member in enumerate(tar):
+            if idx <= skip_until_idx:
+                continue
             if not member.isfile() or not member.name.endswith(".flac"):
                 continue
             fname = Path(member.name).name
             row = by_file.get(fname)
-            if row is None:
+            if row is None or row["sample_id"] in seen_base_ids:
                 continue
             raw = tar.extractfile(member = member).read()
             wave, sr = sf.read(file = io.BytesIO(initial_bytes = raw), dtype = "float32", always_2d = True)
@@ -329,17 +357,36 @@ def stage_worldspeech_dual(
     surplus_tar: Path,
     out_dir: Path,
     max_hours: float,
+    exclude_dirs: list[Path] | None = None,
 ) -> dict:
     """解出未进 v2b 的 WorldSpeech 音频并复用已有 Qwen3-ASR 主识别结果，供交叉 ASR 双核对。"""
     audio_dir = out_dir / "audio"
     audio_dir.mkdir(parents = True, exist_ok = True)
+
+    excluded_ids: set[str] = set()
+    excluded_fnames: set[str] = set()
+    for ex_dir in exclude_dirs or []:
+        for jf in ("tasks.jsonl", "synth_results.jsonl", "manifest.jsonl"):
+            p = ex_dir / jf
+            if p.exists():
+                with open(file = p, mode = "r", encoding = "utf-8") as handle:
+                    for line in handle:
+                        if line.strip():
+                            r = json.loads(s = line)
+                            if r.get("sample_id"):
+                                excluded_ids.add(r["sample_id"])
+                            if r.get("audio_path"):
+                                excluded_fnames.add(Path(r["audio_path"]).name)
 
     synth_by_file = defaultdict(list)
     with open(file = batch_dir / "synth_results.jsonl", mode = "r", encoding = "utf-8") as handle:
         for line in handle:
             if line.strip():
                 row = json.loads(s = line)
-                synth_by_file[Path(row["audio_path"]).name].append(row)
+                fname = Path(row["audio_path"]).name
+                if fname in excluded_fnames or row.get("sample_id") in excluded_ids:
+                    continue
+                synth_by_file[fname].append(row)
 
     extracted_files = set()
     wanted_ids = set()
@@ -550,12 +597,14 @@ def main() -> None:
     p_sur.add_argument("--max-hours", type = float, default = 0.0)
     p_sur.add_argument("--join-min-s", type = float, default = 10.0)
     p_sur.add_argument("--join-max-s", type = float, default = 20.0)
+    p_sur.add_argument("--exclude-dirs", nargs = "*", type = Path, default = [])
 
     p_ws = sub.add_parser("worldspeech-dual")
     p_ws.add_argument("--batch-dir", required = True, type = Path)
     p_ws.add_argument("--surplus-tar", required = True, type = Path)
     p_ws.add_argument("--out-dir", required = True, type = Path)
     p_ws.add_argument("--max-hours", required = True, type = float)
+    p_ws.add_argument("--exclude-dirs", nargs = "*", type = Path, default = [])
 
     p_ref = sub.add_parser("refilter-subtitles")
     p_ref.add_argument("--batch-dirs", required = True, nargs = "+", type = Path)
@@ -584,6 +633,7 @@ def main() -> None:
             max_hours = args.max_hours,
             join_min_s = args.join_min_s,
             join_max_s = args.join_max_s,
+            exclude_dirs = args.exclude_dirs,
         )
     elif args.cmd == "worldspeech-dual":
         res = stage_worldspeech_dual(
@@ -591,6 +641,7 @@ def main() -> None:
             surplus_tar = args.surplus_tar,
             out_dir = args.out_dir,
             max_hours = args.max_hours,
+            exclude_dirs = args.exclude_dirs,
         )
     else:
         res = stage_refilter_subtitles(
