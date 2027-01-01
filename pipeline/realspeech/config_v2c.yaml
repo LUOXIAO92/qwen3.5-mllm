@@ -9,6 +9,11 @@ asr_models:
   nemotron_farsi:
     batch_size: 64
     args: ["--dtype", "bfloat16", "--max-batch-seconds", "320"]
+  parakeet_v3:
+    batch_size: 64
+    chunk_size: 1024
+    env_vars:
+      PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
 
 langs:
   zh: {sec_per_char: null, asr: qwen3_asr, cross_asr: fun_asr, match_max_cer: 0.05}
