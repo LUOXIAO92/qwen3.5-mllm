@@ -100,12 +100,24 @@ def main() -> None:
     audio_root = Path(args.audio_root) if args.audio_root else input_path.resolve().parent
     rows = read_jsonl(path = input_path)
 
-    processor = AutoProcessor.from_pretrained(pretrained_model_name_or_path = args.model)
-    model = CohereAsrForConditionalGeneration.from_pretrained(
-        pretrained_model_name_or_path = args.model,
-        dtype = torch.bfloat16,
-        device_map = "cuda",
-    ).eval()
+    try:
+        processor = AutoProcessor.from_pretrained(
+            pretrained_model_name_or_path = args.model,
+            local_files_only = True,
+        )
+        model = CohereAsrForConditionalGeneration.from_pretrained(
+            pretrained_model_name_or_path = args.model,
+            dtype = torch.bfloat16,
+            device_map = "cuda",
+            local_files_only = True,
+        ).eval()
+    except OSError:
+        processor = AutoProcessor.from_pretrained(pretrained_model_name_or_path = args.model)
+        model = CohereAsrForConditionalGeneration.from_pretrained(
+            pretrained_model_name_or_path = args.model,
+            dtype = torch.bfloat16,
+            device_map = "cuda",
+        ).eval()
     # 通用版支持 14 种语言，阿拉伯语版只支持 en、ar，都写在模型配置的 supported_languages 中
     supported_langs = PROJECT_LANGS & set(model.config.supported_languages)
     # asr_model 取模型 ID 或目录的最后一段，例如 cohere-transcribe-arabic-07-2026
